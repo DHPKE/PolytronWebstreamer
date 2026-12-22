@@ -22,6 +22,14 @@ From then on the edge fetches each channel once from the master and serves viewe
 
 Under **Edges** on the master you can change the address viewers use to reach an edge, for example when it has a public name, or remove it.
 
+Edges and master talk over HTTPS and RTSPS with their own certificates, so the connection is encrypted even across the internet. Open the ports below on the master for edges that are not on the local network, and connect them with the typed address.
+
+### Viewers on the internet
+
+- Enter the server's public name or IP address under **Settings → Public address**. WebRTC needs it when the server is behind a router. For an edge, its address for viewers is used.
+- The server also answers over HTTPS on port 8443. Under **Settings → HTTPS certificate** upload a certificate for the server's name, for example `fullchain.pem` and `privkey.pem` from Let's Encrypt, and replace it before it expires. Without one, browsers warn.
+- A page on HTTPS can only use edges that also have HTTPS: give each such edge a certificate (the same button on the edge's page) and an `https://` address for viewers on the master.
+
 ### Without a Polytron
 
 ```sh
@@ -40,7 +48,8 @@ Use Docker inside WSL 2 for development with the test channels. Real multicast f
 | --- | --- |
 | 8080 TCP | Web interface, player, HLS and the start of WebRTC |
 | 8080 UDP | Edges find the master on the local network |
-| 8554 TCP | Edges fetch the channels from the master (RTSP, only with the edge's password) |
+| 8443 TCP | The same over HTTPS; edges talk to the master here |
+| 8322 TCP | Edges fetch the channels from the master (RTSPS, only with the edge's key) |
 | 8189 UDP and TCP | WebRTC video |
 | 1935 TCP | RTMP |
 | 8890 UDP | SRT |

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -18,6 +19,7 @@ import (
 // this file knows which engine is used.
 type Engine struct {
 	store  *Store
+	certs  *Certs
 	dir    string
 	client http.Client
 }
@@ -27,7 +29,7 @@ const (
 	engineRTSP   = "127.0.0.1:8554"
 	engineHLS    = "127.0.0.1:8888"
 	engineWebRTC = "127.0.0.1:8889"
-	portRTSP     = 8554 // reached from outside only by edges
+	portRTSPS    = 8322 // edges fetch channels here; plain RTSP stays on this machine
 	portRTMP     = 1935
 	portSRT      = 8890
 	portWebRTC   = 8189
@@ -51,6 +53,7 @@ func (e *Engine) start(ctx context.Context) (*proc, error) {
 	if err != nil {
 		return nil, err
 	}
+	crt, key := e.certs.selfFiles()
 	srv := &http.Server{Handler: http.HandlerFunc(e.authorize), ReadHeaderTimeout: 5 * time.Second}
 	go srv.Serve(ln)
 	context.AfterFunc(ctx, func() { srv.Close() })
@@ -62,7 +65,11 @@ authHTTPAddress: http://%s/
 api: true
 apiAddress: %s
 rtsp: true
-rtspAddress: :%d
+rtspAddress: %s
+rtspEncryption: optional
+rtspsAddress: :%d
+rtspServerCert: %s
+rtspServerKey: %s
 rtspTransports: [tcp]
 rtmp: true
 rtmpAddress: :%d
@@ -75,12 +82,14 @@ webrtc: true
 webrtcAddress: %s
 webrtcLocalUDPAddress: :%d
 webrtcLocalTCPAddress: :%d
+webrtcAdditionalHosts: %s
 srt: true
 srtAddress: :%d
 moq: false
 paths:
   all_others:
-`, ln.Addr(), engineAPI, portRTSP, portRTMP, engineHLS, engineWebRTC, portWebRTC, portWebRTC, portSRT)
+`, ln.Addr(), engineAPI, engineRTSP, portRTSPS, yamlString(crt), yamlString(key), portRTMP, engineHLS, engineWebRTC,
+		portWebRTC, portWebRTC, publicHosts(e.store.get()), portSRT)
 	file := filepath.Join(e.dir, "mediamtx.yml")
 	if err := os.WriteFile(file, []byte(conf), 0o600); err != nil {
 		return nil, err
@@ -117,7 +126,7 @@ func mayUse(cfg Config, q authRequest) bool {
 	if q.Action != "read" {
 		return false
 	}
-	if q.Protocol == "rtsp" {
+	if q.Protocol == "rtsp" || q.Protocol == "rtsps" {
 		return edgeMayRead(cfg, q.User, q.Password, q.Path)
 	}
 	return allowed(cfg, q.Path, q.Protocol)
@@ -143,10 +152,55 @@ func allowed(cfg Config, path, protocol string) bool {
 	return false
 }
 
+func yamlString(s string) string {
+	b, _ := json.Marshal(s) // JSON strings are valid YAML
+	return string(b)
+}
+
+// publicHosts lists the addresses WebRTC viewers on the internet use: the
+// setting on a master, the address for viewers the master gave an edge.
+func publicHosts(cfg Config) string {
+	host := cfg.PublicHost
+	if cfg.Role == "edge" {
+		host = ""
+		if cfg.Master != nil {
+			host = cfg.Master.PublicHost
+		}
+	}
+	if host == "" {
+		return "[]"
+	}
+	return "[" + yamlString(host) + "]"
+}
+
+// setPublicHost changes the WebRTC address without restarting the engine.
+func (e *Engine) setPublicHost(ctx context.Context) error {
+	var hosts []string
+	json.Unmarshal([]byte(publicHosts(e.store.get())), &hosts)
+	if hosts == nil {
+		hosts = []string{}
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return e.send(ctx, "PATCH", "/config/global/patch", map[string]any{"webrtcAdditionalHosts": hosts}, nil)
+}
+
 func (e *Engine) call(ctx context.Context, method, path string, out any) error {
-	req, err := http.NewRequestWithContext(ctx, method, "http://"+engineAPI+"/v3"+path, nil)
+	return e.send(ctx, method, path, nil, out)
+}
+
+func (e *Engine) send(ctx context.Context, method, path string, in, out any) error {
+	var body io.Reader
+	if in != nil {
+		b, _ := json.Marshal(in)
+		body = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, "http://"+engineAPI+"/v3"+path, body)
 	if err != nil {
 		return err
+	}
+	if in != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
 	req.SetBasicAuth(engineUser, e.store.get().EngineSecret)
 	res, err := e.client.Do(req)
@@ -234,12 +288,18 @@ func (e *Engine) kickFrom(ctx context.Context, ip string) {
 			RemoteAddr string `json:"remoteAddr"`
 		} `json:"items"`
 	}
-	if ip == "" || e.call(ctx, "GET", "/rtspsessions/list?itemsPerPage=1000", &res) != nil {
+	if ip == "" {
 		return
 	}
-	for _, s := range res.Items {
-		if host, _, err := net.SplitHostPort(s.RemoteAddr); err == nil && host == ip {
-			e.call(ctx, "POST", "/rtspsessions/kick/"+s.ID, nil)
+	for _, list := range []string{"/rtspssessions", "/rtspsessions"} {
+		res.Items = nil
+		if e.call(ctx, "GET", list+"/list?itemsPerPage=1000", &res) != nil {
+			continue
+		}
+		for _, s := range res.Items {
+			if host, _, err := net.SplitHostPort(s.RemoteAddr); err == nil && host == ip {
+				e.call(ctx, "POST", list+"/kick/"+s.ID, nil)
+			}
 		}
 	}
 }

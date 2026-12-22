@@ -264,10 +264,11 @@ $("#open-settings").onclick = () => {
   f.encoder.replaceChildren(option("auto", "Automatic"), option("cpu", "Processor"), ...(machine.encoders ?? []).map(e => option(e, names[e])));
   f.encoder.value = settings.encoder;
   if (!f.encoder.value) f.encoder.value = "auto";
+  f.publicHost.value = settings.publicHost ?? "";
   form.onsubmit = e => {
     e.preventDefault();
     run(form, form.querySelector(".primary"), "", async () => {
-      await api("PUT", "/settings", {inputIP: f.inputIP.value, encoder: f.encoder.value});
+      await api("PUT", "/settings", {inputIP: f.inputIP.value, encoder: f.encoder.value, publicHost: f.publicHost.value});
       d.close();
       refresh();
     });
@@ -440,7 +441,7 @@ function renderEdge() {
       $("#found-masters").replaceChildren(...found.map(f => {
         const button = el("button", {type: "button", className: "primary", textContent: "Connect to master"});
         const row = el("div", {className: "master-row"},
-          el("div", {}, el("b", {textContent: f.name}), el("p", {className: "info", textContent: f.url.replace("http://", "")})), button);
+          el("div", {}, el("b", {textContent: f.name}), el("p", {className: "info", textContent: f.ip})), button);
         row.dataset.url = f.url;
         button.onclick = () => connect(f.url, $("#connect-form"), button);
         return row;
@@ -496,6 +497,31 @@ $("#become-master").onclick = async () => {
   await api("POST", "/become-master").catch(e => alert(sentence(e.message)));
   refresh();
 };
+// ---- HTTPS certificate, on master and edge ----
+document.querySelectorAll(".open-https").forEach(b => b.onclick = () => {
+  const d = $("#https"), form = d.querySelector("form"), f = form.elements, {port, certificate: cert} = state.https;
+  const here = port ? `https://${location.hostname}:${port}` : "";
+  $("#https-state").textContent = !port ? "HTTPS is switched off on this server (start option -listen-tls)."
+    : cert ? `This server answers at ${here} with the certificate for ${cert.names.join(", ")}, valid until ${new Date(cert.expires).toLocaleDateString()}.`
+    : `This server answers at ${here} with its own certificate, which browsers warn about. Upload a certificate for the server's name to remove the warning.`;
+  $("#https-remove").hidden = !cert;
+  form.reset();
+  const text = file => file.text();
+  form.onsubmit = e => {
+    e.preventDefault();
+    run(form, form.querySelector(".primary"), "Checking…", async () => {
+      await api("PUT", "/certificate", {certificate: await text(f.cert.files[0]), key: await text(f.key.files[0])});
+      d.close();
+      refresh();
+    });
+  };
+  $("#https-remove").onclick = () => {
+    if (confirm("Remove the certificate? Browsers then warn again on HTTPS."))
+      run(form, $("#https-remove"), "", async () => { await api("DELETE", "/certificate"); d.close(); refresh(); });
+  };
+  open(d);
+});
+
 $("#edge-sign-out").onclick = async () => { await api("POST", "/logout").catch(() => {}); showGate(false); };
 
 const session = await (await fetch("/api/session")).json();

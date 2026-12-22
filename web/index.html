@@ -46,6 +46,7 @@
   <header>
     <h1>Edge server</h1>
     <p id="edge-summary"></p>
+    <button type="button" class="open-https">HTTPS certificate</button>
     <button id="edge-sign-out">Sign out</button>
   </header>
   <p id="edge-offline" class="notice" role="status" hidden>No connection to this server. Trying again.</p>
@@ -106,6 +107,9 @@
     <label>Network port connected to the Polytron <select name="inputIP"></select></label>
     <label>Video conversion runs on <select name="encoder"></select></label>
     <p class="hint">Changing these interrupts running channels for a few seconds.</p>
+    <label>Public address <input name="publicHost" placeholder="tv.example.com or 203.0.113.5" autocomplete="off" spellcheck="false"></label>
+    <p class="hint">The name or IP address viewers on the internet use to reach this server. WebRTC needs it when the server is behind a router. Leave it empty on a local network. Edges use their address for viewers.</p>
+    <button type="button" class="open-https">HTTPS certificate</button>
     <p class="error" role="alert"></p>
     <div class="actions"><button type="button" id="sign-out" class="left">Sign out</button><button type="button" data-close>Cancel</button><button class="primary">Save</button></div>
   </form>
@@ -144,6 +148,18 @@
   <p class="hint">Edges take viewers off this server: the player page sends each viewer to the least busy edge and moves to another server when one fails. To add one, install this server on another machine, choose <b>Edge</b> and connect it to this master.</p>
   <div id="edge-list"></div>
   <div class="actions"><button type="button" data-close>Close</button></div>
+</dialog>
+
+<dialog id="https">
+  <form>
+    <h2>HTTPS certificate</h2>
+    <p id="https-state"></p>
+    <label>Certificate (PEM file) <input type="file" name="cert" accept=".pem,.crt,.cer" required></label>
+    <label>Private key (PEM file) <input type="file" name="key" accept=".pem,.key" required></label>
+    <p class="hint">A certificate for the name viewers use, for example <i>fullchain.pem</i> and <i>privkey.pem</i> from Let's Encrypt. Upload a new one before it expires. Edges and the master trust each other with their own certificates, so this does not affect them.</p>
+    <p class="error" role="alert"></p>
+    <div class="actions"><button type="button" id="https-remove" class="danger left">Remove certificate</button><button type="button" data-close>Cancel</button><button class="primary">Upload</button></div>
+  </form>
 </dialog>
 
 <dialog id="links">

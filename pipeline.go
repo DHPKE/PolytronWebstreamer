@@ -163,7 +163,8 @@ func (m *Manager) applyChannel(cfg Config, c Channel) {
 				if strings.HasPrefix(p.URL, "srt:") {
 					format = "mpegts"
 				}
-				return []string{"-map", "0", "-c", "copy", "-f", format, p.URL}
+				// Copied AAC from the engine loses the sound on the way (seen with SRT), so it is encoded again.
+				return []string{"-map", "0", "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-f", format, p.URL}
 			}))
 		}
 	}

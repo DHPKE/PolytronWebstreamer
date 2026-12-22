@@ -8,6 +8,8 @@ export function play(box, id, formats, servers = [""]) {
   const note = document.createElement("p");
   box.replaceChildren(video, note);
   let stopped = false, cleanup = () => {}, retry, server = 0, unreachable = false;
+  // A page on HTTPS may not load streams over plain HTTP.
+  if (location.protocol === "https:") servers = servers.filter(s => !s.startsWith("http:"));
   if (!servers.length) servers = [""];
   const base = () => servers[server];
   const say = text => { note.textContent = text; note.hidden = !text; };

@@ -38,10 +38,15 @@ A Linux server that reads UDP multicast video from Polytron modulators (they sen
 
 - `Config.Role` is `master` or `edge`, chosen with the password on the first start. Older configurations with a password or channels become `master`.
 - **Finding:** the master sends a UDP broadcast every 2 seconds to port 8080 on every network port. The edge listens there and lists what it hears. A typed address works across routers.
-- **Pairing:** the edge makes a random key and sends a join request (`/api/edge/join`, open to anyone, at most 10 waiting, they expire after 10 minutes). Both screens show a four-digit code made from the edge's ID and key. When a person accepts it, the master stores the edge in `Config.Edges`.
-- **Sync:** every 3 seconds the edge calls `/api/edge/sync` with `Bearer <edgeID>:<key>`. It reports its viewers and gets the channels back: only ID, name, on/off and outputs, never input addresses or push destinations. It answers 202 while waiting, 403 when declined and 401 when the edge was removed. An edge that has not reported for 15 seconds counts as offline.
-- **Relay:** for each channel one FFmpeg on the edge pulls `live/<id>` from the master's RTSP port 8554 as user `edge-<id>` with its key. It publishes `live/<id>` locally and, with WebRTC on, `rtc/<id>` with Opus sound. The sound is encoded to AAC again, because copying AAC from RTSP to RTSP made FFmpeg stall after about 9 seconds and MediaMTX then closed the connection. Edges never run pushes, previews or conversions.
-- **Access:** `mayUse()` in `engine.go` accepts the internal password only from the machine itself (MediaMTX sends the client's `ip`). Edges may only read `live/<id>` of channels that are on, over RTSP, and only on a master. Removing an edge drops its RTSP connections by its address.
+- **Encryption (`certs.go`):** every server makes its own certificate (ECDSA P-384, 30 years) in `data/tls/self.*`. Edges talk to the master's HTTPS port 8443 with the TLS server name `polytron-edge-link`; for that name the master always shows its own certificate, even when browsers get an uploaded one (`data/tls/site.*`). The edge pins the fingerprint on first contact and refuses any other certificate afterwards (`linkTLS`). A typed address is resolved over plain HTTP with `/api/edge/hello`, which only names the HTTPS port.
+- **Pairing:** the edge makes a random key and sends a join request (`/api/edge/join`, open to anyone, at most 10 waiting, they expire after 10 minutes). Both screens show a four-digit code made from the edge's ID, key and the fingerprint of the certificate the edge saw. Each side computes it itself, so a machine in the middle would show different codes. When a person accepts it, the master stores the edge in `Config.Edges`.
+- **Sync:** every 3 seconds the edge calls `/api/edge/sync` over the pinned HTTPS with `Bearer <edgeID>:<key>`. It reports its viewers and gets the channels back: only ID, name, on/off and outputs, never input addresses or push destinations. It answers 202 while waiting, 403 when declined and 401 when the edge was removed. An edge that has not reported for 15 seconds counts as offline.
+- **Relay:** for each channel one FFmpeg on the edge pulls `live/<id>` from the master's RTSPS port 8322 as user `edge-<id>` with its key. Plain RTSP (8554) listens only on 127.0.0.1. FFmpeg does not check the RTSPS certificate: this protects against listening, not against a machine in the middle, which could learn the key and then watch the channels (which are public anyway). It publishes `live/<id>` locally and, with WebRTC on, `rtc/<id>` with Opus sound. The sound is encoded to AAC again, because copying AAC from RTSP to RTSP made FFmpeg stall after about 9 seconds and MediaMTX then closed the connection. Edges never run pushes, previews or conversions.
+- **Access:** `mayUse()` in `engine.go` accepts the internal password only from the machine itself (MediaMTX sends the client's `ip`). Edges may only read `live/<id>` of channels that are on, over RTSP(S), and only on a master. Removing an edge drops its RTSP and RTSPS connections by its address.
+- **Public address:** `Config.PublicHost` on the master, and on an edge the host of its address for viewers (sent with every sync), go into MediaMTX `webrtcAdditionalHosts`. A change is applied with `PATCH /v3/config/global/patch`; HLS viewers keep watching.
+- **HTTPS:** `-listen-tls` (default `:8443`) serves the same interface. Browsers get the uploaded certificate, or the own one with a warning. The session cookie is `Secure` over HTTPS. On an HTTPS page the player skips `http://` servers, which the browser would block.
+- **Relays are always on** (decision): every edge fetches every channel that is on, so a viewer who moves to another edge plays at once. On demand would save bandwidth between master and edges but delay every first viewer. Reconsider with many channels and edges far away.
+- Pushes and edge relays encode the sound to AAC again: copying AAC from MediaMTX's RTSP stalls FFmpeg's RTSP output and loses the sound in SRT/MPEG-TS.
 - **Spreading viewers:** `/api/watch/<id>` returns a list of servers. On the master: online edges with the fewest viewers first, then the master itself (`""`). Each viewer sent to an edge counts at once, so a crowd is spread before the next report arrives. On an edge: itself, the other edges, then the master. `player.js` tries them in order: when a server cannot be reached it moves to the next one without trying HLS there. The watch page allows `connect-src` and `media-src` to any http(s) address for that. MediaMTX allows other origins by default.
 - **HLS address balancing:** a request for `/live/<id>/index.m3u8` on the master without a query is redirected to the least busy edge, for VLC, TVs and other players that get a link. The player page adds `?direct` so its own choice stays.
 - Output switches still work on edges: the edge checks its copy of the channels, and `apply()` drops viewers whose format was switched off.
@@ -55,10 +60,16 @@ A Linux server that reads UDP multicast video from Polytron modulators (they sen
 - After a signal loss a channel shows "No signal" and was live again about 13 seconds after the signal returned.
 - `go test ./...` covers address ranges, access rules and the conversion decision.
 
-## Edges tested in WSL (Debian 13, MediaMTX 1.23.0, FFmpeg 7.1)
+## Edges tested in WSL (Debian 13, MediaMTX 1.23.0, FFmpeg 7.1, 16 cores, NVIDIA chip)
 
-- Master in the normal network and edge in a network namespace (`ip netns`), joined by a virtual cable. This gives each its own ports without Docker.
-- The edge found the master by broadcast. Connect, the code on both sides and Accept in the real interface in Chromium. Strangers cannot accept. Decline was not tried.
+- Master in the normal network and two edges in network namespaces (`ip netns`) on a virtual switch. This gives each its own ports without Docker. Three channels: MPEG-2 SD interlaced, H.264 1080i, H.264 720p.
+- Both edges found the master by broadcast. Connect, the code on both sides and Accept in the real interface in Chromium. Strangers cannot accept. Decline: the edge shows it, and the request cannot be accepted afterwards. A typed address is moved to HTTPS by itself.
+- **Encryption:** a capture on the switch showed only TLS (8443) and RTSPS (8322) between edge and master; neither the key nor channel names appear in it. Plain RTSP is refused from the network. Uploading a browser certificate did not disturb the edges.
+- **Load:** 100 simulated HLS viewers (a Go program that fetches playlists and segments like a player) opened the master's HLS address and were split 50/50 over the two edges. 390 Mbit/s in total, no failures, no viewer waited more than 3.3 s for a new 2-second segment. Each edge used about a quarter of one core for 50 viewers; relaying three channels costs about 13 % of one core when idle. The master served no viewers.
+- **Browser:** 8 players at once on the master's watch page were split 4/4 over the edges and all ran at 25 pictures per second, 1080i included (WebRTC). The SD channel converted with `h264_nvenc` plays 16:9 (1024×576). When edge 1 was killed, its four players moved to edge 2.
+- The public address shows up as a WebRTC candidate on the master and, from the address for viewers, on the edge.
+- HTTPS with an uploaded certificate (checked with curl and openssl), a key that does not fit is refused, the session cookie is `Secure`. The watch page over HTTPS skips the plain-HTTP edges and plays from the master.
+- SRT push reaches a receiver with picture and sound (before the fix, without sound).
 - Both channels ran on the edge without interruption. HLS from the edge with the master's page as the origin; CORS headers are correct.
 - Chromium played the watch page served by the master over WebRTC from the edge. After the edge was killed, the player continued from the master after about 6 to 8 seconds.
 - Viewers on the edge are counted on the master. The plain HLS address on the master redirects to the edge, and FFmpeg played it.
@@ -71,22 +82,22 @@ A Linux server that reads UDP multicast video from Polytron modulators (they sen
 ## Not tested or not finished
 
 - Never run against a real Polytron or a real network with several ports.
-- Hardware conversion (Intel, NVIDIA, VA-API) is written, but there was no graphics chip to test it. The container has no NVIDIA support. Without a chip it uses the processor.
-- NDI switch is visible but disabled. Nothing behind it exists.
-- WebRTC for viewers on the internet needs the public address in the MediaMTX setting `webrtcAdditionalHosts`; there is no setting for it yet.
-- The interface has no HTTPS. Put it behind a reverse proxy before opening it to the internet.
+- Hardware conversion: NVIDIA worked in WSL (see above). Intel and VA-API are untested. The Docker container has no NVIDIA support.
+- NDI switch is visible but disabled. Nothing behind it exists. It needs the NDI SDK under its own license and a program built with it (cgo); the owner has to decide.
+- WebRTC across the internet is untested; viewers behind strict firewalls may need a TURN server (`webrtcICEServers2`), for which there is no setting.
+- HTTPS certificates are uploaded by hand; there is no automatic Let's Encrypt (the standard library has none).
 - Everyone who knows a channel's address can watch it. There are no viewer logins.
-- Edges: only one edge and one machine with namespaces, never real machines or several edges at once. The edge's key and the sync travel unencrypted over the network. Anyone who reads them on the network can fetch the channels and see the channel list, but cannot change anything.
-- Edges: a page on HTTPS cannot use edges on plain HTTP (browsers block mixed content). Each edge then needs its own HTTPS address, entered as its address for viewers.
-- Edges: every edge fetches every channel that is on, even when nobody watches there.
+- Edges: never on real machines, only namespaces on one machine. 
+- Edges: a page on HTTPS only uses edges with an `https://` address for viewers and a certificate of their own.
 - Edges: if the master fails, viewers who are already watching on an edge keep watching while the edge still has the stream. New viewers need the edge's own address, because the player page and the server list come from the master.
 - RTMP and SRT are not spread; each device stays on the server whose address it has.
-- No load test. HLS in Safari and SRT push are untested.
-- With four processor cores shared with the simulator and Chrome, 1080p WebRTC reached only 12 pictures per second.
+- The load test used simulated HLS viewers and 8 browser players, not 100 real browsers, and no real network. HLS in Safari is untested.
+- With four processor cores shared with the simulator and Chrome, 1080p WebRTC reached only 12 pictures per second; with 16 cores it reached 25.
 
 ## Next steps
 
 1. Try it with one real Polytron channel and compare the picture, sound and format shown.
 2. Test hardware conversion on the real server.
-3. Test edges with real machines: two or three edges, viewers on the internet, and an edge behind a router.
-4. Start step 3 (website).
+3. Test edges with real machines: two or three edges, viewers on the internet with HTTPS and the public address, and an edge behind a router.
+4. Decide on NDI and on announcing the channels on the network (SAP/SDP or NMOS).
+5. Start step 3 (website).

@@ -4,6 +4,7 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"net"
 	"net/http"
@@ -22,6 +23,7 @@ type Server struct {
 	store   *Store
 	manager *Manager
 	cluster *Cluster
+	certs   *Certs
 
 	mu       sync.Mutex
 	sessions map[string]time.Time
@@ -44,6 +46,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("POST /api/login", s.signIn)
 	mux.HandleFunc("POST /api/logout", s.signOut)
 	// Edges call these on the master. Join only asks; a person has to accept.
+	mux.HandleFunc("GET /api/edge/hello", s.edgeHello)
 	mux.HandleFunc("POST /api/edge/join", s.edgeJoin)
 	mux.HandleFunc("POST /api/edge/sync", s.edgeSync)
 	mux.HandleFunc("POST /api/edge/leave", s.edgeLeave)
@@ -68,6 +71,8 @@ func (s *Server) handler() http.Handler {
 	}
 	admin("GET /api/state", s.state)
 	admin("GET /api/channels/{id}/preview.jpg", s.preview)
+	admin("PUT /api/certificate", s.uploadCertificate)
+	admin("DELETE /api/certificate", s.removeCertificate)
 	only("master", "POST /api/scan", s.scan)
 	only("master", "POST /api/channels", s.addChannels)
 	only("master", "PUT /api/channels/{id}", s.changeChannel)
@@ -177,7 +182,7 @@ func (s *Server) signedIn(r *http.Request) bool {
 	return ok && time.Now().Before(until)
 }
 
-func (s *Server) newSession(w http.ResponseWriter) {
+func (s *Server) newSession(w http.ResponseWriter, r *http.Request) {
 	id := randomHex(32)
 	s.mu.Lock()
 	for k, t := range s.sessions {
@@ -187,7 +192,7 @@ func (s *Server) newSession(w http.ResponseWriter) {
 	}
 	s.sessions[id] = time.Now().Add(sessionTime)
 	s.mu.Unlock()
-	http.SetCookie(w, &http.Cookie{Name: "session", Value: id, Path: "/", HttpOnly: true,
+	http.SetCookie(w, &http.Cookie{Name: "session", Value: id, Path: "/", HttpOnly: true, Secure: r.TLS != nil,
 		SameSite: http.SameSiteStrictMode, MaxAge: int(sessionTime.Seconds())})
 }
 
@@ -226,7 +231,7 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusConflict, err)
 		return
 	}
-	s.newSession(w)
+	s.newSession(w, r)
 	reply(w, true)
 }
 
@@ -245,7 +250,7 @@ func (s *Server) signIn(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusUnauthorized, errors.New("the password is not correct"))
 		return
 	}
-	s.newSession(w)
+	s.newSession(w, r)
 	reply(w, true)
 }
 
@@ -280,9 +285,10 @@ func networkPorts() []networkPort {
 	return list
 }
 
-func (s *Server) state(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 	cfg := s.store.get()
 	status := s.manager.status()
+	https := map[string]any{"port": s.cluster.tlsPort, "certificate": s.certs.siteInfo()}
 	if cfg.Role == "edge" {
 		var master any
 		if cfg.Master != nil {
@@ -292,6 +298,7 @@ func (s *Server) state(w http.ResponseWriter, _ *http.Request) {
 			"role": "edge", "channels": cfg.Channels, "status": status, "master": master,
 			"found":   s.cluster.foundMasters(),
 			"outputs": map[string]int{"rtmp": portRTMP, "srt": portSRT},
+			"https":   https,
 		})
 		return
 	}
@@ -303,7 +310,8 @@ func (s *Server) state(w http.ResponseWriter, _ *http.Request) {
 		"status":   status,
 		"edges":    edges,
 		"requests": requests,
-		"settings": map[string]any{"inputIP": cfg.InputIP, "encoder": cfg.Encoder},
+		"settings": map[string]any{"inputIP": cfg.InputIP, "encoder": cfg.Encoder, "publicHost": cfg.PublicHost},
+		"https":    https,
 		"machine":  map[string]any{"ports": networkPorts(), "encoders": s.manager.encoders},
 		"outputs":  map[string]int{"rtmp": portRTMP, "srt": portSRT},
 	})
@@ -460,11 +468,13 @@ func (s *Server) preview(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
-	var q struct{ InputIP, Encoder string }
+	var q struct{ InputIP, Encoder, PublicHost string }
 	if !read(w, r, &q) {
 		return
 	}
-	s.finish(w, s.store.update(func(c *Config) error {
+	q.PublicHost = strings.TrimSpace(q.PublicHost)
+	hostChanged := false
+	err := s.store.update(func(c *Config) error {
 		if q.InputIP != "" && net.ParseIP(q.InputIP).To4() == nil {
 			return errors.New("unknown network port")
 		}
@@ -473,9 +483,40 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 		default:
 			return errors.New("unknown encoder")
 		}
-		c.InputIP, c.Encoder = q.InputIP, q.Encoder
+		if q.PublicHost != "" && !hostPattern.MatchString(q.PublicHost) {
+			return errors.New("enter only a name or address for the public address, such as tv.example.com")
+		}
+		hostChanged = c.PublicHost != q.PublicHost
+		c.InputIP, c.Encoder, c.PublicHost = q.InputIP, q.Encoder, q.PublicHost
 		return nil
-	}))
+	})
+	if err == nil && hostChanged {
+		if e := s.manager.engine.setPublicHost(r.Context()); e != nil {
+			err = fmt.Errorf("saved, but the streaming engine did not take the public address: %v", e)
+		}
+	}
+	s.finish(w, err)
+}
+
+// uploadCertificate stores a certificate for HTTPS, so browsers trust this server.
+func (s *Server) uploadCertificate(w http.ResponseWriter, r *http.Request) {
+	var q struct{ Certificate, Key string }
+	if !read(w, r, &q) {
+		return
+	}
+	if err := s.certs.setSite(q.Certificate, q.Key); err != nil {
+		fail(w, http.StatusBadRequest, err)
+		return
+	}
+	reply(w, true)
+}
+
+func (s *Server) removeCertificate(w http.ResponseWriter, _ *http.Request) {
+	if err := s.certs.removeSite(); err != nil {
+		fail(w, http.StatusInternalServerError, err)
+		return
+	}
+	reply(w, true)
 }
 
 // watchInfo tells the public player what it may play and which servers it

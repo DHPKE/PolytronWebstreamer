@@ -60,9 +60,10 @@ type Config struct {
 	PasswordSalt string    `json:"passwordSalt"`
 	PasswordHash string    `json:"passwordHash"`
 	EngineSecret string    `json:"engineSecret"`
-	InputIP      string    `json:"inputIP"`  // address of the network port that receives multicast
-	Encoder      string    `json:"encoder"`  // auto, cpu, nvidia, intel, vaapi
-	Channels     []Channel `json:"channels"` // on an edge: a copy of the master's channels
+	InputIP      string    `json:"inputIP"`    // address of the network port that receives multicast
+	Encoder      string    `json:"encoder"`    // auto, cpu, nvidia, intel, vaapi
+	PublicHost   string    `json:"publicHost"` // name or address internet viewers use, for WebRTC
+	Channels     []Channel `json:"channels"`   // on an edge: a copy of the master's channels
 
 	Edges  []Edge      `json:"edges,omitempty"`  // master: edges it accepted
 	EdgeID string      `json:"edgeID,omitempty"` // edge: its name for the master

@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"flag"
 	"log"
 	"net"
@@ -18,6 +19,7 @@ import (
 
 var (
 	listen       = flag.String("listen", ":8080", "address of the web interface")
+	listenTLS    = flag.String("listen-tls", ":8443", "address of the web interface over HTTPS, empty for none")
 	dataDir      = flag.String("data", "data", "folder for the configuration")
 	mediamtxPath = flag.String("mediamtx", "mediamtx", "MediaMTX program")
 	ffmpegPath   = flag.String("ffmpeg", "ffmpeg", "FFmpeg program")
@@ -37,6 +39,10 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	certs, err := loadCerts(*dataDir)
+	if err != nil {
+		log.Fatal(err)
+	}
 	previews := filepath.Join(*dataDir, "previews")
 	os.RemoveAll(previews)
 	if err := os.MkdirAll(previews, 0o750); err != nil {
@@ -49,7 +55,7 @@ func main() {
 	work, stopWork := context.WithCancel(context.Background())
 	defer stopWork()
 
-	engine := &Engine{store: store, dir: *dataDir}
+	engine := &Engine{store: store, certs: certs, dir: *dataDir}
 	engineProc, err := engine.start(work)
 	if err != nil {
 		log.Fatal(err)
@@ -62,23 +68,41 @@ func main() {
 	if err != nil {
 		log.Fatalf("-listen: %v", err)
 	}
-	cluster := newCluster(store, engine, manager, port)
+	tlsPort := ""
+	if *listenTLS != "" {
+		if _, tlsPort, err = net.SplitHostPort(*listenTLS); err != nil {
+			log.Fatalf("-listen-tls: %v", err)
+		}
+	}
+	cluster := newCluster(store, engine, manager, certs, port, tlsPort)
 	go cluster.run(work)
 
-	srv := &http.Server{
-		Addr:              *listen,
-		Handler:           (&Server{store: store, manager: manager, cluster: cluster, sessions: map[string]time.Time{}}).handler(),
-		ReadHeaderTimeout: 10 * time.Second,
+	handler := (&Server{store: store, manager: manager, cluster: cluster, certs: certs, sessions: map[string]time.Time{}}).handler()
+	servers := []*http.Server{{Addr: *listen, Handler: handler, ReadHeaderTimeout: 10 * time.Second}}
+	if *listenTLS != "" {
+		servers = append(servers, &http.Server{Addr: *listenTLS, Handler: handler, ReadHeaderTimeout: 10 * time.Second,
+			TLSConfig: &tls.Config{GetCertificate: certs.get, MinVersion: tls.VersionTLS12}})
 	}
-	go func() {
-		log.Printf("web interface on %s", *listen)
-		if err := srv.ListenAndServe(); err != http.ErrServerClosed {
-			log.Print(err)
-			stop()
-		}
-	}()
+	for _, srv := range servers {
+		go func() {
+			var err error
+			if srv.TLSConfig != nil {
+				log.Printf("web interface over HTTPS on %s", srv.Addr)
+				err = srv.ListenAndServeTLS("", "")
+			} else {
+				log.Printf("web interface on %s", srv.Addr)
+				err = srv.ListenAndServe()
+			}
+			if err != http.ErrServerClosed {
+				log.Print(err)
+				stop()
+			}
+		}()
+	}
 	<-ctx.Done()
-	srv.Close()
+	for _, srv := range servers {
+		srv.Close()
+	}
 	manager.stopAll()
 	engineProc.stop()
 }
