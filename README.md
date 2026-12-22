@@ -22,7 +22,7 @@ From then on the edge fetches each channel once from the master and serves viewe
 
 Under **Edges** on the master you can change the address viewers use to reach an edge, for example when it has a public name, or remove it.
 
-Edges and master talk over HTTPS and RTSPS with their own certificates, so the connection is encrypted even across the internet. Open the ports below on the master for edges that are not on the local network, and connect them with the typed address.
+Edges and master talk over HTTPS and RTSPS with their own certificates, so the connection is encrypted even across the internet. Do the pairing (Connect and Accept) on a trusted network: the four-digit code catches a mix-up, but not someone who intercepts the connection at that moment. Open the ports below on the master for edges that are not on the local network, and connect them with the typed address.
 
 ### Viewers on the internet
 

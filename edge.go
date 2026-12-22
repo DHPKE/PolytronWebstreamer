@@ -59,8 +59,9 @@ type MasterLink struct {
 }
 
 // pairCode is shown on both machines, so the person accepting knows it is the
-// right edge. It includes the certificate the edge saw: if a machine in the
-// middle answered instead of the master, the codes differ.
+// right edge. It includes the certificate the edge saw, which catches a
+// mix-up; with only four digits it does not stop a machine in the middle that
+// is present during pairing.
 func pairCode(id, key, pin string) string {
 	h := sha256.Sum256([]byte(id + ":" + key + ":" + pin))
 	return fmt.Sprintf("%04d", binary.BigEndian.Uint32(h[:4])%10000)

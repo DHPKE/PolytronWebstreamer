@@ -2,10 +2,12 @@ package main
 
 // Every server makes its own certificate on the first start. It encrypts the
 // connection between edges and master: an edge asks for it with the server
-// name linkServerName and remembers its fingerprint when it connects, and the
-// pairing code includes that fingerprint, so a machine in the middle would
-// show a different code. Browsers get a certificate the person uploaded, or
-// the own one with a warning when there is none.
+// name linkServerName and remembers its fingerprint when it connects, so
+// after pairing nobody else can pose as the master. The pairing code includes
+// the fingerprint and catches a mix-up, but four digits can be guessed by a
+// machine in the middle during pairing, so pairing belongs on a trusted
+// network. Browsers get a certificate the person uploaded, or the own one with
+// a warning when there is none.
 
 import (
 	"crypto/ecdsa"

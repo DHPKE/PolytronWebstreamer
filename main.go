@@ -68,10 +68,14 @@ func main() {
 	if err != nil {
 		log.Fatalf("-listen: %v", err)
 	}
+	// A taken HTTPS port must not stop the server; edges then use plain HTTP.
 	tlsPort := ""
+	var tlsListener net.Listener
 	if *listenTLS != "" {
-		if _, tlsPort, err = net.SplitHostPort(*listenTLS); err != nil {
-			log.Fatalf("-listen-tls: %v", err)
+		if tlsListener, err = net.Listen("tcp", *listenTLS); err != nil {
+			log.Printf("no HTTPS: %v", err)
+		} else {
+			_, tlsPort, _ = net.SplitHostPort(tlsListener.Addr().String())
 		}
 	}
 	cluster := newCluster(store, engine, manager, certs, port, tlsPort)
@@ -79,7 +83,7 @@ func main() {
 
 	handler := (&Server{store: store, manager: manager, cluster: cluster, certs: certs, sessions: map[string]time.Time{}}).handler()
 	servers := []*http.Server{{Addr: *listen, Handler: handler, ReadHeaderTimeout: 10 * time.Second}}
-	if *listenTLS != "" {
+	if tlsListener != nil {
 		servers = append(servers, &http.Server{Addr: *listenTLS, Handler: handler, ReadHeaderTimeout: 10 * time.Second,
 			TLSConfig: &tls.Config{GetCertificate: certs.get, MinVersion: tls.VersionTLS12}})
 	}
@@ -88,7 +92,7 @@ func main() {
 			var err error
 			if srv.TLSConfig != nil {
 				log.Printf("web interface over HTTPS on %s", srv.Addr)
-				err = srv.ListenAndServeTLS("", "")
+				err = srv.ServeTLS(tlsListener, "", "")
 			} else {
 				log.Printf("web interface on %s", srv.Addr)
 				err = srv.ListenAndServe()
