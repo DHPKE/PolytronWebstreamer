@@ -62,8 +62,8 @@ function showApp() {
 }
 
 // ---- channel tiles ----
-const formats = [["hls", "HLS"], ["webrtc", "WebRTC"], ["rtmp", "RTMP"], ["srt", "SRT"]];
-const codecNames = {mpeg2video: "MPEG-2", h264: "H.264", hevc: "H.265"};
+const formats = [["hls", "HLS"], ["webrtc", "WebRTC"], ["rtmp", "RTMP"], ["srt", "SRT"], ["rtsp", "RTSP"]];
+const codecNames = {mpeg2video: "MPEG-2", h264: "H.264", hevc: "H.265", rawvideo: "NDI"};
 const tiles = new Map();
 
 async function refresh() {
@@ -124,14 +124,14 @@ function makeTile(id) {
     switches[key] = {box, count};
     row.append(el("label", {className: "switch"}, box, label, count));
   }
-  // NDI works when the ndi-send helper and the NDI runtime are installed.
+  // NDI works when the ndi-bridge helper and the NDI runtime are installed.
   const ndi = el("input", {type: "checkbox"});
   ndi.onchange = () => setOutput(id, "ndi", ndi);
   const ndiLabel = el("label", {className: "switch"}, ndi, "NDI");
   row.append(ndiLabel);
   // Multicast on the local network, for VLC, decoders and (optionally) AES67 audio devices.
   const mcast = {};
-  for (const [key, label, title] of [["video", "Multicast", "MPEG-TS over RTP on the local network, announced with SAP"],
+  for (const [key, label, title] of [["video", "Multicast", "MPEG-TS on the local network, announced with SAP"],
                                       ["audio", "AES67", "Sound as AES67 on the local network, announced with SAP"]]) {
     const box = el("input", {type: "checkbox"});
     box.onchange = () => setMulticast(id, key, box);
@@ -149,10 +149,40 @@ function makeTile(id) {
 
 const stateNames = {live: "Live", starting: "Starting", nosignal: "No signal", off: "Off"};
 
+function inputLabel(c) {
+  if (c.url.startsWith("push://")) return "An encoder sends to this channel";
+  if (c.url.startsWith("ndi://")) return "From NDI source " + c.url.slice(6);
+  return "From " + c.url + (c.program ? `, program ${c.program}` : "");
+}
+
+// Where encoders send a pushed channel. The stream key in them is its password.
+function encoderLinks(c) {
+  const key = c.url.slice(7), host = location.hostname, o = state.outputs;
+  return [
+    ["RTMP server (OBS: Server)", `rtmp://${host}:${o.rtmp}/in`],
+    ["RTMP stream key (OBS: Stream Key)", key],
+    ["SRT", `srt://${host}:${o.srt}?streamid=publish:in/${key}`],
+    ["RTSP", `rtsp://${host}:${o.rtsp}/in/${key}`],
+    ["WebRTC (WHIP, OBS: WHIP)", `${location.origin}/in/${key}/whip`],
+  ];
+}
+
+function linkRow(label, url) {
+  const input = el("input", {value: url, readOnly: true, onfocus: e => e.target.select()});
+  const copy = el("button", {type: "button", textContent: "Copy", onclick: async () => {
+    input.select();
+    // The clipboard API only exists on https pages.
+    if (navigator.clipboard) await navigator.clipboard.writeText(url); else document.execCommand("copy");
+    copy.textContent = "Copied";
+    setTimeout(() => copy.textContent = "Copy", 1500);
+  }});
+  return el("label", {}, label, el("div", {className: "row"}, input, copy));
+}
+
 function updateTile(t, c, s) {
   const st = s?.state ?? "off";
   t.name.textContent = c.name;
-  t.source.textContent = "From " + c.url + (c.program ? `, program ${c.program}` : "");
+  t.source.textContent = inputLabel(c);
   t.screen.ariaLabel = `Watch ${c.name}`;
   t.screen.disabled = st !== "live";
   t.badge.textContent = stateNames[st];
@@ -237,22 +267,15 @@ function openLinks(id) {
     [c.outputs.webrtc, "WebRTC (WHEP)", `${location.origin}/rtc/${id}/whep`],
     [c.outputs.rtmp, "RTMP", `rtmp://${host}:${o.rtmp}/live/${id}`],
     [c.outputs.srt, "SRT", `srt://${host}:${o.srt}?streamid=read:live/${id}`],
-    [c.multicast.video && c.multicast.group, "Multicast (VLC, decoders)", `rtp://@${c.multicast.group}`],
+    [c.outputs.rtsp, "RTSP", `rtsp://${host}:${o.rtsp}/live/${id}`],
+    [c.multicast.video && c.multicast.group, "Multicast (VLC, decoders)", `${c.multicast.plain ? "udp" : "rtp"}://@${c.multicast.group}`],
     [state.settings.aes67 && c.multicast.audio && c.multicast.audioGroup, "AES67 (L24, 48 kHz, stereo)", c.multicast.audioGroup],
   ].filter(r => r[0]);
+  if (c.url.startsWith("push://")) rows.push(...encoderLinks(c).map(([label, url]) => [true, "Encoder sends to: " + label, url]));
   $("#links-sap").hidden = !c.multicast.video && !(state.settings.aes67 && c.multicast.audio);
   $("#links-edges").hidden = !state.edges?.length;
-  $("#link-list").replaceChildren(...(rows.length ? rows.map(([, label, url]) => {
-    const input = el("input", {value: url, readOnly: true, onfocus: e => e.target.select()});
-    const copy = el("button", {type: "button", textContent: "Copy", onclick: async () => {
-      input.select();
-      // The clipboard API only exists on https pages.
-      if (navigator.clipboard) await navigator.clipboard.writeText(url); else document.execCommand("copy");
-      copy.textContent = "Copied";
-      setTimeout(() => copy.textContent = "Copy", 1500);
-    }});
-    return el("label", {}, label, el("div", {className: "row"}, input, copy));
-  }) : [el("p", {textContent: "Switch on an output to get its address."})]));
+  $("#link-list").replaceChildren(...(rows.length ? rows.map(([, label, url]) => linkRow(label, url))
+    : [el("p", {textContent: "Switch on an output to get its address."})]));
   open($("#links"));
 }
 
@@ -275,23 +298,52 @@ function openChannel(id) {
   const c = state.channels.find(c => c.id === id), d = $("#channel"), form = d.querySelector("form"), f = form.elements;
   f.name.value = c.name;
   f.enabled.checked = c.enabled;
-  // The input as type, address and port; anything else as a whole address.
+  // The input as type, address and port; NDI as a source name; anything else as a whole address.
   const m = /^(udp|rtp):\/\/([^:/]+):(\d+)$/.exec(c.url);
-  f.inType.value = m ? m[1] : "other";
+  const pushed = c.url.startsWith("push://");
+  f.inType.value = m ? m[1] : c.url.startsWith("ndi://") ? "ndi" : pushed ? "push" : "other";
   f.inHost.value = m ? m[2] : "";
   f.inPort.value = m ? m[3] : "";
-  f.inURL.value = m ? "" : c.url;
+  f.inNDI.value = c.url.startsWith("ndi://") ? c.url.slice(6) : "";
+  f.inURL.value = f.inType.value === "other" ? c.url : "";
+  let newKey = false;
+  const showPush = () => {
+    $("#in-push-links").replaceChildren(...(pushed && !newKey ? encoderLinks(c).map(([label, url]) => linkRow(label, url))
+      : [el("p", {className: "hint", textContent: newKey ? "A new stream key is made when you save. Encoders with the old key are disconnected."
+        : "Save, then the addresses and the stream key for the encoder appear here."})]));
+    $("#in-push-key").hidden = !pushed || newKey;
+  };
+  $("#in-push-key").onclick = () => { newKey = true; showPush(); };
+  const hints = {
+    udp: "The multicast address and port the Polytron sends this stream to. UDP is plain MPEG-TS over UDP, as most modulators send it.",
+    rtp: "The multicast address and port of an MPEG-TS stream over RTP.",
+    ndi: "An NDI source on the local network, written as MACHINE (Name). Find lists the sources this server sees.",
+    push: "Encoders such as OBS, vMix or a hardware encoder send to this server with RTMP, SRT, RTSP or WebRTC (WHIP). The stream key is the password: whoever has it can send to this channel.",
+    other: "A stream this server fetches: srt://, rtmp://, rtsp:// or http(s):// (HLS).",
+  };
   const showType = () => {
-    const other = f.inType.value === "other";
-    d.querySelectorAll(".in-ip").forEach(e => e.hidden = other);
-    d.querySelector(".in-other").hidden = !other;
+    const type = f.inType.value;
+    d.querySelectorAll(".in-ip").forEach(e => e.hidden = type !== "udp" && type !== "rtp");
+    d.querySelectorAll(".in-ndi").forEach(e => e.hidden = type !== "ndi");
+    d.querySelector(".in-push").hidden = type !== "push";
+    d.querySelector(".in-other").hidden = type !== "other";
+    $("#in-hint").textContent = hints[type];
+    if (type === "push") showPush();
   };
   f.inType.onchange = showType;
   showType();
+  $("#in-ndi-find").onclick = () => run(form, $("#in-ndi-find"), "Searching…", async () => {
+    const {sources} = await api("GET", "/ndi/sources");
+    $("#ndi-sources").replaceChildren(...sources.map(s => option(s, s)));
+    if (!sources.length) throw new Error("No NDI sources were found on the network.");
+    if (!f.inNDI.value) f.inNDI.value = sources[0];
+    f.inNDI.focus();
+  });
   const split = g => { const i = g.lastIndexOf(":"); return i < 0 ? ["", ""] : [g.slice(0, i), g.slice(i + 1)]; };
   [f.mcHost.value, f.mcPort.value] = split(c.multicast.group);
   [f.acHost.value, f.acPort.value] = split(c.multicast.audioGroup);
   f.mcVideo.checked = c.multicast.video;
+  f.mcFormat.value = c.multicast.plain ? "udp" : "rtp";
   f.mcAudio.checked = c.multicast.audio;
   $("#channel-aes67").hidden = !state.settings.aes67;
   f.convert.value = c.convert;
@@ -306,9 +358,10 @@ function openChannel(id) {
     run(form, form.querySelector(".primary"), "", async () => {
       await api("PUT", `/channels/${encodeURIComponent(id)}`, {
         name: f.name.value, enabled: f.enabled.checked, convert: f.convert.value,
-        url: f.inType.value === "other" ? f.inURL.value : `${f.inType.value}://${f.inHost.value.trim()}:${f.inPort.value.trim()}`,
+        url: {other: () => f.inURL.value, ndi: () => "ndi://" + f.inNDI.value.trim(), push: () => newKey ? "push://new" : pushed ? c.url : "push"}[f.inType.value]?.()
+          ?? `${f.inType.value}://${f.inHost.value.trim()}:${f.inPort.value.trim()}`,
         height: Number(f.height.value), pushes: [...$("#pushes").children].map(r => r.value()),
-        multicast: Object.assign({video: f.mcVideo.checked, group: group(f.mcHost, f.mcPort)},
+        multicast: Object.assign({video: f.mcVideo.checked, plain: f.mcFormat.value === "udp", group: group(f.mcHost, f.mcPort)},
           state.settings.aes67 ? {audio: f.mcAudio.checked, audioGroup: group(f.acHost, f.acPort)} : {}),
       });
       d.close();
@@ -511,6 +564,16 @@ const openAdd = () => {
   $("#scan-address").select();
 };
 $("#open-add").onclick = $("#empty-add").onclick = openAdd;
+
+// A channel that encoders send to: its edit dialog shows where to send.
+$("#add-encoder").onclick = e => run($("#scan-form"), e.currentTarget, "", async () => {
+  const before = new Set(state.channels.map(c => c.id));
+  await api("POST", "/channels", [{name: "Encoder", url: "push"}]);
+  $("#add").close();
+  await refresh();
+  const c = state.channels.find(c => !before.has(c.id));
+  if (c) openChannel(c.id);
+});
 
 $("#scan-form").onsubmit = e => {
   e.preventDefault();

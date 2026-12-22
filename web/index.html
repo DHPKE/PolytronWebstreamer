@@ -90,9 +90,9 @@
     <label>Address or range
       <input id="scan-address" placeholder="224.2.2.1:1234-1250" required autocomplete="off" spellcheck="false">
     </label>
-    <p class="hint">One address such as 224.2.2.1:1234. Several ports of one address: 224.2.2.1:1234-1250 or 224.2.2.1:1234,1236,1240. Several addresses: 239.1.1.1-20:1234. Plain UDP is assumed; addresses starting with rtp, srt, rtmp, rtsp or http also work.</p>
+    <p class="hint">One address such as 224.2.2.1:1234. Several ports of one address: 224.2.2.1:1234-1250 or 224.2.2.1:1234,1236,1240. Several addresses: 239.1.1.1-20:1234. Plain UDP is assumed; addresses starting with rtp, srt, rtmp, rtsp or http also work. Type <b>ndi</b> to find the NDI sources on the network.</p>
     <p class="error" role="alert"></p>
-    <div class="actions"><button type="button" data-close>Cancel</button><button class="primary" id="scan-button">Find channels</button></div>
+    <div class="actions"><button type="button" id="add-encoder" title="A channel that OBS, vMix or a hardware encoder sends to, with RTMP, SRT, RTSP or WebRTC">Channel for an encoder</button><span class="grow"></span><button type="button" data-close>Cancel</button><button class="primary" id="scan-button">Find channels</button></div>
   </form>
   <form id="found-form" hidden>
     <h3 id="found-title"></h3>
@@ -211,18 +211,26 @@
     <h2>Channel settings</h2>
     <label>Name <input name="name" required maxlength="100" autocomplete="off"></label>
     <label class="switch"><input type="checkbox" name="enabled"> Channel is on</label>
-    <h3>Input from the Polytron</h3>
+    <h3>Input</h3>
     <div class="addr">
       <label>Type
-        <select name="inType"><option value="udp">UDP</option><option value="rtp">RTP</option><option value="other">Other</option></select></label>
+        <select name="inType"><option value="udp">UDP</option><option value="rtp">RTP</option><option value="ndi">NDI</option><option value="push">Encoder sends here</option><option value="other">Other address</option></select></label>
       <label class="in-ip">Multicast address <input name="inHost" placeholder="224.2.2.1" autocomplete="off" spellcheck="false"></label>
       <label class="in-ip">Port <input name="inPort" inputmode="numeric" placeholder="1234" autocomplete="off"></label>
+      <label class="in-ndi">NDI source <input name="inNDI" list="ndi-sources" placeholder="STUDIO (Camera 1)" autocomplete="off" spellcheck="false"></label>
+      <button type="button" class="in-ndi" id="in-ndi-find">Find</button>
       <label class="in-other">Address <input name="inURL" placeholder="srt://server:9000" autocomplete="off" spellcheck="false"></label>
     </div>
-    <p class="hint">The multicast address and port the Polytron sends this stream to. UDP is plain MPEG-TS over UDP, as most modulators send it.</p>
+    <datalist id="ndi-sources"></datalist>
+    <div class="in-push">
+      <div id="in-push-links" class="links"></div>
+      <button type="button" id="in-push-key">New stream key</button>
+    </div>
+    <p class="hint" id="in-hint"></p>
     <h3>Multicast output</h3>
-    <div class="addr">
+    <div class="addr four">
       <label class="switch"><input type="checkbox" name="mcVideo"> Send</label>
+      <label>Format <select name="mcFormat"><option value="rtp">RTP</option><option value="udp">UDP</option></select></label>
       <label>Multicast address <input name="mcHost" placeholder="Automatic" autocomplete="off" spellcheck="false"></label>
       <label>Port <input name="mcPort" inputmode="numeric" placeholder="5004" autocomplete="off"></label>
     </div>
@@ -231,9 +239,9 @@
       <label>Multicast address <input name="acHost" placeholder="Automatic" autocomplete="off" spellcheck="false"></label>
       <label>Port <input name="acPort" inputmode="numeric" placeholder="5004" autocomplete="off"></label>
     </div>
-    <p class="hint">For VLC and decoders on the local network, announced with SAP. Several channels can share an address with different ports (two apart, such as 5004 and 5006). Empty: a free address is chosen.</p>
+    <p class="hint">For VLC and decoders on the local network, announced with SAP. RTP suits most decoders; UDP is plain MPEG-TS over UDP, as the Polytron sends it. Several channels can share an address with different ports (two apart, such as 5004 and 5006). Empty: a free address is chosen.</p>
     <h3>Send to another server</h3>
-    <p class="hint">For example YouTube or a second RTMP or SRT server.</p>
+    <p class="hint">For example YouTube, another RTMP, SRT or RTSP server, or a decoder at udp://address:port (MPEG-TS) or rtp://address:port.</p>
     <div id="pushes"></div>
     <button type="button" id="add-push">Add destination</button>
     <details>

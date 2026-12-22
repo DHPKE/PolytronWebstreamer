@@ -26,10 +26,11 @@ type Outputs struct {
 	WebRTC bool `json:"webrtc"`
 	RTMP   bool `json:"rtmp"`
 	SRT    bool `json:"srt"`
-	NDI    bool `json:"ndi"` // master only, needs the ndi-send helper
+	RTSP   bool `json:"rtsp"`
+	NDI    bool `json:"ndi"` // master only, needs the ndi-bridge helper
 }
 
-func (o Outputs) any() bool { return o.HLS || o.WebRTC || o.RTMP || o.SRT || o.NDI }
+func (o Outputs) any() bool { return o.HLS || o.WebRTC || o.RTMP || o.SRT || o.RTSP || o.NDI }
 
 // Push sends a channel to another server, such as YouTube.
 type Push struct {
@@ -212,7 +213,9 @@ func hasControl(s string) bool {
 	return strings.ContainsFunc(s, func(r rune) bool { return r < 32 || r == 127 })
 }
 
-// normalizeInput accepts "239.1.1.1:1234" as well as full addresses.
+// normalizeInput accepts "239.1.1.1:1234" as well as full addresses,
+// "ndi://MACHINE (Source)" for an NDI source, and "push" for a channel that
+// encoders send to (see settlePush).
 func normalizeInput(s string) (string, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -220,6 +223,23 @@ func normalizeInput(s string) (string, error) {
 	}
 	if hasControl(s) {
 		return "", errors.New("the address contains characters that are not allowed")
+	}
+	// NDI names contain spaces and brackets, so they are not parsed as an address.
+	if name, ok := cutPrefixFold(s, ndiScheme); ok {
+		name = strings.TrimSpace(name)
+		if name == "" || len(name) > 256 {
+			return "", errors.New("enter the name of the NDI source, for example STUDIO (Camera 1)")
+		}
+		return ndiScheme + name, nil
+	}
+	if strings.EqualFold(s, "push") {
+		return pushScheme, nil
+	}
+	if key, ok := cutPrefixFold(s, pushScheme); ok {
+		if key != "" && key != "new" && !pushKeyPattern.MatchString(key) {
+			return "", errors.New("this stream key is not valid")
+		}
+		return pushScheme + key, nil
 	}
 	if !strings.Contains(s, "://") {
 		s = "udp://" + s
@@ -248,6 +268,34 @@ func normalizeInput(s string) (string, error) {
 	return "", fmt.Errorf("%q addresses are not supported", u.Scheme)
 }
 
+// Pushed inputs: encoders send to the engine path in/<key>.
+const pushScheme = "push://"
+
+var pushKeyPattern = regexp.MustCompile(`^[0-9a-f]{24}$`)
+
+func pushPath(key string) string { return "in/" + key }
+
+// settlePush gives a pushed input its stream key: the old one when the input
+// was pushed before, a new one when there was none or "push://new" asks for one.
+func settlePush(addr, old string) string {
+	key, ok := strings.CutPrefix(addr, pushScheme)
+	if !ok {
+		return addr
+	}
+	if key != "new" && strings.HasPrefix(old, pushScheme) && len(old) > len(pushScheme) {
+		return old
+	}
+	return pushScheme + randomHex(12)
+}
+
+func cutPrefixFold(s, prefix string) (string, bool) {
+	if len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix) {
+		return s[len(prefix):], true
+	}
+	return s, false
+}
+
+// normalizePush checks a destination a channel is sent to.
 func normalizePush(s string) (string, error) {
 	s = strings.TrimSpace(s)
 	u, err := url.Parse(s)
@@ -255,8 +303,37 @@ func normalizePush(s string) (string, error) {
 		return "", errors.New("the destination address is not valid")
 	}
 	switch u.Scheme {
-	case "rtmp", "rtmps", "srt":
+	case "rtmp", "rtmps", "srt", "rtsp", "rtsps":
+		return s, nil
+	case "udp", "rtp":
+		if p, err := strconv.Atoi(u.Port()); err != nil || p < 1 || p > 65535 {
+			return "", errors.New("add the port, for example udp://192.168.1.50:1234")
+		}
 		return s, nil
 	}
-	return "", errors.New("destinations must start with rtmp://, rtmps:// or srt://")
+	return "", errors.New("destinations must start with rtmp://, rtmps://, srt://, rtsp://, udp:// or rtp://")
+}
+
+// pushFormat is how FFmpeg sends to a destination: the container and options.
+func pushFormat(dest string) []string {
+	scheme, _, _ := strings.Cut(dest, "://")
+	switch scheme {
+	case "srt":
+		return []string{"-f", "mpegts", dest}
+	case "udp":
+		// MPEG-TS straight over UDP, 7 packets of 188 bytes each, like the Polytron sends.
+		return []string{"-f", "mpegts", addQuery(dest, "pkt_size=1316")}
+	case "rtp":
+		return []string{"-f", "rtp_mpegts", addQuery(dest, "pkt_size=1328")}
+	case "rtsp", "rtsps":
+		return []string{"-f", "rtsp", "-rtsp_transport", "tcp", dest}
+	}
+	return []string{"-f", "flv", dest}
+}
+
+func addQuery(u, q string) string {
+	if strings.Contains(u, "?") {
+		return u + "&" + q
+	}
+	return u + "?" + q
 }

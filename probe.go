@@ -34,6 +34,7 @@ type Program struct {
 	Preview    string  `json:"preview,omitempty"`
 
 	videoIndex, audioIndex int
+	ndi                    bool // picture and sound come as two raw inputs from ndi-bridge
 }
 
 type probeStream struct {
@@ -51,6 +52,9 @@ type probeStream struct {
 
 // inputArgs are the ffmpeg options that open an address reliably.
 func inputArgs(addr, inputIP string) []string {
+	if strings.HasPrefix(addr, ndiScheme) {
+		return []string{ndiInput} // ndi-bridge puts its inputs here
+	}
 	u, err := url.Parse(addr)
 	if err != nil {
 		return []string{"-i", addr}
@@ -79,6 +83,9 @@ func inputArgs(addr, inputIP string) []string {
 func probe(ctx context.Context, addr, inputIP string) ([]Program, error) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
+	if source, ok := strings.CutPrefix(addr, ndiScheme); ok {
+		return ndiProbe(ctx, source)
+	}
 	args := []string{"-v", "error", "-of", "json", "-show_programs", "-show_streams",
 		"-analyzeduration", "4000000", "-probesize", "10000000"}
 	cmd := exec.CommandContext(ctx, *ffprobePath, append(args, inputArgs(addr, inputIP)...)...)
@@ -177,7 +184,8 @@ func snapshot(ctx context.Context, addr, inputIP string, p Program) string {
 	args := append([]string{"-v", "error", "-nostdin"}, inputArgs(addr, inputIP)...)
 	args = append(args, "-map", mapVideo(p), "-frames:v", "1", "-vf", "scale=320:180",
 		"-q:v", "6", "-f", "image2pipe", "-c:v", "mjpeg", "pipe:1")
-	b, err := exec.CommandContext(ctx, *ffmpegPath, args...).Output()
+	path, args := ffmpegCommand(addr, false, args)
+	b, err := exec.CommandContext(ctx, path, args...).Output()
 	if err != nil || len(b) == 0 {
 		return ""
 	}
@@ -192,6 +200,9 @@ func mapVideo(p Program) string {
 }
 
 func mapAudio(p Program) string {
+	if p.ndi {
+		return "1:a:0"
+	}
 	if p.Number > 0 {
 		return fmt.Sprintf("0:p:%d:a:0", p.Number)
 	}
@@ -333,7 +344,8 @@ type Found struct {
 
 func scan(ctx context.Context, addrs []string, inputIP string) ([]Found, error) {
 	var alive []string
-	if len(addrs) == 1 {
+	if len(addrs) == 1 || strings.HasPrefix(addrs[0], ndiScheme) {
+		// NDI sources that were listed are sending.
 		alive = addrs
 	} else {
 		ok := make([]bool, len(addrs))

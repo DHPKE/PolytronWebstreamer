@@ -1,6 +1,6 @@
 # Polytron Webstreamer
 
-Receives TV channels from a Polytron headend over UDP multicast and offers them as HLS, WebRTC, RTMP and SRT, on a website of its own, as multicast with SAP and as NDI on the local network. Everything is set up in a web interface.
+Receives TV channels from a Polytron headend over UDP multicast and offers them as HLS, WebRTC, RTMP, SRT and RTSP, on a website of its own, as multicast with SAP and as NDI on the local network. Besides the Polytron it takes NDI sources, streams it fetches (SRT, RTMP, RTSP, HLS) and streams that encoders send to it (RTMP, SRT, RTSP, WebRTC); every input can go out in every format. Everything is set up in a web interface.
 
 ## Run it
 
@@ -15,6 +15,27 @@ Open `http://<address of the machine>:8080` (the administration; once the websit
 If the machine has several network ports, choose the one connected to the Polytron under **Settings**.
 
 The Polytron sends each stream to a multicast address and port, often one address with a different port per stream. Search for them with a port range such as `224.2.2.1:1234-1250`. Each channel's input (UDP or RTP, address and port) can be changed later under **Edit**; the tile shows where it receives from.
+
+### Inputs and outputs
+
+Every input is turned into one stream on the server, and every output is made from that stream, so any input works with any output.
+
+| Input (Edit → Input → Type) | How |
+| --- | --- |
+| UDP, RTP | Multicast or unicast MPEG-TS, address and port, as the Polytron sends |
+| NDI | An NDI source, written `MACHINE (Name)`; **Find** lists them, or type `ndi` in **Add channels** to add several with still pictures. Needs the NDI helper (see NDI below) |
+| Encoder sends here | The server receives: **Add channels → Channel for an encoder**. Its Edit dialog (and **Addresses**) shows where to send: RTMP server `rtmp://SERVER:1935/in` with the stream key (for OBS: Server and Stream Key), `srt://SERVER:8890?streamid=publish:in/KEY`, `rtsp://SERVER:8554/in/KEY`, or WebRTC/WHIP `http://SERVER:8080/in/KEY/whip`. The stream key is the password; **New stream key** replaces it and disconnects the old sender |
+| Other address | Streams the server fetches: `srt://`, `rtmp://`, `rtsp://`, `http(s)://` (HLS) |
+
+| Output | Where |
+| --- | --- |
+| HLS, WebRTC, RTMP, SRT, RTSP | Switches on each channel; addresses under **Addresses** |
+| Website and player page | See Website below |
+| Multicast | RTP or plain UDP (MPEG-TS), announced with SAP; see Multicast below |
+| AES67, NDI | See below |
+| Send to another server | Edit → Add destination: `rtmp://`, `rtmps://`, `srt://`, `rtsp://`, or a decoder at `udp://address:port` (MPEG-TS) or `rtp://address:port` |
+
+Raw NDI pictures and everything browsers cannot play (MPEG-2, interlaced, VP8 from WebRTC) are converted to H.264; H.264 that browsers can play is passed through.
 
 ### Edge servers
 
@@ -42,26 +63,27 @@ Edges and master talk over HTTPS and RTSPS with their own certificates, so the c
 
 ### Multicast for VLC, decoders and audio networks
 
-- The **Multicast** switch on a channel sends it on the local network as MPEG-TS over RTP (picture as it is streamed, AAC sound, the channel name as the service name). Each channel gets its own group, starting at `239.255.20.1:5004`; another one can be set under **Edit → Advanced**.
+- The **Multicast** switch on a channel sends it on the local network as MPEG-TS over RTP (picture as it is streamed, AAC sound, the channel name as the service name); under **Edit → Multicast output → Format** it can be plain UDP instead, as the Polytron sends. Each channel gets its own group, starting at `239.255.20.1:5004`; another one can be set under **Edit → Advanced**.
 - The server announces every multicast channel with SAP (RFC 2974) to `239.255.255.255:9875`. In VLC open **View → Playlist → Local Network → Network streams (SAP)**: the channels appear under the server's name. Decoders that read SAP list them the same way; others take the address from **Addresses** (`rtp://@239.255.20.1:5004`).
 - **AES67 sound is optional** and off until **Settings → Offer AES67 sound** is switched on. Then each channel has an **AES67** switch: 48 kHz, 24 bit, stereo, 1 ms packets, groups from `239.255.30.1:5004`, announced with SAP. AES67 devices expect a PTP clock: keep the server's clock on the network's PTP grandmaster with linuxptp (`ptp4l` and `phc2sys`) and enter the grandmaster's ID and domain under **Settings → PTP clock**. Without PTP the sound still plays in VLC and most receivers, but drifts against PTP-locked devices.
 - Choose the network port for multicast and how many routers it may cross (TTL, default 8) under **Settings**. On a server with several ports choose the port explicitly: "Automatic" follows the default route. Switches with IGMP snooping need an IGMP querier on the network, otherwise receivers miss the groups. Only the master sends multicast.
 
 ### NDI
 
+- An NDI source can be a channel's input (see Inputs and outputs above): its picture is encoded to H.264 and its sound to AAC, so it plays everywhere. A channel cannot take its own NDI output as its input.
 - The **NDI** switch on a channel offers it as an NDI source on the local network, named `SERVER (Channel name)`. NDI receivers such as NDI Studio Monitor, vMix or OBS list it. The picture goes out as full-resolution NDI (4:2:2, progressive; interlaced channels are deinterlaced), the sound as 48 kHz stereo. Each channel costs about 100 to 150 Mbit/s for 1080p and one processor core for the conversion, so switch it on only where it is used.
-- NDI needs the small helper `ndi-send` (in `tools/ndi-send`) and the NDI runtime. Neither is in the Docker image or this repository: the NDI SDK has its own license and must be downloaded from [ndi.video](https://ndi.video/for-developers/ndi-sdk/) by whoever builds it. Without them the switch is greyed out and says why.
+- NDI needs the small helper `ndi-bridge` (in `tools/ndi-bridge`) and the NDI runtime. Neither is in the Docker image or this repository: the NDI SDK has its own license and must be downloaded from [ndi.video](https://ndi.video/for-developers/ndi-sdk/) by whoever builds it. Without them the switch is greyed out and says why.
 - To install on the server (Debian or Ubuntu):
 
   ```sh
   # Download the NDI SDK for Linux from ndi.video, run Install_NDI_SDK_v6_Linux.sh and accept the license.
   sudo apt install build-essential
-  make -C tools/ndi-send NDI_SDK="$HOME/NDI SDK for Linux"
-  sudo install tools/ndi-send/ndi-send /usr/local/bin/
+  make -C tools/ndi-bridge NDI_SDK="$HOME/NDI SDK for Linux"
+  sudo install tools/ndi-bridge/ndi-bridge /usr/local/bin/
   sudo install "$HOME/NDI SDK for Linux/lib/x86_64-linux-gnu/libndi.so.6" /usr/local/lib/ && sudo ldconfig
   ```
 
-  Or leave the library where it is and start the server with `NDI_RUNTIME_DIR_V6="$HOME/NDI SDK for Linux/lib/x86_64-linux-gnu"`. `ndi-send --check` prints the NDI version when everything is in place; the server checks the same at start (option `-ndi-send` for another path).
+  Or leave the library where it is and start the server with `NDI_RUNTIME_DIR_V6="$HOME/NDI SDK for Linux/lib/x86_64-linux-gnu"`. `ndi-bridge check` prints the NDI version when everything is in place, and `ndi-bridge list` the sources it sees; the server checks the same at start (option `-ndi` for another path).
 - License points of the NDI SDK (read the whole agreement in the SDK): keep the SDK up to date, mark NDI® as a trademark of Vizrt NDI AB, and do not pass SDK files on except those its documentation lists as redistributable. **A fixed-purpose appliance (a locked box, embedded Linux, a locked cloud image) needs a commercial license from NDI**; a normal Linux server that its owner can change is covered by the free SDK license.
 - NDI HX (compressed H.264/H.265 NDI) needs NDI's Advanced SDK and is not built.
 
@@ -86,8 +108,9 @@ Use Docker inside WSL 2 for development with the test channels. Real multicast f
 | 8443 TCP | The same over HTTPS; edges talk to the master here |
 | 8322 TCP | Edges fetch the channels from the master (RTSPS, only with the edge's key) |
 | 8189 UDP and TCP | WebRTC video |
-| 1935 TCP | RTMP |
-| 8890 UDP | SRT |
+| 1935 TCP | RTMP, viewing and encoders sending |
+| 8890 UDP | SRT, viewing and encoders sending |
+| 8554 TCP | RTSP, viewing (channels with RTSP on) and encoders sending |
 | 9875 UDP out | SAP announcements to `239.255.255.255` |
 | 5353 UDP, 5960 and up TCP | NDI: sources are announced with mDNS, each channel is sent from its own port |
 | 5004 UDP out | Multicast channels and AES67 (`239.255.20.x`, `239.255.30.x`, or the groups set per channel) |

@@ -1,4 +1,4 @@
 data/
 dist/
 /streamserver
-/tools/ndi-send/ndi-send
+/tools/ndi-bridge/ndi-bridge

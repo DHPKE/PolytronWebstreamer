@@ -25,6 +25,7 @@ import (
 // Multicast is the multicast output of one channel. Groups are "address:port".
 type Multicast struct {
 	Video      bool   `json:"video"` // MPEG-TS over RTP
+	Plain      bool   `json:"plain"` // MPEG-TS straight over UDP instead, like the Polytron sends
 	Group      string `json:"group"`
 	Audio      bool   `json:"audio"` // AES67
 	AudioGroup string `json:"audioGroup"`
@@ -91,6 +92,16 @@ func inputAddr(c Channel) (ip net.IP, key string) {
 // an address and port the server receives from, nor one another output uses.
 // A switched-on output without a group gets a group of its own: receivers then
 // only get the channels they join.
+// checkChannels runs the checks that involve more than one field or channel.
+func checkChannels(list []Channel) error {
+	for _, c := range list {
+		if err := ndiLoop(c); err != nil {
+			return err
+		}
+	}
+	return checkMulticast(list)
+}
+
 func checkMulticast(channels []Channel) error {
 	inputs := map[string]string{} // "address:port": the channel that receives from it
 	inputIPs := map[string]bool{} // groups the server receives from
@@ -205,16 +216,20 @@ type session struct {
 
 func sessionID(key string) uint32 { return crc32.ChecksumIEEE([]byte(key)) }
 
-// sdpVideo describes a channel as MPEG-TS over RTP.
+// sdpVideo describes a channel as MPEG-TS over RTP, or straight over UDP.
 func sdpVideo(c Channel, server, origin string, ttl int) (session, error) {
 	ip, port, err := splitGroup(c.Multicast.Group)
 	if err != nil {
 		return session{}, err
 	}
 	key := c.ID + "/video"
+	media := "RTP/AVP 33\r\na=rtpmap:33 MP2T/90000"
+	if c.Multicast.Plain {
+		media = "udp 33" // VLC and IPTV receivers read this as plain UDP with MPEG-TS
+	}
 	body := fmt.Sprintf("s=%s\r\ni=%s\r\nc=IN IP4 %s/%d\r\nt=0 0\r\na=tool:Polytron Webstreamer\r\na=type:broadcast\r\n"+
-		"a=x-plgroup:%s\r\na=recvonly\r\nm=video %d RTP/AVP 33\r\na=rtpmap:33 MP2T/90000\r\n",
-		c.Name, server, ip, ttl, server, port)
+		"a=x-plgroup:%s\r\na=recvonly\r\nm=video %d %s\r\n",
+		c.Name, server, ip, ttl, server, port, media)
 	return newSession(key, ip, origin, body), nil
 }
 

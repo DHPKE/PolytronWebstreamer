@@ -86,6 +86,7 @@ func (s *Server) handler() http.Handler {
 	admin("PUT /api/certificate", s.uploadCertificate)
 	admin("DELETE /api/certificate", s.removeCertificate)
 	only("master", "POST /api/scan", s.scan)
+	only("master", "GET /api/ndi/sources", s.listNDI)
 	only("master", "POST /api/channels", s.addChannels)
 	only("master", "PUT /api/channels/{id}", s.changeChannel)
 	only("master", "DELETE /api/channels/{id}", s.deleteChannel)
@@ -103,6 +104,8 @@ func (s *Server) handler() http.Handler {
 	// Viewers use one port for everything a browser needs.
 	mux.Handle("/live/", s.balance(engineProxy(engineHLS)))
 	mux.Handle("/rtc/", engineProxy(engineWebRTC))
+	// Encoders that send WebRTC (WHIP) to a pushed channel.
+	mux.Handle("/in/", engineProxy(engineWebRTC))
 	return secure(mux)
 }
 
@@ -311,7 +314,7 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 		reply(w, map[string]any{
 			"role": "edge", "channels": cfg.Channels, "status": status, "master": master,
 			"found":   s.cluster.foundMasters(),
-			"outputs": map[string]int{"rtmp": portRTMP, "srt": portSRT},
+			"outputs": map[string]int{"rtmp": portRTMP, "srt": portSRT, "rtsp": portRTSP},
 			"https":   https,
 		})
 		return
@@ -330,8 +333,8 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 		"site":      cfg.Site.withDefaults(cfg.Channels),
 		"https":     https,
 		"machine": map[string]any{"ports": networkPorts(), "encoders": s.manager.encoders,
-			"ndi": s.manager.ndiVersion, "ndiProblem": s.manager.ndiProblem},
-		"outputs": map[string]int{"rtmp": portRTMP, "srt": portSRT},
+			"ndi": ndiVersion, "ndiProblem": ndiProblem},
+		"outputs": map[string]int{"rtmp": portRTMP, "srt": portSRT, "rtsp": portRTSP},
 	})
 }
 
@@ -340,7 +343,26 @@ func (s *Server) scan(w http.ResponseWriter, r *http.Request) {
 	if !read(w, r, &q) {
 		return
 	}
-	addrs, err := expandRange(q.Address)
+	var addrs []string
+	var err error
+	switch a := strings.TrimSpace(q.Address); {
+	case strings.EqualFold(a, "ndi"):
+		// All NDI sources on the network.
+		var list []string
+		if list, err = ndiSources(r.Context()); err == nil && len(list) == 0 {
+			err = errors.New("no NDI sources were found on the network")
+		}
+		for _, n := range list {
+			addrs = append(addrs, ndiScheme+n)
+		}
+	case len(a) > len(ndiScheme) && strings.EqualFold(a[:len(ndiScheme)], ndiScheme):
+		var addr string
+		if addr, err = normalizeInput(a); err == nil {
+			addrs = []string{addr}
+		}
+	default:
+		addrs, err = expandRange(q.Address)
+	}
 	if err != nil {
 		fail(w, http.StatusBadRequest, err)
 		return
@@ -356,6 +378,15 @@ func (s *Server) scan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	reply(w, map[string]any{"searched": len(addrs), "found": found})
+}
+
+func (s *Server) listNDI(w http.ResponseWriter, r *http.Request) {
+	list, err := ndiSources(r.Context())
+	if err != nil {
+		fail(w, http.StatusBadGateway, err)
+		return
+	}
+	reply(w, map[string]any{"sources": append([]string{}, list...)})
 }
 
 func cleanName(name string) (string, error) {
@@ -384,11 +415,11 @@ func (s *Server) addChannels(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				return err
 			}
-			c.Channels = append(c.Channels, Channel{ID: newID(name, c.Channels), Name: name, URL: addr, Program: n.Program,
+			c.Channels = append(c.Channels, Channel{ID: newID(name, c.Channels), Name: name, URL: settlePush(addr, ""), Program: n.Program,
 				Enabled: true, Convert: "auto", Outputs: Outputs{HLS: true, WebRTC: true}, Pushes: []Push{}})
 		}
 		// A search over the server's own multicast groups finds its output; receiving that would loop.
-		return checkMulticast(c.Channels)
+		return checkChannels(c.Channels)
 	})
 	s.finish(w, err)
 }
@@ -432,6 +463,7 @@ func (s *Server) changeChannel(w http.ResponseWriter, r *http.Request) {
 			if n.URL, err = normalizeInput(n.URL); err != nil {
 				return err
 			}
+			n.URL = settlePush(n.URL, c.Channels[i].URL)
 			if n.Convert != "auto" && n.Convert != "always" && n.Convert != "never" {
 				return errors.New("unknown conversion setting")
 			}
@@ -450,7 +482,7 @@ func (s *Server) changeChannel(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			c.Channels[i] = n
-			return checkMulticast(c.Channels)
+			return checkChannels(c.Channels)
 		}
 		return errNoChannel
 	}))

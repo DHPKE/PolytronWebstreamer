@@ -22,8 +22,6 @@ type Manager struct {
 	dir    string // previews
 
 	encoders []string // hardware encoders that work on this machine
-	// NDI: the runtime's version when the ndi-send helper works, otherwise why not.
-	ndiVersion, ndiProblem string
 
 	mu       sync.Mutex
 	channels map[string]*running
@@ -177,12 +175,8 @@ func (m *Manager) applyChannel(cfg Config, c Channel) {
 	for id, p := range wanted {
 		if r.pushes[id] == nil {
 			r.pushes[id] = startProc(m.ctx, m.followSpec(c.ID, p.URL, r, func() []string {
-				format := "flv"
-				if strings.HasPrefix(p.URL, "srt:") {
-					format = "mpegts"
-				}
 				// Copied AAC from the engine loses the sound on the way (seen with SRT), so it is encoded again.
-				return []string{"-map", "0", "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-f", format, p.URL}
+				return append([]string{"-map", "0", "-c:v", "copy", "-c:a", "aac", "-b:a", "160k"}, pushFormat(p.URL)...)
 			}))
 		}
 	}
@@ -195,7 +189,7 @@ func (m *Manager) applyMulticast(cfg Config, c Channel, r *running) {
 	ttl := multicastTTL(cfg)
 	vkey, akey := "", ""
 	if c.Multicast.Video && c.Multicast.Group != "" {
-		vkey = fmt.Sprint("ts|", c.Multicast.Group, "|", ttl, "|", cfg.MulticastIP, "|", c.Name)
+		vkey = fmt.Sprint("ts|", c.Multicast.Group, "|", c.Multicast.Plain, "|", ttl, "|", cfg.MulticastIP, "|", c.Name)
 	}
 	if cfg.AES67 && c.Multicast.Audio && c.Multicast.AudioGroup != "" {
 		akey = fmt.Sprint("aes67|", c.Multicast.AudioGroup, "|", ttl, "|", cfg.MulticastIP)
@@ -205,7 +199,10 @@ func (m *Manager) applyMulticast(cfg Config, c Channel, r *running) {
 		r.mcast = nil
 	}
 	if r.mcast == nil && vkey != "" {
-		dest := fmt.Sprintf("rtp://%s?ttl=%d&pkt_size=1328", c.Multicast.Group, ttl)
+		format, dest := "rtp_mpegts", fmt.Sprintf("rtp://%s?ttl=%d&pkt_size=1328", c.Multicast.Group, ttl)
+		if c.Multicast.Plain {
+			format, dest = "mpegts", fmt.Sprintf("udp://%s?ttl=%d&pkt_size=1316", c.Multicast.Group, ttl)
+		}
 		if cfg.MulticastIP != "" {
 			dest += "&localaddr=" + cfg.MulticastIP
 		}
@@ -213,7 +210,7 @@ func (m *Manager) applyMulticast(cfg Config, c Channel, r *running) {
 			// The names show up in decoders that read the MPEG-TS service list instead of SAP.
 			return []string{"-map", "0", "-c:v", "copy", "-c:a", "aac", "-b:a", "160k",
 				"-metadata", "service_name=" + c.Name, "-metadata", "service_provider=" + hostName(),
-				"-f", "rtp_mpegts", dest}
+				"-f", format, dest}
 		})
 		spec.label = c.ID + " multicast"
 		r.mcast = startProc(m.ctx, spec)
@@ -304,7 +301,26 @@ func (m *Manager) ingestSpec(key string, cfg Config, c Channel, r *running) proc
 		key:   key,
 		label: c.ID + " input",
 		command: func(ctx context.Context) (string, []string, error) {
-			list, err := probe(ctx, c.URL, cfg.InputIP)
+			src := m.inputURL(c)
+			if key, ok := strings.CutPrefix(c.URL, pushScheme); ok {
+				// Notice an encoder within half a second instead of probing again and again.
+				for i := 0; !m.engine.pathReady(ctx, pushPath(key)); i++ {
+					if i == 0 {
+						r.mu.Lock()
+						r.problem = "waiting for an encoder to send to this channel"
+						r.mu.Unlock()
+					}
+					select {
+					case <-ctx.Done():
+						return "", nil, ctx.Err()
+					case <-time.After(500 * time.Millisecond):
+					}
+				}
+			}
+			list, err := probe(ctx, src, cfg.InputIP)
+			if err != nil && strings.HasPrefix(c.URL, pushScheme) {
+				err = errors.New("waiting for an encoder to send to this channel")
+			}
 			var p Program
 			if err == nil {
 				p, err = pickProgram(list, c.Program)
@@ -328,7 +344,8 @@ func (m *Manager) ingestSpec(key string, cfg Config, c Channel, r *running) proc
 				go m.apply()
 				return "", nil, errors.New("starting")
 			}
-			return *ffmpegPath, m.ingestArgs(cfg, c, p, convert), nil
+			path, args := ffmpegCommand(src, p.audioIndex >= 0, m.ingestArgs(cfg, c, src, p, convert))
+			return path, args, nil
 		},
 		onStdout: func(rd io.Reader) {
 			watchProgress(rd, 15*time.Second, func() {
@@ -348,6 +365,9 @@ func (m *Manager) ingestSpec(key string, cfg Config, c Channel, r *running) proc
 
 // needsConvert decides whether browsers can play the input as it is.
 func needsConvert(c Channel, p Program) bool {
+	if p.Video == "rawvideo" {
+		return true // NDI arrives as raw pictures, which must be encoded whatever the setting
+	}
 	switch c.Convert {
 	case "always":
 		return true
@@ -358,7 +378,15 @@ func needsConvert(c Channel, p Program) bool {
 		(c.Outputs.WebRTC && p.BFrames) || (c.Height > 0 && p.Height > c.Height)
 }
 
-func (m *Manager) ingestArgs(cfg Config, c Channel, p Program, convert bool) []string {
+// inputURL is where FFmpeg reads a channel: a pushed channel from its engine path.
+func (m *Manager) inputURL(c Channel) string {
+	if key, ok := strings.CutPrefix(c.URL, pushScheme); ok {
+		return m.engine.internalURL(pushPath(key))
+	}
+	return c.URL
+}
+
+func (m *Manager) ingestArgs(cfg Config, c Channel, src string, p Program, convert bool) []string {
 	stream := needsStream(cfg, c)
 	encoder := ""
 	if stream && convert {
@@ -374,7 +402,7 @@ func (m *Manager) ingestArgs(cfg Config, c Channel, p Program, convert bool) []s
 		// Only the preview needs decoding here, so key frames are enough.
 		args = append(args, "-skip_frame", "nokey")
 	}
-	args = append(args, inputArgs(c.URL, cfg.InputIP)...)
+	args = append(args, inputArgs(src, cfg.InputIP)...)
 
 	if stream {
 		args = append(args, "-map", mapVideo(p))
@@ -405,6 +433,10 @@ func videoArgs(encoder string, p Program, maxHeight int) []string {
 	filter := fmt.Sprintf("scale=w='trunc(%d*dar/2)*2':h=%d,setsar=1", h, h)
 	if p.Interlaced {
 		filter = "yadif=mode=send_frame:deint=interlaced," + filter
+		if p.ndi {
+			// Raw pictures carry no field order; NDI sends the upper field first.
+			filter = "setfield=tff," + filter
+		}
 	}
 	kbit := 2000
 	switch {
