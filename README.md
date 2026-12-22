@@ -24,7 +24,7 @@ Every input is turned into one stream on the server, and every output is made fr
 | --- | --- |
 | UDP, RTP | Multicast or unicast MPEG-TS, address and port, as the Polytron sends |
 | NDI | An NDI source, written `MACHINE (Name)`; **Find** lists them, or type `ndi` in **Add channels** to add several with still pictures. Needs the NDI helper (see NDI below) |
-| Encoder sends here | The server receives: **Add channels → Channel for an encoder**. Its Edit dialog (and **Addresses**) shows where to send: RTMP server `rtmp://SERVER:1935/in` with the stream key (for OBS: Server and Stream Key), `srt://SERVER:8890?streamid=publish:in/KEY`, `rtsp://SERVER:8554/in/KEY`, or WebRTC/WHIP `http://SERVER:8080/in/KEY/whip`. The stream key is the password; **New stream key** replaces it and disconnects the old sender |
+| Encoder sends here | The server receives: **Add channels → Channel for an encoder**. Its Edit dialog (and **Addresses**) shows where to send: RTMP server `rtmp://SERVER:1935/in` with the stream key (for OBS: Server and Stream Key), `srt://SERVER:8890?streamid=publish:in/KEY`, `rtsp://SERVER:8554/in/KEY`, or WebRTC/WHIP `http://SERVER:8080/in/KEY/whip`. The stream key is the password; **New stream key** replaces it and disconnects the old sender. Devices with only one address field take `rtmp://SERVER:1935/in/KEY`. RTMP, SRT and RTSP sending is not encrypted, so use it on your own network or a VPN |
 | Other address | Streams the server fetches: `srt://`, `rtmp://`, `rtsp://`, `http(s)://` (HLS) |
 
 | Output | Where |

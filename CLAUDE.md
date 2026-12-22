@@ -120,10 +120,10 @@ A Linux server that reads UDP multicast video from Polytron modulators (they sen
 ## Any-to-any tested in WSL (demo master, MediaMTX 1.23.0, FFmpeg 7.1, NDI 6.4.0.2)
 
 - **Encoder inputs:** three channels for encoders showed "waiting for an encoder"; FFmpeg sent 720p H.264 with AAC over RTMP, SRT and RTSP to their addresses, and each went live (the first about 11 s after the sender started, mostly probing) and played as HLS and RTSP. A wrong stream key was refused by the RTMP server. **WHIP:** Chromium sent a canvas picture and a tone with WebRTC to `/in/<key>/whip`; the channel went live with VP8 and Opus, converted to H.264 and AAC, and played as HLS.
-- **NDI input:** `ndi-bridge receive` of the demo's own NDI output, 30 s into a file: 25 fps, sound 30.00 s long with the 440 Hz test tone and only 2 breaks (both at the start), picture and sound within 20 ms of each other throughout. As a channel: live after 3 s, played as HLS and RTSP (H.264 1024×576 with AAC). The search `ndi` found all three sources with still pictures; a channel receiving its own NDI output was refused.
+- **NDI input:** `ndi-bridge receive` of the demo's own NDI output, 30 s into a file: 25 fps, sound 30.00 s long with the 440 Hz test tone and only 2 breaks; the writer's counts show the one gap filled and the one cut both in the first 10 s, and picture and sound written within 20 ms of each other at 10, 20 and 30 s (counts, not measured in the file). As a channel: live after 3 s, played as HLS and RTSP (H.264 1024×576 with AAC). The search `ndi` found all three sources with still pictures; a channel receiving its own NDI output was refused.
 - **Owner's examples in Chromium:** UDP → WebRTC (Sträußelsaal over WHEP, 1280 wide, playing) and NDI → HLS (the NDI channel with only HLS on, 1024 wide, playing).
 - **Outputs:** plain UDP multicast received with ffprobe, announced as `m=video 5010 udp 33` and played by VLC 3.0.24 from its SAP list (H.264 720p and AAC, 440 frames, nothing corrupt). A `udp://127.0.0.1:6000` destination arrived. An RTSP viewer from the network address was counted and disconnected when RTSP was switched off. RTMP in → NDI out arrived at 25 fps with the sender's tone.
-- Not tested: real encoders (OBS, vMix, hardware), NDI sources from other machines and other vendors (camera NDI, NDI HX), lip-sync over hours, WHIP across NAT, and a source with an alpha channel (BGRA) or interlaced NDI.
+- Not tested: edges after the change to `mayUse` and the RTSP address (the edge unit tests pass), real encoders (OBS, vMix, hardware), NDI sources from other machines and other vendors (camera NDI, NDI HX), lip-sync over hours, WHIP across NAT, and a source with an alpha channel (BGRA) or interlaced NDI.
 
 ## Multicast tested in WSL (same setup as the edges below)
 
@@ -141,7 +141,7 @@ A Linux server that reads UDP multicast video from Polytron modulators (they sen
 
 - Master in the normal network and two edges in network namespaces (`ip netns`) on a virtual switch. This gives each its own ports without Docker. Three channels: MPEG-2 SD interlaced, H.264 1080i, H.264 720p.
 - Both edges found the master by broadcast. Connect, the code on both sides and Accept in the real interface in Chromium. Strangers cannot accept. Decline: the edge shows it, and the request cannot be accepted afterwards. A typed address is moved to HTTPS by itself.
-- **Encryption:** a capture on the switch showed only TLS (8443) and RTSPS (8322) between edge and master; neither the key nor channel names appear in it. Plain RTSP is refused from the network. Uploading a browser certificate did not disturb the edges.
+- **Encryption:** a capture on the switch showed only TLS (8443) and RTSPS (8322) between edge and master; neither the key nor channel names appear in it. Plain RTSP was refused from the network (before RTSP output existed; now it is refused unless the channel's RTSP output is on). Uploading a browser certificate did not disturb the edges.
 - **Load:** 100 simulated HLS viewers (a Go program that fetches playlists and segments like a player) opened the master's HLS address and were split 50/50 over the two edges. 390 Mbit/s in total, no failures, no viewer waited more than 3.3 s for a new 2-second segment. Each edge used about a quarter of one core for 50 viewers; relaying three channels costs about 13 % of one core when idle. The master served no viewers.
 - **Browser:** 8 players at once on the master's watch page were split 4/4 over the edges and all ran at 25 pictures per second, 1080i included (WebRTC). The SD channel converted with `h264_nvenc` plays 16:9 (1024×576). When edge 1 was killed, its four players moved to edge 2.
 - The public address shows up as a WebRTC candidate on the master and, from the address for viewers, on the edge.
@@ -151,7 +151,7 @@ A Linux server that reads UDP multicast video from Polytron modulators (they sen
 - Chromium played the watch page served by the master over WebRTC from the edge. After the edge was killed, the player continued from the master after about 6 to 8 seconds.
 - Viewers on the edge are counted on the master. The plain HLS address on the master redirects to the edge, and FFmpeg played it.
 - Switching HLS off on the master made the edge refuse HLS within seconds.
-- RTSP on the master refuses strangers, unknown edges and the internal password from the network.
+- RTSP on the master refuses strangers, unknown edges and the internal password from the network (strangers now get channels whose RTSP output is on).
 - Removing an edge ends its connections at once. Disconnecting on the edge removes it on the master. A restarted edge reconnects by itself. An edge that is not connected can become a master.
 - `go test ./...` also covers the access rules for edges, the order of servers and how a crowd of viewers is spread.
 - By the way: WSL on a laptop with an NVIDIA chip found the `nvidia` encoder, and the MPEG-2 SD test channel was converted with `h264_nvenc` and went live with a correct preview. Its playback was not checked.

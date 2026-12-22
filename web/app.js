@@ -157,13 +157,17 @@ function inputLabel(c) {
 
 // Where encoders send a pushed channel. The stream key in them is its password.
 function encoderLinks(c) {
-  const key = c.url.slice(7), host = location.hostname, o = state.outputs;
+  // Opened on the server itself, the page's own address would mean nothing to an encoder.
+  const local = /^(localhost|127\.|\[::1\])/.test(location.hostname);
+  const host = (local && state.settings.publicHost) || location.hostname, o = state.outputs;
+  const key = c.url.slice(7), web = `${location.protocol}//${host}${location.port ? ":" + location.port : ""}`;
   return [
     ["RTMP server (OBS: Server)", `rtmp://${host}:${o.rtmp}/in`],
     ["RTMP stream key (OBS: Stream Key)", key],
+    ["RTMP as one address (devices without a key field)", `rtmp://${host}:${o.rtmp}/in/${key}`],
     ["SRT", `srt://${host}:${o.srt}?streamid=publish:in/${key}`],
     ["RTSP", `rtsp://${host}:${o.rtsp}/in/${key}`],
-    ["WebRTC (WHIP, OBS: WHIP)", `${location.origin}/in/${key}/whip`],
+    ["WebRTC (WHIP, OBS: WHIP)", `${web}/in/${key}/whip`],
   ];
 }
 
