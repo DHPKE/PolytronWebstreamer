@@ -48,6 +48,8 @@ type Channel struct {
 	Height  int     `json:"height"`  // maximum height, 0 = same as input
 	Outputs Outputs `json:"outputs"`
 	Pushes  []Push  `json:"pushes"`
+	// Multicast is sent only by a master, on the local network.
+	Multicast Multicast `json:"multicast"`
 }
 
 func (c Channel) clone() Channel {
@@ -60,10 +62,14 @@ type Config struct {
 	PasswordSalt string    `json:"passwordSalt"`
 	PasswordHash string    `json:"passwordHash"`
 	EngineSecret string    `json:"engineSecret"`
-	InputIP      string    `json:"inputIP"`    // address of the network port that receives multicast
-	Encoder      string    `json:"encoder"`    // auto, cpu, nvidia, intel, vaapi
-	PublicHost   string    `json:"publicHost"` // name or address internet viewers use, for WebRTC
-	Channels     []Channel `json:"channels"`   // on an edge: a copy of the master's channels
+	InputIP      string    `json:"inputIP"`      // address of the network port that receives multicast
+	Encoder      string    `json:"encoder"`      // auto, cpu, nvidia, intel, vaapi
+	PublicHost   string    `json:"publicHost"`   // name or address internet viewers use, for WebRTC
+	MulticastIP  string    `json:"multicastIP"`  // address of the network port for multicast output, empty: automatic
+	MulticastTTL int       `json:"multicastTTL"` // how many routers multicast may cross
+	AES67        bool      `json:"aes67"`        // AES67 sound is offered; off by default, it needs a PTP network
+	PTPClock     string    `json:"ptpClock"`     // PTP grandmaster for AES67, empty: traceable
+	Channels     []Channel `json:"channels"`     // on an edge: a copy of the master's channels
 
 	Edges  []Edge      `json:"edges,omitempty"`  // master: edges it accepted
 	EdgeID string      `json:"edgeID,omitempty"` // edge: its name for the master

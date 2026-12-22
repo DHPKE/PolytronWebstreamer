@@ -110,6 +110,16 @@
     <label>Public address <input name="publicHost" placeholder="tv.example.com or 203.0.113.5" autocomplete="off" spellcheck="false"></label>
     <p class="hint">The name or IP address viewers on the internet use to reach this server. WebRTC needs it when the server is behind a router. Leave it empty on a local network. Edges use their address for viewers.</p>
     <button type="button" class="open-https">HTTPS certificate</button>
+    <h3>Multicast on the local network</h3>
+    <p class="hint">Channels switched to Multicast are sent as MPEG-TS over RTP and announced with SAP, so VLC (Local Network › SAP) and decoders list them by name.</p>
+    <label>Network port for multicast <select name="multicastIP"></select></label>
+    <label>Routers it may cross (TTL) <input name="multicastTTL" type="number" min="1" max="255" class="short"></label>
+    <label class="switch"><input type="checkbox" name="aes67"> Offer AES67 sound</label>
+    <div id="aes67-settings">
+      <p class="hint">For audio networks (Dante with AES67, Ravenna, mixing desks). Keep this server's clock on the network's PTP clock with linuxptp (ptp4l and phc2sys), otherwise the sound drifts against the other devices.</p>
+      <label>PTP clock <input name="ptpClock" placeholder="00-1D-C1-FF-FE-12-34-56:0" autocomplete="off" spellcheck="false"></label>
+      <p class="hint">The grandmaster ID and domain, as the audio devices show them. Empty: announced as traceable time.</p>
+    </div>
     <p class="error" role="alert"></p>
     <div class="actions"><button type="button" id="sign-out" class="left">Sign out</button><button type="button" data-close>Cancel</button><button class="primary">Save</button></div>
   </form>
@@ -137,6 +147,8 @@
         <select name="height">
           <option value="0">Same as the input</option><option value="1080">1080p</option><option value="720">720p</option><option value="480">480p</option>
         </select></label>
+      <label>Multicast group <input name="mcastGroup" placeholder="Automatic, such as 239.255.20.1:5004" autocomplete="off" spellcheck="false"></label>
+      <label>AES67 group <input name="audioGroup" placeholder="Automatic, such as 239.255.30.1:5004" autocomplete="off" spellcheck="false"></label>
     </details>
     <p class="error" role="alert"></p>
     <div class="actions"><button type="button" id="delete" class="danger left">Delete channel</button><button type="button" data-close>Cancel</button><button class="primary">Save</button></div>
@@ -165,6 +177,7 @@
 <dialog id="links">
   <h2>Addresses</h2>
   <div id="link-list"></div>
+  <p id="links-sap" class="hint" hidden>Multicast is announced with SAP: in VLC open View › Playlist › Local Network › Network streams (SAP). It only reaches devices on the same network, or behind routers set up for multicast.</p>
   <p id="links-edges" class="hint" hidden>The player page and the HLS address send each viewer to the least busy edge. RTMP and SRT devices stay on the server they connect to: give them an edge's address instead of this one to take load off the master.</p>
   <div class="actions"><button type="button" data-close>Close</button></div>
 </dialog>

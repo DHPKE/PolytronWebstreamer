@@ -31,6 +31,8 @@ type running struct {
 	ingest *proc
 	rtc    *proc
 	pushes map[string]*proc
+	mcast  *proc // MPEG-TS over RTP multicast
+	aes67  *proc
 
 	mu        sync.Mutex
 	live      bool
@@ -84,6 +86,11 @@ func (m *Manager) stopChannel(id string, r *running) {
 	for _, p := range r.pushes {
 		p.stop()
 	}
+	for _, p := range []*proc{r.mcast, r.aes67} {
+		if p != nil {
+			p.stop()
+		}
+	}
 	if r.rtc != nil {
 		r.rtc.stop()
 	}
@@ -102,8 +109,9 @@ func (m *Manager) stopAll() {
 	}
 }
 
-func needsStream(c Channel) bool {
-	if c.Outputs.any() {
+// needsStream tells whether a channel is streamed at all, or only previewed.
+func needsStream(cfg Config, c Channel) bool {
+	if c.Outputs.any() || c.Multicast.Video || c.Multicast.Audio && cfg.AES67 {
 		return true
 	}
 	for _, p := range c.Pushes {
@@ -125,7 +133,7 @@ func (m *Manager) applyChannel(cfg Config, c Channel) {
 	r.mu.Lock()
 	avoidB := c.Outputs.WebRTC && r.info != nil && r.info.BFrames && c.Convert == "auto" && r.info.Video == "h264" && !r.info.Interlaced
 	r.mu.Unlock()
-	key := fmt.Sprint(c.URL, "|", c.Program, "|", c.Convert, "|", c.Height, "|", needsStream(c), "|", avoidB, "|", cfg.InputIP, "|", cfg.Encoder)
+	key := fmt.Sprint(c.URL, "|", c.Program, "|", c.Convert, "|", c.Height, "|", needsStream(cfg, c), "|", avoidB, "|", cfg.InputIP, "|", cfg.Encoder)
 	if r.ingest == nil || r.ingest.key != key {
 		if r.ingest != nil {
 			r.ingest.stop()
@@ -168,6 +176,87 @@ func (m *Manager) applyChannel(cfg Config, c Channel) {
 			}))
 		}
 	}
+	m.applyMulticast(cfg, c, r)
+}
+
+// applyMulticast starts or stops the multicast senders of a channel.
+func (m *Manager) applyMulticast(cfg Config, c Channel, r *running) {
+	ttl := multicastTTL(cfg)
+	vkey, akey := "", ""
+	if c.Multicast.Video && c.Multicast.Group != "" {
+		vkey = fmt.Sprint("ts|", c.Multicast.Group, "|", ttl, "|", cfg.MulticastIP, "|", c.Name)
+	}
+	if cfg.AES67 && c.Multicast.Audio && c.Multicast.AudioGroup != "" {
+		akey = fmt.Sprint("aes67|", c.Multicast.AudioGroup, "|", ttl, "|", cfg.MulticastIP)
+	}
+	if r.mcast != nil && r.mcast.key != vkey {
+		r.mcast.stop()
+		r.mcast = nil
+	}
+	if r.mcast == nil && vkey != "" {
+		dest := fmt.Sprintf("rtp://%s?ttl=%d&pkt_size=1328", c.Multicast.Group, ttl)
+		if cfg.MulticastIP != "" {
+			dest += "&localaddr=" + cfg.MulticastIP
+		}
+		spec := m.followSpec(c.ID, vkey, r, func() []string {
+			// The names show up in decoders that read the MPEG-TS service list instead of SAP.
+			return []string{"-map", "0", "-c:v", "copy", "-c:a", "aac", "-b:a", "160k",
+				"-metadata", "service_name=" + c.Name, "-metadata", "service_provider=" + hostName(),
+				"-f", "rtp_mpegts", dest}
+		})
+		spec.label = c.ID + " multicast"
+		r.mcast = startProc(m.ctx, spec)
+	}
+	if r.aes67 != nil && r.aes67.key != akey {
+		r.aes67.stop()
+		r.aes67 = nil
+	}
+	if r.aes67 == nil && akey != "" {
+		r.aes67 = startProc(m.ctx, m.aes67Spec(akey, c, cfg, r))
+	}
+}
+
+// aes67Spec decodes the sound of a channel and hands it to the AES67 sender.
+func (m *Manager) aes67Spec(key string, c Channel, cfg Config, r *running) procSpec {
+	return procSpec{
+		key:   key,
+		label: c.ID + " AES67",
+		command: func(ctx context.Context) (string, []string, error) {
+			for !r.isLive() {
+				select {
+				case <-ctx.Done():
+					return "", nil, ctx.Err()
+				case <-time.After(300 * time.Millisecond):
+				}
+			}
+			return *ffmpegPath, []string{"-v", "error", "-nostdin", "-fflags", "nobuffer", "-analyzeduration", "1000000",
+				"-rtsp_transport", "tcp", "-timeout", "8000000", "-i", m.engine.internalURL(mainPath(c.ID)),
+				"-map", "0:a:0", "-vn", "-af", "aresample=async=1000", "-ar", "48000", "-ac", "2",
+				"-c:a", "pcm_s24be", "-flush_packets", "1", "-f", "s24be", "pipe:1"}, nil
+		},
+		onStdout: func(rd io.Reader) {
+			if err := sendAES67(rd, c.Multicast.AudioGroup, cfg.MulticastIP, multicastTTL(cfg), nil); err != nil {
+				log.Printf("%s AES67: %v", c.ID, err)
+			}
+		},
+		redact: m.engine.redact,
+	}
+}
+
+// multicastRunning tells the SAP announcer which senders are running.
+func (m *Manager) multicastRunning() map[string]bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	res := map[string]bool{}
+	for id, r := range m.channels {
+		if r.mcast != nil {
+			res[id+"/video"], _ = r.mcast.status()
+		}
+		if r.aes67 != nil {
+			res[id+"/audio"], _ = r.aes67.status()
+		}
+	}
+	return res
 }
 
 // followSpec runs ffmpeg on the finished stream of a channel once it is live.
@@ -218,7 +307,7 @@ func (m *Manager) ingestSpec(key string, cfg Config, c Channel, r *running) proc
 			newB := p.BFrames && c.Convert == "auto" && p.Video == "h264" && !p.Interlaced && (r.info == nil || !r.info.BFrames)
 			r.info, r.problem = &p, ""
 			convert := needsConvert(c, p)
-			r.converted = convert && needsStream(c)
+			r.converted = convert && needsStream(cfg, c)
 			r.mu.Unlock()
 			if newB && c.Outputs.WebRTC {
 				// The key depends on B-frames, so bring it up to date without a second restart.
@@ -256,7 +345,7 @@ func needsConvert(c Channel, p Program) bool {
 }
 
 func (m *Manager) ingestArgs(cfg Config, c Channel, p Program, convert bool) []string {
-	stream := needsStream(c)
+	stream := needsStream(cfg, c)
 	encoder := ""
 	if stream && convert {
 		encoder = m.pickEncoder(cfg.Encoder)
@@ -372,7 +461,8 @@ type Status struct {
 	Input     *Program          `json:"input"`
 	Converted bool              `json:"converted"`
 	Viewers   map[string]int    `json:"viewers"`
-	Pushes    map[string]string `json:"pushes"` // running, or the problem
+	Pushes    map[string]string `json:"pushes"`    // running, or the problem
+	Multicast map[string]string `json:"multicast"` // video, audio: running, waiting or the problem
 }
 
 func (m *Manager) status() map[string]Status {
@@ -385,7 +475,8 @@ func (m *Manager) status() map[string]Status {
 	for id, r := range m.channels {
 		_, procErr := r.ingest.status()
 		r.mu.Lock()
-		s := Status{State: "starting", Problem: r.problem, Input: r.info, Converted: r.converted, Viewers: viewers[id], Pushes: map[string]string{}}
+		s := Status{State: "starting", Problem: r.problem, Input: r.info, Converted: r.converted, Viewers: viewers[id],
+			Pushes: map[string]string{}, Multicast: map[string]string{}}
 		if r.live {
 			s.State = "live"
 		} else if r.problem != "" {
@@ -403,6 +494,19 @@ func (m *Manager) status() map[string]Status {
 				msg = "waiting"
 			}
 			s.Pushes[pid] = msg
+		}
+		for kind, p := range map[string]*proc{"video": r.mcast, "audio": r.aes67} {
+			if p == nil {
+				continue
+			}
+			on, msg := p.status()
+			switch {
+			case on:
+				msg = "running"
+			case msg == "":
+				msg = "waiting"
+			}
+			s.Multicast[kind] = msg
 		}
 		res[id] = s
 	}

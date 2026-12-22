@@ -126,12 +126,22 @@ function makeTile(id) {
   }
   const ndi = el("input", {type: "checkbox", disabled: true});
   row.append(el("label", {className: "switch off", title: "NDI needs an add-on that is not installed yet"}, ndi, "NDI"));
+  // Multicast on the local network, for VLC, decoders and (optionally) AES67 audio devices.
+  const mcast = {};
+  for (const [key, label, title] of [["video", "Multicast", "MPEG-TS over RTP on the local network, announced with SAP"],
+                                      ["audio", "AES67", "Sound as AES67 on the local network, announced with SAP"]]) {
+    const box = el("input", {type: "checkbox"});
+    box.onchange = () => setMulticast(id, key, box);
+    const label_ = el("label", {className: "switch", title}, box, label);
+    mcast[key] = {box, label: label_};
+    row.append(label_);
+  }
   const links = el("button", {textContent: "Addresses", onclick: () => openLinks(id)});
   const edit = el("button", {textContent: "Edit", onclick: () => openChannel(id)});
   const error = el("p", {className: "error", role: "alert"});
   const root = el("article", {className: "card tile"}, screen, name, info, row, error,
     el("div", {className: "actions"}, links, edit));
-  return {root, img, badge, screen, name, info, switches, error, busy: 0, loaded: 0};
+  return {root, img, badge, screen, name, info, switches, mcast, error, busy: 0, loaded: 0};
 }
 
 const stateNames = {live: "Live", starting: "Starting", nosignal: "No signal", off: "Off"};
@@ -151,7 +161,12 @@ function updateTile(t, c, s) {
   if (st === "nosignal" || (st !== "live" && s?.problem)) info = sentence(s.problem);
   t.info.textContent = info || (st === "off" ? "Switched off" : "Reading the stream");
   const failing = c.pushes.filter(p => p.enabled && s?.pushes?.[p.id] && !["running", "waiting"].includes(s.pushes[p.id]));
-  if (!t.busy) t.error.textContent = failing.length ? `Cannot send to ${failing.map(p => p.name || "a destination").join(", ")}. Open Edit for details.` : "";
+  const mcastNames = {video: "multicast", audio: "AES67"};
+  const mcastProblems = Object.entries(s?.multicast ?? {}).filter(([, m]) => !["running", "waiting"].includes(m)).map(([k, m]) => `${mcastNames[k]}: ${sentence(m)}`);
+  if (!t.busy) t.error.textContent = failing.length ? `Cannot send to ${failing.map(p => p.name || "a destination").join(", ")}. Open Edit for details.`
+    : mcastProblems.length ? `Cannot send ${mcastProblems.join(" ")}` : "";
+  t.mcast.audio.label.hidden = !state.settings.aes67;
+  if (!t.busy) for (const k of ["video", "audio"]) t.mcast[k].box.checked = c.multicast[k];
   for (const [key] of formats) {
     if (!t.busy) t.switches[key].box.checked = c.outputs[key];
     const n = s?.viewers?.[key];
@@ -169,6 +184,21 @@ async function setOutput(id, key, box) {
     t.error.textContent = "";
   } catch (e) {
     c.outputs[key] = !box.checked;
+    box.checked = !box.checked;
+    t.error.textContent = sentence(e.message);
+  }
+  t.busy--;
+}
+
+async function setMulticast(id, key, box) {
+  const t = tiles.get(id), c = state.channels.find(c => c.id === id);
+  t.busy++;
+  c.multicast[key] = box.checked;
+  try {
+    await api("PUT", `/channels/${encodeURIComponent(id)}`, {multicast: {[key]: box.checked}});
+    t.error.textContent = "";
+  } catch (e) {
+    c.multicast[key] = !box.checked;
     box.checked = !box.checked;
     t.error.textContent = sentence(e.message);
   }
@@ -197,7 +227,10 @@ function openLinks(id) {
     [c.outputs.webrtc, "WebRTC (WHEP)", `${location.origin}/rtc/${id}/whep`],
     [c.outputs.rtmp, "RTMP", `rtmp://${host}:${o.rtmp}/live/${id}`],
     [c.outputs.srt, "SRT", `srt://${host}:${o.srt}?streamid=read:live/${id}`],
+    [c.multicast.video && c.multicast.group, "Multicast (VLC, decoders)", `rtp://@${c.multicast.group}`],
+    [state.settings.aes67 && c.multicast.audio && c.multicast.audioGroup, "AES67 (L24, 48 kHz, stereo)", c.multicast.audioGroup],
   ].filter(r => r[0]);
+  $("#links-sap").hidden = !c.multicast.video && !(state.settings.aes67 && c.multicast.audio);
   $("#links-edges").hidden = !state.edges?.length;
   $("#link-list").replaceChildren(...(rows.length ? rows.map(([, label, url]) => {
     const input = el("input", {value: url, readOnly: true, onfocus: e => e.target.select()});
@@ -232,6 +265,9 @@ function openChannel(id) {
   f.url.value = c.url;
   f.convert.value = c.convert;
   f.height.value = c.height;
+  f.mcastGroup.value = c.multicast.group;
+  f.audioGroup.value = c.multicast.audioGroup;
+  f.audioGroup.closest("label").hidden = !state.settings.aes67;
   d.querySelector("details").open = false;
   $("#pushes").replaceChildren(...c.pushes.map(p => {
     const s = state.status[id]?.pushes?.[p.id];
@@ -243,6 +279,7 @@ function openChannel(id) {
       await api("PUT", `/channels/${encodeURIComponent(id)}`, {
         name: f.name.value, enabled: f.enabled.checked, url: f.url.value, convert: f.convert.value,
         height: Number(f.height.value), pushes: [...$("#pushes").children].map(r => r.value()),
+        multicast: {group: f.mcastGroup.value.trim(), audioGroup: f.audioGroup.value.trim()},
       });
       d.close();
       refresh();
@@ -265,10 +302,20 @@ $("#open-settings").onclick = () => {
   f.encoder.value = settings.encoder;
   if (!f.encoder.value) f.encoder.value = "auto";
   f.publicHost.value = settings.publicHost ?? "";
+  f.multicastIP.replaceChildren(option("", "Automatic"), ...machine.ports.map(p => option(p.ip, `${p.name} (${p.ip})`)));
+  if (settings.multicastIP && !machine.ports.some(p => p.ip === settings.multicastIP)) f.multicastIP.append(option(settings.multicastIP, `${settings.multicastIP} (not connected)`));
+  f.multicastIP.value = settings.multicastIP;
+  f.multicastTTL.value = settings.multicastTTL;
+  f.aes67.checked = settings.aes67;
+  f.ptpClock.value = settings.ptpClock;
+  const showPTP = () => { $("#aes67-settings").hidden = !f.aes67.checked; };
+  f.aes67.onchange = showPTP;
+  showPTP();
   form.onsubmit = e => {
     e.preventDefault();
     run(form, form.querySelector(".primary"), "", async () => {
-      await api("PUT", "/settings", {inputIP: f.inputIP.value, encoder: f.encoder.value, publicHost: f.publicHost.value});
+      await api("PUT", "/settings", {inputIP: f.inputIP.value, encoder: f.encoder.value, publicHost: f.publicHost.value,
+        multicastIP: f.multicastIP.value, multicastTTL: Number(f.multicastTTL.value), aes67: f.aes67.checked, ptpClock: f.ptpClock.value});
       d.close();
       refresh();
     });

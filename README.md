@@ -30,6 +30,13 @@ Edges and master talk over HTTPS and RTSPS with their own certificates, so the c
 - The server also answers over HTTPS on port 8443. Under **Settings → HTTPS certificate** upload a certificate for the server's name, for example `fullchain.pem` and `privkey.pem` from Let's Encrypt, and replace it before it expires. Without one, browsers warn.
 - A page on HTTPS can only use edges that also have HTTPS: give each such edge a certificate (the same button on the edge's page) and an `https://` address for viewers on the master.
 
+### Multicast for VLC, decoders and audio networks
+
+- The **Multicast** switch on a channel sends it on the local network as MPEG-TS over RTP (picture as it is streamed, AAC sound, the channel name as the service name). Each channel gets its own group, starting at `239.255.20.1:5004`; another one can be set under **Edit → Advanced**.
+- The server announces every multicast channel with SAP (RFC 2974) to `239.255.255.255:9875`. In VLC open **View → Playlist → Local Network → Network streams (SAP)**: the channels appear under the server's name. Decoders that read SAP list them the same way; others take the address from **Addresses** (`rtp://@239.255.20.1:5004`).
+- **AES67 sound is optional** and off until **Settings → Offer AES67 sound** is switched on. Then each channel has an **AES67** switch: 48 kHz, 24 bit, stereo, 1 ms packets, groups from `239.255.30.1:5004`, announced with SAP. AES67 devices expect a PTP clock: keep the server's clock on the network's PTP grandmaster with linuxptp (`ptp4l` and `phc2sys`) and enter the grandmaster's ID and domain under **Settings → PTP clock**. Without PTP the sound still plays in VLC and most receivers, but drifts against PTP-locked devices.
+- Choose the network port for multicast and how many routers it may cross (TTL, default 8) under **Settings**. Switches with IGMP snooping need an IGMP querier on the network, otherwise receivers miss the groups. Only the master sends multicast.
+
 ### Without a Polytron
 
 ```sh
@@ -53,6 +60,8 @@ Use Docker inside WSL 2 for development with the test channels. Real multicast f
 | 8189 UDP and TCP | WebRTC video |
 | 1935 TCP | RTMP |
 | 8890 UDP | SRT |
+| 9875 UDP out | SAP announcements to `239.255.255.255` |
+| 5004 UDP out | Multicast channels and AES67 (`239.255.20.x`, `239.255.30.x`, or the groups set per channel) |
 
 ## Develop
 

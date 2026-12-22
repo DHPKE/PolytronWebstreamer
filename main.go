@@ -81,7 +81,12 @@ func main() {
 	cluster := newCluster(store, engine, manager, certs, port, tlsPort)
 	go cluster.run(work)
 
-	handler := (&Server{store: store, manager: manager, cluster: cluster, certs: certs, sessions: map[string]time.Time{}}).handler()
+	announcer := newAnnouncer(store, manager)
+	announceCtx, stopAnnouncing := context.WithCancel(context.Background())
+	announcing := make(chan struct{})
+	go func() { announcer.run(announceCtx); close(announcing) }()
+
+	handler := (&Server{store: store, manager: manager, cluster: cluster, certs: certs, announcer: announcer, sessions: map[string]time.Time{}}).handler()
 	servers := []*http.Server{{Addr: *listen, Handler: handler, ReadHeaderTimeout: 10 * time.Second}}
 	if tlsListener != nil {
 		servers = append(servers, &http.Server{Addr: *listenTLS, Handler: handler, ReadHeaderTimeout: 10 * time.Second,
@@ -108,5 +113,8 @@ func main() {
 		srv.Close()
 	}
 	manager.stopAll()
+	stopAnnouncing()
+	<-announcing
+	announcer.close() // receivers drop the channels from their lists
 	engineProc.stop()
 }

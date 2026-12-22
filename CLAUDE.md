@@ -4,7 +4,7 @@ Repository: https://github.com/DHPKE/PolytronWebstreamer. How to run and develop
 
 ## Goal
 
-A Linux server that reads UDP multicast video from Polytron modulators (they send MPEG-2 and H.264) and outputs HLS, RTMP, WebRTC, SRT and NDI, with each format switchable. It also provides a public website with several layouts and designs, customizable in a web interface, with embedded streams and a player. Edge servers spread the bandwidth over several machines.
+A Linux server that reads UDP multicast video from Polytron modulators (they send MPEG-2 and H.264) and outputs HLS, RTMP, WebRTC and SRT, with each format switchable, plus multicast with SAP and optional AES67 sound on the local network. It also provides a public website with several layouts and designs, customizable in a web interface, with embedded streams and a player. Edge servers spread the bandwidth over several machines.
 
 - 40 to 100 viewers. Number of channels, and whether viewers are local or on the internet, are still unanswered.
 - The interface must be as simple and intuitive as possible, much easier than OvenMediaEngine.
@@ -15,7 +15,9 @@ A Linux server that reads UDP multicast video from Polytron modulators (they sen
 
 - **MediaMTX, not OvenMediaEngine** (approved by the owner). Viewers can open RTMP directly, channels change without a restart, MIT license. OvenMediaEngine has built-in clustering and adaptive quality; reconsider it for thousands of viewers. All engine knowledge stays in `engine.go` so it can be swapped.
 - **FFmpeg in front** receives multicast, converts MPEG-2 and interlaced video, and makes previews. Browsers cannot play those formats.
-- **NDI is an add-on.** The SDK is proprietary and royalty-free with its own terms. It must be downloaded from ndi.video, and FFmpeg no longer includes NDI.
+- **NDI would be an add-on.** The SDK is proprietary and royalty-free with its own terms. It must be downloaded from ndi.video, and FFmpeg no longer includes NDI.
+- **Web only, no NDI** (owner, December 2026): the web outputs are what matters. Dicaffeine (dicaffeine.com) was checked as an NDI bridge: free NDI player for Raspberry Pi and Ubuntu, beta, closed GUI, no documented input from SRT, RTSP, HLS or UDP and no API, so it cannot carry our channels. The disabled NDI switch is still on the tiles.
+- **Multicast with SAP, AES67 optional** (owner): channels can go out as MPEG-TS over RTP multicast for VLC and decoders, announced with SAP. AES67 sound is a separate switch that only appears after it is switched on in Settings, because it needs a PTP network. NMOS IS-04/05 would be good to have and is not built; the SAP SDPs could serve as IS-05 transport files.
 - **Go with the standard library only, plain HTML/JS without a build step.** `web/hls.min.js` is hls.js 1.7.5 light.
 
 ## Plan
@@ -51,6 +53,14 @@ A Linux server that reads UDP multicast video from Polytron modulators (they sen
 - **HLS address balancing:** a request for `/live/<id>/index.m3u8` on the master without a query is redirected to the least busy edge, for VLC, TVs and other players that get a link. The player page adds `?direct` so its own choice stays.
 - Output switches still work on edges: the edge checks its copy of the channels, and `apply()` drops viewers whose format was switched off.
 
+### Multicast, SAP and AES67 (`multicast.go`, `aes67.go`)
+
+- `Channel.Multicast` holds two switches and two groups. `checkMulticast` (run on every channel change) gives a switched-on output a free group (`239.255.20.x` video, `239.255.30.x` audio, port 5004), and refuses a group used twice or one the server receives from. Groups stay with the channel when switched off.
+- Video: one FFmpeg per channel follows `live/<id>` and sends `-f rtp_mpegts` with `pkt_size=1328`, `ttl` and `localaddr` from Settings. Picture copied, sound encoded to AAC again (see the AAC copy problem above).
+- AES67: FFmpeg decodes the sound of `live/<id>` to raw s24be 48 kHz stereo on stdout (`-flush_packets 1`), and `sendAES67` paces it out in 1 ms RTP packets (payload type 97). RTP timestamps are samples since 1970 in CLOCK_TAI, which is PTP time when linuxptp keeps the clock; the SDP says `ts-refclk:ptp=traceable` or the grandmaster from Settings, and `mediaclk:direct=0`. A buffer of about 60 ms evens out FFmpeg's pieces; once a second its lowest fill is compared with 20 ms and the difference evened out by skipping or repeating single sample frames (at most 1 %). AES67 runs only while `Config.AES67` is on.
+- SAP: the `Announcer` (started in `main.go`) announces each running sender every 5 seconds (faster than RFC 2974 suggests, so VLC lists a channel quickly; it stays under 4 kbit/s), announces changes at once, and sends deletions when a sender stops, AES67 is switched off or the server shuts down. The SDP version is a hash of its content, the session ID a hash of the channel ID. `a=x-plgroup` groups the channels by server name in VLC.
+- Edges never send multicast; their channel copies do not contain the multicast settings.
+
 ## Tested with simulated channels in a cloud container
 
 - `docker compose --profile test up --build` with five test channels: MPEG-2 SD interlaced, H.264 1080 interlaced, H.264 720p and one stream with two MPEG-2 programs.
@@ -59,6 +69,17 @@ A Linux server that reads UDP multicast video from Polytron modulators (they sen
 - A format that is off refuses viewers, and switching it off disconnects them. Strangers cannot publish.
 - After a signal loss a channel shows "No signal" and was live again about 13 seconds after the signal returned.
 - `go test ./...` covers address ranges, access rules and the conversion decision.
+
+## Multicast tested in WSL (same setup as the edges below)
+
+- Master sending on the virtual switch, receivers in namespace e1.
+- **SAP:** all sessions arrive every 5.0 s with the right origin, and TTL 4 on the wire. Deletions arrive when AES67 is switched off (only the audio session) and when the master stops (all).
+- **VLC 3.0.24** (as `nobody`, `--services-discovery sap`) lists "Network streams (SAP) › server name › Test SD, Test 720p, Test 720p (audio), Test HD" and played Test SD by name: H.264 1024×576 at 25 fps with AAC sound.
+- **FFmpeg** from the announced SDPs: every channel with its service name, picture and sound. 60 seconds of three channels: no RTP packet lost.
+- **AES67:** 60,001 packets in 60 s, none lost or silent, 300 bytes each, payload type 97, timestamp +48 each, mean spacing 1.000 ms (99 % within 1.37 ms). The test tone arrives at the right pitch. The timestamps are within 0.6 ms of the receiver's TAI clock. FFmpeg decodes it from the SDP as L24 48 kHz stereo.
+- The interface in Chromium: switches, AES67 hidden while off, PTP field, group fields, refused groups, Addresses.
+- Two simulators sending to the same input group by mistake made the timestamps jump, and the multicast sender then stopped with "non monotonically increasing dts" and restarted. A real Polytron sends each group once; pushes would react the same.
+- Not tested: a real decoder or AES67 device (Dante in AES67 mode, Ravenna), PTP with linuxptp, real switches with IGMP snooping. The MPEG-TS has no constant bitrate (no `muxrate`); some hardware decoders want that.
 
 ## Edges tested in WSL (Debian 13, MediaMTX 1.23.0, FFmpeg 7.1, 16 cores, NVIDIA chip)
 
@@ -83,7 +104,7 @@ A Linux server that reads UDP multicast video from Polytron modulators (they sen
 
 - Never run against a real Polytron or a real network with several ports.
 - Hardware conversion: NVIDIA worked in WSL (see above). Intel and VA-API are untested. The Docker container has no NVIDIA support.
-- NDI switch is visible but disabled. Nothing behind it exists. It needs the NDI SDK under its own license and a program built with it (cgo); the owner has to decide.
+- NDI switch is visible but disabled. Nothing behind it exists. The owner chose the web version only (see Decisions).
 - WebRTC across the internet is untested; viewers behind strict firewalls may need a TURN server (`webrtcICEServers2`), for which there is no setting.
 - HTTPS certificates are uploaded by hand; there is no automatic Let's Encrypt (the standard library has none).
 - Pairing is safe only on a trusted network (see Pairing above).
@@ -102,5 +123,5 @@ A Linux server that reads UDP multicast video from Polytron modulators (they sen
 1. Try it with one real Polytron channel and compare the picture, sound and format shown.
 2. Test hardware conversion on the real server.
 3. Test edges with real machines: two or three edges, viewers on the internet with HTTPS and the public address, and an edge behind a router.
-4. Decide on NDI and on announcing the channels on the network (SAP/SDP or NMOS).
+4. Try multicast with a real decoder, and AES67 with a real device on PTP (linuxptp on the server). NMOS IS-04/05 if the receivers need it.
 5. Start step 3 (website).

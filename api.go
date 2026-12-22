@@ -20,10 +20,11 @@ import (
 var webFiles embed.FS
 
 type Server struct {
-	store   *Store
-	manager *Manager
-	cluster *Cluster
-	certs   *Certs
+	store     *Store
+	manager   *Manager
+	cluster   *Cluster
+	certs     *Certs
+	announcer *Announcer
 
 	mu       sync.Mutex
 	sessions map[string]time.Time
@@ -310,10 +311,12 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 		"status":   status,
 		"edges":    edges,
 		"requests": requests,
-		"settings": map[string]any{"inputIP": cfg.InputIP, "encoder": cfg.Encoder, "publicHost": cfg.PublicHost},
-		"https":    https,
-		"machine":  map[string]any{"ports": networkPorts(), "encoders": s.manager.encoders},
-		"outputs":  map[string]int{"rtmp": portRTMP, "srt": portSRT},
+		"settings": map[string]any{"inputIP": cfg.InputIP, "encoder": cfg.Encoder, "publicHost": cfg.PublicHost,
+			"multicastIP": cfg.MulticastIP, "multicastTTL": multicastTTL(cfg), "aes67": cfg.AES67, "ptpClock": cfg.PTPClock},
+		"announced": s.announcer.sessionsView(),
+		"https":     https,
+		"machine":   map[string]any{"ports": networkPorts(), "encoders": s.manager.encoders},
+		"outputs":   map[string]int{"rtmp": portRTMP, "srt": portSRT},
 	})
 }
 
@@ -431,7 +434,7 @@ func (s *Server) changeChannel(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			c.Channels[i] = n
-			return nil
+			return checkMulticast(c.Channels)
 		}
 		return errNoChannel
 	}))
@@ -468,11 +471,17 @@ func (s *Server) preview(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
-	var q struct{ InputIP, Encoder, PublicHost string }
+	var q struct {
+		InputIP, Encoder, PublicHost string
+		MulticastIP, PTPClock        string
+		MulticastTTL                 int
+		AES67                        bool
+	}
 	if !read(w, r, &q) {
 		return
 	}
 	q.PublicHost = strings.TrimSpace(q.PublicHost)
+	q.PTPClock = strings.ToUpper(strings.TrimSpace(q.PTPClock))
 	hostChanged := false
 	err := s.store.update(func(c *Config) error {
 		if q.InputIP != "" && net.ParseIP(q.InputIP).To4() == nil {
@@ -486,8 +495,21 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 		if q.PublicHost != "" && !hostPattern.MatchString(q.PublicHost) {
 			return errors.New("enter only a name or address for the public address, such as tv.example.com")
 		}
+		if q.MulticastIP != "" && net.ParseIP(q.MulticastIP).To4() == nil {
+			return errors.New("unknown network port for multicast")
+		}
+		if q.MulticastTTL == 0 {
+			q.MulticastTTL = multicastTTL(*c)
+		}
+		if q.MulticastTTL < 1 || q.MulticastTTL > 255 {
+			return errors.New("the number of routers multicast may cross must be between 1 and 255")
+		}
+		if q.PTPClock != "" && !ptpPattern.MatchString(q.PTPClock) {
+			return errors.New("enter the PTP clock as its ID and domain, such as 00-1D-C1-FF-FE-12-34-56:0, or leave it empty")
+		}
 		hostChanged = c.PublicHost != q.PublicHost
 		c.InputIP, c.Encoder, c.PublicHost = q.InputIP, q.Encoder, q.PublicHost
+		c.MulticastIP, c.MulticastTTL, c.AES67, c.PTPClock = q.MulticastIP, q.MulticastTTL, q.AES67, q.PTPClock
 		return nil
 	})
 	if err == nil && hostChanged {
