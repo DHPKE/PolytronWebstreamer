@@ -395,6 +395,9 @@ $("#open-settings").onclick = () => {
   f.multicastTTL.value = settings.multicastTTL;
   f.aes67.checked = settings.aes67;
   f.ptpClock.value = settings.ptpClock;
+  f.ndiDiscovery.value = settings.ndiDiscovery ?? "";
+  $("#ndi-settings-state").textContent = machine.ndi ? "" : `NDI cannot run on this server: ${machine.ndiProblem || "not installed"}.`;
+  $("#ndi-settings-state").hidden = !!machine.ndi;
   const showPTP = () => { $("#aes67-settings").hidden = !f.aes67.checked; };
   f.aes67.onchange = showPTP;
   showPTP();
@@ -402,7 +405,8 @@ $("#open-settings").onclick = () => {
     e.preventDefault();
     run(form, form.querySelector(".primary"), "", async () => {
       await api("PUT", "/settings", {inputIP: f.inputIP.value, encoder: f.encoder.value, publicHost: f.publicHost.value,
-        multicastIP: f.multicastIP.value, multicastTTL: Number(f.multicastTTL.value), aes67: f.aes67.checked, ptpClock: f.ptpClock.value});
+        multicastIP: f.multicastIP.value, multicastTTL: Number(f.multicastTTL.value), aes67: f.aes67.checked, ptpClock: f.ptpClock.value,
+        ndiDiscovery: f.ndiDiscovery.value});
       d.close();
       refresh();
     });

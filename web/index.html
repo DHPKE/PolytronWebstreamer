@@ -202,6 +202,10 @@
       <label>PTP clock <input name="ptpClock" placeholder="00-1D-C1-FF-FE-12-34-56:0" autocomplete="off" spellcheck="false"></label>
       <p class="hint">The grandmaster ID and domain, as the audio devices show them. Empty: announced as traceable time.</p>
     </div>
+    <h3>NDI</h3>
+    <p class="hint" id="ndi-settings-state"></p>
+    <label>NDI Discovery Server <input name="ndiDiscovery" placeholder="10.1.1.10 or 10.1.1.10:5959" autocomplete="off" spellcheck="false"></label>
+    <p class="hint">The address from NDI Access Manager › Advanced › Discovery Server; several separated by commas. NDI inputs then also find sources registered there, and this server's NDI outputs are announced only there, not on the local network. Empty: sources on the local network only. Saving restarts the NDI inputs and outputs.</p>
     <p class="error" role="alert"></p>
     <div class="actions"><button type="button" id="sign-out" class="left">Sign out</button><button type="button" data-close>Cancel</button><button class="primary">Save</button></div>
   </form>

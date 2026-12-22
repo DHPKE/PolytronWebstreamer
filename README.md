@@ -85,6 +85,7 @@ Edges and master talk over HTTPS and RTSPS with their own certificates, so the c
 
   Or leave the library where it is and start the server with `NDI_RUNTIME_DIR_V6="$HOME/NDI SDK for Linux/lib/x86_64-linux-gnu"`. `ndi-bridge check` prints the NDI version when everything is in place, and `ndi-bridge list` the sources it sees; the server checks the same at start (option `-ndi` for another path).
 - License points of the NDI SDK (read the whole agreement in the SDK): keep the SDK up to date, mark NDI® as a trademark of Vizrt NDI AB, and do not pass SDK files on except those its documentation lists as redistributable. **A fixed-purpose appliance (a locked box, embedded Linux, a locked cloud image) needs a commercial license from NDI**; a normal Linux server that its owner can change is covered by the free SDK license.
+- **NDI Discovery Server:** where NDI runs with a Discovery Server (NDI Access Manager › Advanced), enter its address in **Settings › NDI Discovery Server** (`10.1.1.10` or `10.1.1.10:5959`; several separated by commas). NDI inputs and **Find** then also list the sources registered there, and the server's NDI outputs are announced only there, not with mDNS. The server keeps its own NDI settings in `data/ndi/ndi-config.v1.json` (not `~/.ndi`) and restarts its NDI inputs and outputs when the setting changes. Port 5959 TCP to the Discovery Server must be open.
 - NDI HX (compressed H.264/H.265 NDI) needs NDI's Advanced SDK and is not built.
 
 ### Without a Polytron

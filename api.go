@@ -370,7 +370,8 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 		"edges":    edges,
 		"requests": requests,
 		"settings": map[string]any{"inputIP": cfg.InputIP, "encoder": cfg.Encoder, "publicHost": cfg.PublicHost,
-			"multicastIP": cfg.MulticastIP, "multicastTTL": multicastTTL(cfg), "aes67": cfg.AES67, "ptpClock": cfg.PTPClock},
+			"multicastIP": cfg.MulticastIP, "multicastTTL": multicastTTL(cfg), "aes67": cfg.AES67, "ptpClock": cfg.PTPClock,
+			"ndiDiscovery": cfg.NDIDiscovery},
 		"announced": s.announcer.sessionsView(),
 		"site":      cfg.Site.withDefaults(cfg.Channels),
 		"https":     https,
@@ -564,6 +565,7 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 	var q struct {
 		InputIP, Encoder, PublicHost string
 		MulticastIP, PTPClock        string
+		NDIDiscovery                 string
 		MulticastTTL                 int
 		AES67                        bool
 	}
@@ -572,8 +574,13 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 	}
 	q.PublicHost = strings.TrimSpace(q.PublicHost)
 	q.PTPClock = strings.ToUpper(strings.TrimSpace(q.PTPClock))
+	discovery, err := normalizeNDIDiscovery(q.NDIDiscovery)
+	if err != nil {
+		fail(w, http.StatusBadRequest, err)
+		return
+	}
 	hostChanged := false
-	err := s.store.update(func(c *Config) error {
+	err = s.store.update(func(c *Config) error {
 		if q.InputIP != "" && net.ParseIP(q.InputIP).To4() == nil {
 			return errors.New("unknown network port")
 		}
@@ -600,8 +607,15 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 		hostChanged = c.PublicHost != q.PublicHost
 		c.InputIP, c.Encoder, c.PublicHost = q.InputIP, q.Encoder, q.PublicHost
 		c.MulticastIP, c.MulticastTTL, c.AES67, c.PTPClock = q.MulticastIP, q.MulticastTTL, q.AES67, q.PTPClock
+		c.NDIDiscovery = discovery
 		return nil
 	})
+	if err == nil {
+		// Before apply() restarts the NDI programs, so they read the new file.
+		if e := writeNDIConfig(s.store.get()); e != nil {
+			err = fmt.Errorf("saved, but the NDI settings could not be written: %v", e)
+		}
+	}
 	if err == nil && hostChanged {
 		if e := s.manager.engine.setPublicHost(r.Context()); e != nil {
 			err = fmt.Errorf("saved, but the streaming engine did not take the public address: %v", e)

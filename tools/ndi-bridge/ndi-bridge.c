@@ -381,9 +381,10 @@ static int run_list(double seconds) {
     NDIlib_find_create_t opts = {.show_local_sources = true};
     NDIlib_find_instance_t f = ndi.find_create_v2(&opts);
     if (!f) { fprintf(stderr, "NDI could not search for sources\n"); return 1; }
-    // Wait until the list stops changing for a second, at most the given time.
-    double end = now() + seconds;
-    while (now() < end && ndi.find_wait_for_sources(f, 1000)) {}
+    // Wait until the list stops changing for a second, at most the given time,
+    // but at least 2 s: a Discovery Server answers later than mDNS.
+    double start = now(), end = start + seconds;
+    while (now() < end && (ndi.find_wait_for_sources(f, 1000) || now() < start + 2)) {}
     uint32_t n = 0;
     const NDIlib_source_t *s = ndi.find_get_current_sources(f, &n);
     for (uint32_t i = 0; i < n; i++) printf("%s\n", s[i].p_ndi_name);

@@ -13,9 +13,13 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -29,6 +33,74 @@ const (
 
 // Set once by detectNDI before anything runs, then only read.
 var ndiVersion, ndiProblem string
+
+// ndiConfigDir holds the ndi-config.v1.json this server writes for the NDI
+// library; NDI_CONFIG_DIR points every helper to it, so the server's own
+// settings apply instead of whatever is in $HOME/.ndi.
+var ndiConfigDir string
+
+// setupNDIConfig chooses the folder for the NDI settings and writes them.
+func setupNDIConfig(dataDir string, cfg Config) error {
+	dir, err := filepath.Abs(filepath.Join(dataDir, "ndi"))
+	if err != nil {
+		return err
+	}
+	ndiConfigDir = dir
+	if err := os.Setenv("NDI_CONFIG_DIR", dir); err != nil {
+		return err
+	}
+	return writeNDIConfig(cfg)
+}
+
+// writeNDIConfig writes the NDI library's settings: the Discovery Servers.
+// With one, NDI senders announce themselves only there, not over mDNS;
+// finders and receivers use both.
+func writeNDIConfig(cfg Config) error {
+	if ndiConfigDir == "" {
+		return nil
+	}
+	ndi := map[string]any{}
+	if cfg.NDIDiscovery != "" {
+		ndi["networks"] = map[string]string{"discovery": cfg.NDIDiscovery}
+	}
+	data, err := json.MarshalIndent(map[string]any{"ndi": ndi}, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(ndiConfigDir, 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(ndiConfigDir, "ndi-config.v1.json"), data, 0o644)
+}
+
+// normalizeNDIDiscovery checks a comma-separated list of Discovery Servers,
+// each a name or IPv4 address with an optional port (NDI's default is 5959).
+func normalizeNDIDiscovery(s string) (string, error) {
+	var list []string
+	for _, item := range strings.Split(s, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		host, port := item, ""
+		if h, p, err := net.SplitHostPort(item); err == nil {
+			host, port = h, p
+		}
+		if strings.Contains(item, "/") || !hostPattern.MatchString(host) {
+			return "", fmt.Errorf("%q is not a server name or address; enter for example 10.1.1.10 or 10.1.1.10:5959", item)
+		}
+		if port != "" {
+			if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+				return "", fmt.Errorf("%q has no valid port", item)
+			}
+		}
+		list = append(list, item)
+	}
+	if len(list) > 8 {
+		return "", errors.New("enter at most 8 NDI Discovery Servers")
+	}
+	return strings.Join(list, ","), nil
+}
 
 // detectNDI asks the helper whether NDI can be used here.
 func detectNDI(ctx context.Context) {
@@ -79,7 +151,7 @@ func ndiSources(ctx context.Context) ([]string, error) {
 	if err := ndiReady(); err != nil {
 		return nil, err
 	}
-	out, err := runBridge(ctx, "list", "3")
+	out, err := runBridge(ctx, "list", "5")
 	if err != nil {
 		return nil, err
 	}
@@ -163,10 +235,10 @@ func ndiLoop(c Channel) error {
 }
 
 // applyNDI starts or stops the NDI sender of a channel.
-func (m *Manager) applyNDI(c Channel, r *running) {
+func (m *Manager) applyNDI(cfg Config, c Channel, r *running) {
 	key := ""
 	if c.Outputs.NDI && ndiVersion != "" {
-		key = "ndi|" + ndiName(c)
+		key = "ndi|" + ndiName(c) + "|" + cfg.NDIDiscovery // a new Discovery Server needs a new sender
 	}
 	if r.ndi != nil && r.ndi.key != key {
 		r.ndi.stop()

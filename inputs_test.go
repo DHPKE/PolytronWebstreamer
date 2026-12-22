@@ -158,3 +158,45 @@ func TestInputPortOnlyForMulticast(t *testing.T) {
 		t.Error("unicast inputs must listen on every port")
 	}
 }
+
+func TestNDIDiscovery(t *testing.T) {
+	for in, want := range map[string]string{
+		"":                           "",
+		" 10.1.1.10 ":                "10.1.1.10",
+		"10.1.1.10:5959, ndi-ds.lan": "10.1.1.10:5959,ndi-ds.lan",
+		"10.1.1.10,,10.1.1.11":       "10.1.1.10,10.1.1.11",
+	} {
+		if got, err := normalizeNDIDiscovery(in); err != nil || got != want {
+			t.Errorf("%q: got %q %v, want %q", in, got, err, want)
+		}
+	}
+	for _, bad := range []string{"http://10.1.1.10", "10.1.1.10:99999", "a b", "10.1.1.10:x"} {
+		if _, err := normalizeNDIDiscovery(bad); err == nil {
+			t.Errorf("%q must be refused", bad)
+		}
+	}
+
+	dir := t.TempDir()
+	t.Setenv("NDI_CONFIG_DIR", "")
+	if err := setupNDIConfig(dir, Config{NDIDiscovery: "10.1.1.10"}); err != nil {
+		t.Fatal(err)
+	}
+	if os.Getenv("NDI_CONFIG_DIR") != ndiConfigDir {
+		t.Error("NDI_CONFIG_DIR must point to the server's NDI folder")
+	}
+	read := func() string {
+		data, err := os.ReadFile(ndiConfigDir + "/ndi-config.v1.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Join(strings.Fields(string(data)), "")
+	}
+	if got := read(); got != `{"ndi":{"networks":{"discovery":"10.1.1.10"}}}` {
+		t.Errorf("config with a server: %s", got)
+	}
+	writeNDIConfig(Config{})
+	if got := read(); got != `{"ndi":{}}` {
+		t.Errorf("config without a server: %s", got)
+	}
+	ndiConfigDir = ""
+}

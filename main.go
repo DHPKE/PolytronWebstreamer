@@ -62,6 +62,9 @@ func main() {
 	}
 	manager := newManager(work, store, engine, previews)
 	manager.detectEncoders()
+	if err := setupNDIConfig(*dataDir, store.get()); err != nil {
+		log.Printf("NDI settings: %v", err)
+	}
 	detectNDI(work)
 	manager.apply()
 

@@ -142,6 +142,9 @@ func (m *Manager) applyChannel(cfg Config, c Channel) {
 	avoidB := c.Outputs.WebRTC && r.info != nil && r.info.BFrames && c.Convert == "auto" && r.info.Video == "h264" && !r.info.Interlaced
 	r.mu.Unlock()
 	key := fmt.Sprint(c.URL, "|", c.Program, "|", c.Convert, "|", c.Height, "|", needsStream(cfg, c), "|", avoidB, "|", cfg.InputIP, "|", cfg.Encoder)
+	if strings.HasPrefix(c.URL, ndiScheme) {
+		key += "|" + cfg.NDIDiscovery // the receiver finds its source through the Discovery Server
+	}
 	if r.ingest == nil || r.ingest.key != key {
 		if r.ingest != nil {
 			r.ingest.stop()
@@ -181,7 +184,7 @@ func (m *Manager) applyChannel(cfg Config, c Channel) {
 		}
 	}
 	m.applyMulticast(cfg, c, r)
-	m.applyNDI(c, r)
+	m.applyNDI(cfg, c, r)
 }
 
 // applyMulticast starts or stops the multicast senders of a channel.

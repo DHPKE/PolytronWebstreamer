@@ -71,6 +71,7 @@ type Config struct {
 	MulticastTTL int       `json:"multicastTTL"` // how many routers multicast may cross
 	AES67        bool      `json:"aes67"`        // AES67 sound is offered; off by default, it needs a PTP network
 	PTPClock     string    `json:"ptpClock"`     // PTP grandmaster for AES67, empty: traceable
+	NDIDiscovery string    `json:"ndiDiscovery"` // NDI Discovery Servers, "host[:port],…"; empty: mDNS only
 	Channels     []Channel `json:"channels"`     // on an edge: a copy of the master's channels
 	Site         Site      `json:"site"`         // the public website (master only)
 
