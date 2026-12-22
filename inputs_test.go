@@ -144,3 +144,17 @@ func TestPlainUDPMulticast(t *testing.T) {
 		t.Errorf("RTP SDP:\n%s", s.sdp)
 	}
 }
+
+// The network port for inputs only applies to multicast: FFmpeg binds a
+// unicast input to localaddr, which would shut out senders on other ports.
+func TestInputPortOnlyForMulticast(t *testing.T) {
+	has := func(addr string) bool {
+		return strings.Contains(strings.Join(inputArgs(addr, "10.99.0.1"), " "), "localaddr=10.99.0.1")
+	}
+	if !has("udp://224.2.2.1:1234") || !has("rtp://239.1.1.1:5004") {
+		t.Error("multicast inputs must join on the chosen port")
+	}
+	if has("udp://0.0.0.0:5000") || has("rtp://0.0.0.0:5004") {
+		t.Error("unicast inputs must listen on every port")
+	}
+}

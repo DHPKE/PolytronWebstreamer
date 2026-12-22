@@ -59,16 +59,20 @@ func inputArgs(addr, inputIP string) []string {
 	if err != nil {
 		return []string{"-i", addr}
 	}
+	// The network port only chooses where multicast groups are joined. FFmpeg
+	// binds a unicast input to localaddr, so there it would shut out senders
+	// that reach the server on another port.
+	multicast := net.ParseIP(u.Hostname()).IsMulticast()
 	switch u.Scheme {
 	case "udp":
 		q := "fifo_size=280000&overrun_nonfatal=1&buffer_size=4194304&timeout=8000000"
-		if inputIP != "" {
+		if inputIP != "" && multicast {
 			q += "&localaddr=" + inputIP
 		}
 		return []string{"-i", addr + "?" + q}
 	case "rtp":
 		q := "buffer_size=4194304&timeout=8000000"
-		if inputIP != "" {
+		if inputIP != "" && multicast {
 			q += "&localaddr=" + inputIP
 		}
 		return []string{"-i", addr + "?" + q}
