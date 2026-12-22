@@ -4,7 +4,7 @@ Repository: https://github.com/DHPKE/PolytronWebstreamer. How to run and develop
 
 ## Goal
 
-A Linux server that reads UDP multicast video from Polytron modulators (they send MPEG-2 and H.264) and outputs HLS, RTMP, WebRTC and SRT, with each format switchable, plus multicast with SAP and optional AES67 sound on the local network. It also provides a public website with several layouts and designs, customizable in a web interface, with embedded streams and a player. Edge servers spread the bandwidth over several machines.
+A Linux server that reads UDP multicast video from Polytron modulators (they send MPEG-2 and H.264) and outputs HLS, RTMP, WebRTC and SRT, with each format switchable, plus multicast with SAP, optional AES67 sound and optional NDI on the local network. It also provides a public website with several layouts and designs, customizable in a web interface, with embedded streams and a player. Edge servers spread the bandwidth over several machines.
 
 - 40 to 100 viewers. Number of channels, and whether viewers are local or on the internet, are still unanswered.
 - The interface must be as simple and intuitive as possible, much easier than OvenMediaEngine.
@@ -15,8 +15,7 @@ A Linux server that reads UDP multicast video from Polytron modulators (they sen
 
 - **MediaMTX, not OvenMediaEngine** (approved by the owner). Viewers can open RTMP directly, channels change without a restart, MIT license. OvenMediaEngine has built-in clustering and adaptive quality; reconsider it for thousands of viewers. All engine knowledge stays in `engine.go` so it can be swapped.
 - **FFmpeg in front** receives multicast, converts MPEG-2 and interlaced video, and makes previews. Browsers cannot play those formats.
-- **NDI would be an add-on.** The SDK is proprietary and royalty-free with its own terms. It must be downloaded from ndi.video, and FFmpeg no longer includes NDI.
-- **Web only, no NDI** (owner, December 2026): the web outputs are what matters. Dicaffeine (dicaffeine.com) was checked as an NDI bridge: free NDI player for Raspberry Pi and Ubuntu, beta, closed GUI, no documented input from SRT, RTSP, HLS or UDP and no API, so it cannot carry our channels. The disabled NDI switch was removed from the tiles.
+- **NDI as an optional helper** (owner, December 2026: "build both", after first choosing web only). The NDI SDK is proprietary, royalty-free, and must be downloaded by whoever builds it; FFmpeg no longer includes NDI. So NDI lives in a small C helper (`tools/ndi-send`) that loads `libndi.so.6` at run time: the Go server, the repository and the Docker image contain nothing from NDI, and without the helper or the runtime the switch is greyed out with the reason. Dicaffeine (dicaffeine.com) was checked as a ready-made bridge and does not fit: closed GUI, no input from SRT, RTSP, HLS or UDP, no API. License points: SDK kept current, trademark notice, only files the SDK documentation lists may be passed on, and a fixed-purpose appliance or locked/embedded Linux needs a commercial NDI license.
 - **Multicast with SAP, AES67 optional** (owner): channels can go out as MPEG-TS over RTP multicast for VLC and decoders, announced with SAP. AES67 sound is a separate switch that only appears after it is switched on in Settings, because it needs a PTP network. NMOS IS-04/05 would be good to have and is not built; the SAP SDPs could serve as IS-05 transport files.
 - **Go with the standard library only, plain HTML/JS without a build step.** `web/hls.min.js` is hls.js 1.7.5 light.
 
@@ -62,6 +61,14 @@ A Linux server that reads UDP multicast video from Polytron modulators (they sen
 - Player: `site.js` asks `/api/watch/<id>` for the servers, so the website spreads viewers over the edges like the player page. `frame.js` adds the corner bug and its own fullscreen button for the whole player box (the browser's own button would show only the video, without the bug; `controlslist=nofullscreen` hides it in Chrome; Firefox and iPhone keep theirs, and there the bug is not shown in fullscreen).
 - The corner bug is drawn over the picture in the browser, not into the stream: burning it in would mean converting every channel, also those that are passed through now.
 
+### NDI (`ndi.go`, `tools/ndi-send`)
+
+- At start `detectNDI` runs `ndi-send --check` (path from `-ndi-send`); it prints the NDI version or why NDI cannot run. The result goes to `/api/state` as `machine.ndi` / `machine.ndiProblem`; the tile's NDI switch is greyed out with that reason.
+- `Outputs.NDI` per channel. `applyNDI` runs `ndi-send --name <channel name> -- ffmpeg …` once the channel is live. FFmpeg reads `live/<id>`, deinterlaces (`bwdif`), and writes YUV4MPEG 4:2:2 to descriptor 3 and, only when the channel has sound, f32le 48 kHz stereo to descriptor 4. The helper repacks the picture to UYVY and the sound to planar float and sends them with `NDIlib_send_send_video_v2` / `send_audio_v3`, with synthesized timecodes and without NDI's own clocking (FFmpeg reading a live stream sets the pace).
+- The helper loads the library with `dlopen` (`NDI_RUNTIME_DIR_V6` or the normal library path) and is built against the SDK headers only (they carry an MIT license). FFmpeg dies with the helper (`PR_SET_PDEATHSIG`), and the helper ends with FFmpeg's exit code, so the process manager restarts both.
+- The pipe ends are moved above descriptor 10 before they are put on 3 and 4 (the pipes themselves get 3 to 6, which the first version overwrote), and the parent's readers keep the moved descriptors because the NDI library may already hold 3 or 4.
+- AES67 of a channel without sound now says "the channel has no sound" instead of restarting.
+
 ### Multicast, SAP and AES67 (`multicast.go`, `aes67.go`)
 
 - `Channel.Multicast` holds two switches and two groups ("address:port"). `checkMulticast` (run when channels are added or changed) gives a switched-on output without a group a group of its own (`239.255.20.x` video, `239.255.30.x` audio, port 5004, skipping groups that are inputs or in use). Like the Polytron, outputs may share an address on different ports; each takes its port and the next (RTCP). Refused: an address and port another output uses, or one the server receives from. Groups stay with the channel when switched off.
@@ -87,6 +94,14 @@ A Linux server that reads UDP multicast video from Polytron modulators (they sen
 - Editor: typing a title, choosing another layout, design and corner, and moving a channel down all showed in the preview before saving, while the video kept playing; Save stored them and the public page showed them.
 - Refused: SVG pictures, a colour that is not #rrggbb. `go test` covers the defaults, the order of channels and the checks of the website.
 - Not tested: Safari and iPhone, Firefox's fullscreen, a real logo, many channels on the website, and the load of still pictures (every visitor loads one per channel every 30 seconds from the master).
+
+## NDI tested in WSL (NDI SDK 6.4.0.2 for Linux)
+
+- `ndi-send --check` without the runtime says it is not installed; with `NDI_RUNTIME_DIR_V6` it prints the version, and the server shows the switch.
+- Switching NDI on for three channels made `SERVER (Test SD)`, `(Test 720p)` and `(No Sound)` appear in NDI discovery; switching one off removed the source and ended its helper and FFmpeg.
+- A test receiver built with the SDK got Test SD (MPEG-2 SD interlaced, converted) as 1024×576 UYVY at 25.03 fps, aspect 16:9, 48 kHz stereo with the 440 Hz test tone, picture and sound timestamps both spanning 15 s. A picture-only 720p50 channel arrived as 1280×720 at 50.04 fps without sound. Saved pictures had the right colours.
+- Load per channel: helper 4–9 % and FFmpeg 7–18 % of one core (SD and 720p).
+- Not tested: NDI receivers on other machines over a real network (only one machine in WSL), NDI Studio Monitor, vMix or OBS, bandwidth on the wire, and lip-sync over hours.
 
 ## Multicast tested in WSL (same setup as the edges below)
 

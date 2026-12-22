@@ -1,3 +1,4 @@
 data/
 dist/
 /streamserver
+/tools/ndi-send/ndi-send

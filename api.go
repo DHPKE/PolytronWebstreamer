@@ -329,8 +329,9 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 		"announced": s.announcer.sessionsView(),
 		"site":      cfg.Site.withDefaults(cfg.Channels),
 		"https":     https,
-		"machine":   map[string]any{"ports": networkPorts(), "encoders": s.manager.encoders},
-		"outputs":   map[string]int{"rtmp": portRTMP, "srt": portSRT},
+		"machine": map[string]any{"ports": networkPorts(), "encoders": s.manager.encoders,
+			"ndi": s.manager.ndiVersion, "ndiProblem": s.manager.ndiProblem},
+		"outputs": map[string]int{"rtmp": portRTMP, "srt": portSRT},
 	})
 }
 

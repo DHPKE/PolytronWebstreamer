@@ -62,6 +62,7 @@ func main() {
 	}
 	manager := newManager(work, store, engine, previews)
 	manager.detectEncoders()
+	manager.detectNDI()
 	manager.apply()
 
 	_, port, err := net.SplitHostPort(*listen)

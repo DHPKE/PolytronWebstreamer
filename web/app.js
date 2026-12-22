@@ -124,6 +124,11 @@ function makeTile(id) {
     switches[key] = {box, count};
     row.append(el("label", {className: "switch"}, box, label, count));
   }
+  // NDI works when the ndi-send helper and the NDI runtime are installed.
+  const ndi = el("input", {type: "checkbox"});
+  ndi.onchange = () => setOutput(id, "ndi", ndi);
+  const ndiLabel = el("label", {className: "switch"}, ndi, "NDI");
+  row.append(ndiLabel);
   // Multicast on the local network, for VLC, decoders and (optionally) AES67 audio devices.
   const mcast = {};
   for (const [key, label, title] of [["video", "Multicast", "MPEG-TS over RTP on the local network, announced with SAP"],
@@ -139,7 +144,7 @@ function makeTile(id) {
   const error = el("p", {className: "error", role: "alert"});
   const root = el("article", {className: "card tile"}, screen, name, source, info, row, error,
     el("div", {className: "actions"}, links, edit));
-  return {root, img, badge, screen, name, source, info, switches, mcast, error, busy: 0, loaded: 0};
+  return {root, img, badge, screen, name, source, info, switches, mcast, ndi, ndiLabel, error, busy: 0, loaded: 0};
 }
 
 const stateNames = {live: "Live", starting: "Starting", nosignal: "No signal", off: "Off"};
@@ -165,6 +170,12 @@ function updateTile(t, c, s) {
   if (!t.busy) t.error.textContent = failing.length ? `Cannot send to ${failing.map(p => p.name || "a destination").join(", ")}. Open Edit for details.`
     : mcastProblems.length ? `Cannot send ${mcastProblems.join(" ")}` : "";
   t.mcast.audio.label.hidden = !state.settings.aes67;
+  const ndiReady = !!state.machine.ndi;
+  t.ndi.disabled = !ndiReady && !c.outputs.ndi;
+  t.ndiLabel.classList.toggle("off", !ndiReady);
+  t.ndiLabel.title = ndiReady ? `NDI ${state.machine.ndi}` : state.machine.ndiProblem || "NDI is not installed";
+  if (!t.busy) t.ndi.checked = c.outputs.ndi;
+  if (!t.busy && !t.error.textContent && s?.ndi && !["running", "waiting"].includes(s.ndi)) t.error.textContent = `Cannot send NDI: ${sentence(s.ndi)}`;
   if (!t.busy) for (const k of ["video", "audio"]) t.mcast[k].box.checked = c.multicast[k];
   for (const [key] of formats) {
     if (!t.busy) t.switches[key].box.checked = c.outputs[key];

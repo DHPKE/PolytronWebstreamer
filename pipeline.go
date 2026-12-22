@@ -22,6 +22,8 @@ type Manager struct {
 	dir    string // previews
 
 	encoders []string // hardware encoders that work on this machine
+	// NDI: the runtime's version when the ndi-send helper works, otherwise why not.
+	ndiVersion, ndiProblem string
 
 	mu       sync.Mutex
 	channels map[string]*running
@@ -33,6 +35,7 @@ type running struct {
 	pushes map[string]*proc
 	mcast  *proc // MPEG-TS over RTP multicast
 	aes67  *proc
+	ndi    *proc
 
 	mu        sync.Mutex
 	live      bool
@@ -45,6 +48,13 @@ func (r *running) isLive() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.live
+}
+
+// hasAudio tells whether the channel's input has sound, as far as is known.
+func (r *running) hasAudio() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.info != nil && r.info.audioIndex >= 0
 }
 
 func newManager(ctx context.Context, s *Store, e *Engine, dir string) *Manager {
@@ -86,7 +96,7 @@ func (m *Manager) stopChannel(id string, r *running) {
 	for _, p := range r.pushes {
 		p.stop()
 	}
-	for _, p := range []*proc{r.mcast, r.aes67} {
+	for _, p := range []*proc{r.mcast, r.aes67, r.ndi} {
 		if p != nil {
 			p.stop()
 		}
@@ -177,6 +187,7 @@ func (m *Manager) applyChannel(cfg Config, c Channel) {
 		}
 	}
 	m.applyMulticast(cfg, c, r)
+	m.applyNDI(c, r)
 }
 
 // applyMulticast starts or stops the multicast senders of a channel.
@@ -228,6 +239,9 @@ func (m *Manager) aes67Spec(key string, c Channel, cfg Config, r *running) procS
 					return "", nil, ctx.Err()
 				case <-time.After(300 * time.Millisecond):
 				}
+			}
+			if !r.hasAudio() {
+				return "", nil, errors.New("the channel has no sound")
 			}
 			return *ffmpegPath, []string{"-v", "error", "-nostdin", "-fflags", "nobuffer", "-analyzeduration", "1000000",
 				"-rtsp_transport", "tcp", "-timeout", "8000000", "-i", m.engine.internalURL(mainPath(c.ID)),
@@ -463,6 +477,7 @@ type Status struct {
 	Viewers   map[string]int    `json:"viewers"`
 	Pushes    map[string]string `json:"pushes"`    // running, or the problem
 	Multicast map[string]string `json:"multicast"` // video, audio: running, waiting or the problem
+	NDI       string            `json:"ndi,omitempty"`
 }
 
 func (m *Manager) status() map[string]Status {
@@ -507,6 +522,16 @@ func (m *Manager) status() map[string]Status {
 				msg = "waiting"
 			}
 			s.Multicast[kind] = msg
+		}
+		if r.ndi != nil {
+			on, msg := r.ndi.status()
+			switch {
+			case on:
+				msg = "running"
+			case msg == "":
+				msg = "waiting"
+			}
+			s.NDI = msg
 		}
 		res[id] = s
 	}

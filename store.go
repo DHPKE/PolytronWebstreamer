@@ -26,9 +26,10 @@ type Outputs struct {
 	WebRTC bool `json:"webrtc"`
 	RTMP   bool `json:"rtmp"`
 	SRT    bool `json:"srt"`
+	NDI    bool `json:"ndi"` // master only, needs the ndi-send helper
 }
 
-func (o Outputs) any() bool { return o.HLS || o.WebRTC || o.RTMP || o.SRT }
+func (o Outputs) any() bool { return o.HLS || o.WebRTC || o.RTMP || o.SRT || o.NDI }
 
 // Push sends a channel to another server, such as YouTube.
 type Push struct {

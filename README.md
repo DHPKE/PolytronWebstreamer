@@ -1,6 +1,6 @@
 # Polytron Webstreamer
 
-Receives TV channels from a Polytron headend over UDP multicast and offers them as HLS, WebRTC, RTMP and SRT, on a website of its own and as multicast with SAP on the local network. Everything is set up in a web interface.
+Receives TV channels from a Polytron headend over UDP multicast and offers them as HLS, WebRTC, RTMP and SRT, on a website of its own, as multicast with SAP and as NDI on the local network. Everything is set up in a web interface.
 
 ## Run it
 
@@ -47,6 +47,24 @@ Edges and master talk over HTTPS and RTSPS with their own certificates, so the c
 - **AES67 sound is optional** and off until **Settings → Offer AES67 sound** is switched on. Then each channel has an **AES67** switch: 48 kHz, 24 bit, stereo, 1 ms packets, groups from `239.255.30.1:5004`, announced with SAP. AES67 devices expect a PTP clock: keep the server's clock on the network's PTP grandmaster with linuxptp (`ptp4l` and `phc2sys`) and enter the grandmaster's ID and domain under **Settings → PTP clock**. Without PTP the sound still plays in VLC and most receivers, but drifts against PTP-locked devices.
 - Choose the network port for multicast and how many routers it may cross (TTL, default 8) under **Settings**. On a server with several ports choose the port explicitly: "Automatic" follows the default route. Switches with IGMP snooping need an IGMP querier on the network, otherwise receivers miss the groups. Only the master sends multicast.
 
+### NDI
+
+- The **NDI** switch on a channel offers it as an NDI source on the local network, named `SERVER (Channel name)`. NDI receivers such as NDI Studio Monitor, vMix or OBS list it. The picture goes out as full-resolution NDI (4:2:2, progressive; interlaced channels are deinterlaced), the sound as 48 kHz stereo. Each channel costs about 100 to 150 Mbit/s for 1080p and one processor core for the conversion, so switch it on only where it is used.
+- NDI needs the small helper `ndi-send` (in `tools/ndi-send`) and the NDI runtime. Neither is in the Docker image or this repository: the NDI SDK has its own license and must be downloaded from [ndi.video](https://ndi.video/for-developers/ndi-sdk/) by whoever builds it. Without them the switch is greyed out and says why.
+- To install on the server (Debian or Ubuntu):
+
+  ```sh
+  # Download the NDI SDK for Linux from ndi.video, run Install_NDI_SDK_v6_Linux.sh and accept the license.
+  sudo apt install build-essential
+  make -C tools/ndi-send NDI_SDK="$HOME/NDI SDK for Linux"
+  sudo install tools/ndi-send/ndi-send /usr/local/bin/
+  sudo install "$HOME/NDI SDK for Linux/lib/x86_64-linux-gnu/libndi.so.6" /usr/local/lib/ && sudo ldconfig
+  ```
+
+  Or leave the library where it is and start the server with `NDI_RUNTIME_DIR_V6="$HOME/NDI SDK for Linux/lib/x86_64-linux-gnu"`. `ndi-send --check` prints the NDI version when everything is in place; the server checks the same at start (option `-ndi-send` for another path).
+- License points of the NDI SDK (read the whole agreement in the SDK): keep the SDK up to date, mark NDI® as a trademark of Vizrt NDI AB, and do not pass SDK files on except those its documentation lists as redistributable. **A fixed-purpose appliance (a locked box, embedded Linux, a locked cloud image) needs a commercial license from NDI**; a normal Linux server that its owner can change is covered by the free SDK license.
+- NDI HX (compressed H.264/H.265 NDI) needs NDI's Advanced SDK and is not built.
+
 ### Without a Polytron
 
 ```sh
@@ -71,6 +89,7 @@ Use Docker inside WSL 2 for development with the test channels. Real multicast f
 | 1935 TCP | RTMP |
 | 8890 UDP | SRT |
 | 9875 UDP out | SAP announcements to `239.255.255.255` |
+| 5353 UDP, 5960 and up TCP | NDI: sources are announced with mDNS, each channel is sent from its own port |
 | 5004 UDP out | Multicast channels and AES67 (`239.255.20.x`, `239.255.30.x`, or the groups set per channel) |
 
 ## Develop
