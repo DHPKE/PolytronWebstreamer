@@ -249,8 +249,32 @@ func (m *Manager) applyNDI(cfg Config, c Channel, r *running) {
 	}
 }
 
+// ndiPictureArgs gives the FFmpeg options before the input and the picture
+// filter for an NDI sender. The helper sends progressive 4:2:0 as NDI's I420
+// without repacking it. live/<id> is H.264 4:2:0 and progressive unless the
+// channel passes its input through, so only then can it need deinterlacing.
+// Above 1080p30 the GPU decodes (hw: the encoder whose GPU chain works for
+// H.264, or ""): for 1080p60 that is a third of the processor time, but each
+// such FFmpeg holds about 200 MB for CUDA, which smaller channels do not
+// repay. Otherwise two threads are enough and keep the memory small (85 MB
+// for 1080p60).
+func ndiPictureArgs(hw string, info *Program, converted bool) ([]string, string) {
+	interlaced := info != nil && info.Interlaced && !converted
+	plain := converted || (info != nil && info.Video == "h264" && info.PixFmt == "yuv420p")
+	heavy := info != nil && float64(info.Width*info.Height)*info.FPS > 1920*1080*30
+	switch {
+	case interlaced:
+		return []string{"-threads", "2"}, "bwdif=mode=send_frame:deint=interlaced,format=yuv420p"
+	case hw == "nvidia" && plain && heavy:
+		return hwInputArgs(hw), "scale_cuda=format=yuv420p,hwdownload,format=yuv420p"
+	case hw != "" && plain && heavy:
+		return hwInputArgs(hw), "hwdownload,format=nv12,format=yuv420p"
+	}
+	return []string{"-threads", "2"}, "format=yuv420p"
+}
+
 // ndiSpec: the helper starts FFmpeg, which decodes the channel into raw
-// picture (4:2:2, progressive) and sound for it.
+// picture (4:2:0, progressive) and sound for it.
 func (m *Manager) ndiSpec(key string, c Channel, r *running) procSpec {
 	return procSpec{
 		key:   key,
@@ -266,10 +290,17 @@ func (m *Manager) ndiSpec(key string, c Channel, r *running) procSpec {
 			if *ffmpegPath == "" {
 				return "", nil, errors.New("no FFmpeg")
 			}
+			info, converted := r.input()
+			hw := m.pickEncoder(m.store.get().Encoder)
+			if !hwChains[hw+"|h264"] {
+				hw = ""
+			}
+			before, filter := ndiPictureArgs(hw, info, converted)
 			args := []string{"send", "--name", ndiName(c), "--",
-				*ffmpegPath, "-v", "error", "-nostdin", "-fflags", "nobuffer", "-analyzeduration", "1000000",
-				"-rtsp_transport", "tcp", "-timeout", "8000000", "-i", m.engine.internalURL(mainPath(c.ID)),
-				"-map", "0:v:0", "-vf", "bwdif=mode=send_frame:deint=interlaced,format=yuv422p", "-f", "yuv4mpegpipe", "pipe:3"}
+				*ffmpegPath, "-v", "error", "-nostdin", "-fflags", "nobuffer", "-analyzeduration", "1000000"}
+			args = append(args, before...)
+			args = append(args, "-rtsp_transport", "tcp", "-timeout", "8000000", "-i", m.engine.internalURL(mainPath(c.ID)),
+				"-map", "0:v:0", "-vf", filter, "-f", "yuv4mpegpipe", "pipe:3")
 			// A channel without sound sends only the picture; the helper then
 			// waits on the sound pipe until FFmpeg ends.
 			if r.hasAudio() {

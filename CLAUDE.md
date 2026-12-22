@@ -159,10 +159,31 @@ A Linux server that reads UDP multicast video from Polytron modulators (they sen
 - `go test ./...` also covers the access rules for edges, the order of servers and how a crowd of viewers is spread.
 - By the way: WSL on a laptop with an NVIDIA chip found the `nvidia` encoder, and the MPEG-2 SD test channel was converted with `h264_nvenc` and went live with a correct preview. Its playback was not checked.
 
+## Load (WSL, demo with 4 channels, December 2026)
+
+Measured per role over 30 s (shares of one core; RAM as RSS), before and after the optimisation:
+
+| | before | after |
+|---|---|---|
+| App (without simulator) | 236 %, 2.5 GB | 110 %, 1.9 GB |
+| Conversion (3 channels on NVENC) | 72 % | 23 % |
+| NDI outputs (4 channels, FFmpeg and helper) | 140 % | 71 % |
+| Simulator | 60 %, 1.06 GB | 2 %, 0.23 GB |
+| GPU / its encoder | 26 % / 36 % | 6 % / 11 % (decoder 10 %, GPU memory 310 → 941 MB) |
+
+- **GPU chain** (`gpuChain`, `hwInputArgs`, `hwFilter`): with a hardware encoder, decoding, deinterlacing (`yadif_cuda`, `deinterlace_vaapi`) and scaling (`scale_cuda`, `scale_vaapi`, which take `dar` too) stay on the GPU; the preview downloads only its picture every 2 s. Intel decodes and filters through VA-API; Quick Sync then encodes after `hwmap=derive_device=qsv`. `detectChains` tries each chain at start on 2-second interlaced H.264 and MPEG-2 clips, including the preview's download, and fills `hwChains`; only those combinations use it. 1080i: 31 % → 7 % of a core; SD: 15 % → 6 %. Decoding on the GPU and copying the pictures back saved nothing (1080i: 1.15 s instead of 1.23 s of CPU), so only the whole chain is used.
+- NVENC preset `p2` instead of `p4`.
+- **NDI:** FFmpeg sends progressive 4:2:0 and the helper hands it to NDI as I420 without repacking (4:2:2 still works). The deinterlacer only runs when the channel passes interlaced pictures through. Above 1080p30 the GPU decodes (1080p60: 50 % → 18 % of a core); below, 2 threads, because each CUDA FFmpeg holds about 200 MB (85 MB with 2 threads).
+- UDP inputs: `fifo_size` 280000 packets of 188 bytes (52 MB per input) → 50000 (9.4 MB, about 4 s at 20 Mbit/s).
+- **Simulator:** encodes each channel once into a 30-second file and loops it with `-c copy`; timestamps run on across the loop (45 s checked, no step back).
+- The demo's NDI sender for 1080p60 overflowed the 208 KB default UDP send buffer about once a second (`SndbufErrors`); `net.core.wmem_default=1048576` and `wmem_max=8388608` stopped it (0 in 20 s). README recommends it for NDI.
+- **GPU resets:** Windows logged three NVIDIA driver resets (TDR, `nvlddmkm` 14/153) in about 75 minutes: one before the change, two within a minute right after a restart with the GPU chain. Every process on the GPU died and the server restarted them within about 10 s. Not seen in the 10 minutes measured afterwards; watch it on the real server.
+- Not done: running NDI senders only while a receiver is connected (the helper could ask `NDIlib_send_get_no_connections`), which would save their whole cost when nobody watches.
+
 ## Not tested or not finished
 
 - Never run against a real Polytron or a real network with several ports.
-- Hardware conversion: NVIDIA worked in WSL (see above). Intel and VA-API are untested. The Docker container has no NVIDIA support.
+- Hardware conversion: NVIDIA worked in WSL (see above and "Load"). The Intel and VA-API GPU chains are built to FFmpeg's documentation and unit-tested, but never run: VA-API through Mesa's D3D12 driver does not start in this WSL ("failed to retrieve device information"), although the laptop has an Intel Arc Pro 140T. Test on a real Intel server; the start-up test logs whether each chain works. The Docker container has no NVIDIA support.
 - WebRTC across the internet is untested; viewers behind strict firewalls may need a TURN server (`webrtcICEServers2`), for which there is no setting.
 - HTTPS certificates are uploaded by hand; there is no automatic Let's Encrypt (the standard library has none).
 - Pairing is safe only on a trusted network (see Pairing above).

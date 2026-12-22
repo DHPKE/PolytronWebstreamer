@@ -65,7 +65,7 @@ func inputArgs(addr, inputIP string) []string {
 	multicast := net.ParseIP(u.Hostname()).IsMulticast()
 	switch u.Scheme {
 	case "udp":
-		q := "fifo_size=280000&overrun_nonfatal=1&buffer_size=4194304&timeout=8000000"
+		q := "fifo_size=50000&overrun_nonfatal=1&buffer_size=4194304&timeout=8000000"
 		if inputIP != "" && multicast {
 			q += "&localaddr=" + inputIP
 		}

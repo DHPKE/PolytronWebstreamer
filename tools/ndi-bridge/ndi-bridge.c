@@ -192,7 +192,8 @@ static int wait_ffmpeg(void) {
 
 static NDIlib_send_instance_t sender;
 
-// Picture: YUV4MPEG with 4:2:2 planes, repacked to UYVY as NDI expects.
+// Picture: YUV4MPEG. 4:2:0 planes are already NDI's I420 layout and go out as
+// they are; 4:2:2 planes are repacked to UYVY.
 static void *send_video(void *arg) {
     int fd = *(int *)arg;
     char head[512];
@@ -212,18 +213,29 @@ static void *send_video(void *arg) {
         case 'C': snprintf(chroma, sizeof chroma, "%s", t + 1); break;
         }
     }
-    if (w <= 0 || h <= 0 || w % 2 || strncmp(chroma, "422", 3) != 0) {
-        fprintf(stderr, "ndi-bridge: need 4:2:2 YUV4MPEG with an even width, got %dx%d C%s\n", w, h, chroma);
+    bool i420 = strncmp(chroma, "420", 3) == 0;
+    if (w <= 0 || h <= 0 || w % 2 || (i420 && h % 2) || (!i420 && strncmp(chroma, "422", 3) != 0)) {
+        fprintf(stderr, "ndi-bridge: need 4:2:0 or 4:2:2 YUV4MPEG with an even size, got %dx%d C%s\n", w, h, chroma);
         stop_ffmpeg();
         return NULL;
     }
-    size_t ysize = (size_t)w * h, csize = (size_t)(w / 2) * h;
-    uint8_t *planes = malloc(ysize + 2 * csize), *uyvy = malloc(ysize * 2);
-    if (!planes || !uyvy) { stop_ffmpeg(); return NULL; }
+    size_t ysize = (size_t)w * h, csize = i420 ? (size_t)(w / 2) * (h / 2) : (size_t)(w / 2) * h;
+    uint8_t *planes = malloc(ysize + 2 * csize), *uyvy = i420 ? NULL : malloc(ysize * 2);
+    if (!planes || (!i420 && !uyvy)) { stop_ffmpeg(); return NULL; }
     float aspect = (an > 0 && ad > 0) ? (float)w * an / ((float)h * ad) : (float)w / h;
     char frame[256];
     while (read_line(fd, frame, sizeof frame) && strncmp(frame, "FRAME", 5) == 0) {
         if (!read_full(fd, planes, ysize + 2 * csize)) break;
+        if (i420) {
+            NDIlib_video_frame_v2_t f = {
+                .xres = w, .yres = h, .FourCC = NDIlib_FourCC_video_type_I420,
+                .frame_rate_N = fn, .frame_rate_D = fd_, .picture_aspect_ratio = aspect,
+                .frame_format_type = NDIlib_frame_format_type_progressive,
+                .timecode = NDIlib_send_timecode_synthesize, .p_data = planes, .line_stride_in_bytes = w,
+            };
+            ndi.send_send_video_v2(sender, &f);
+            continue;
+        }
         const uint8_t *Y = planes, *U = planes + ysize, *V = planes + ysize + csize;
         for (int y = 0; y < h; y++) {
             const uint8_t *yr = Y + (size_t)y * w, *ur = U + (size_t)y * (w / 2), *vr = V + (size_t)y * (w / 2);

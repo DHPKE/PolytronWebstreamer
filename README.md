@@ -37,6 +37,8 @@ Every input is turned into one stream on the server, and every output is made fr
 
 Raw NDI pictures and everything browsers cannot play (MPEG-2, interlaced, VP8 from WebRTC) are converted to H.264; H.264 that browsers can play is passed through.
 
+**Graphics chips:** Settings › "Video conversion runs on" chooses the processor or a graphics chip: NVIDIA (NVENC), Intel Quick Sync, or Intel/AMD through VA-API (`/dev/dri/renderD128`). With a chip, the whole conversion stays on it: decoding, deinterlacing, scaling and encoding, and only the preview picture every 2 s comes back to the processor. At start the server tries this with a short H.264 and a short MPEG-2 test clip per chip and logs `GPU chains: …`; a format the chip cannot decode is decoded by the processor as before. On an Intel server install the VA-API driver (`intel-media-va-driver-non-free` on Debian/Ubuntu, or `intel-media-va-driver`) and give the server's user access to `/dev/dri` (group `render`). Encoders such as OBS should send H.264 without B-frames (and with a keyframe every 2 s) so that a channel with WebRTC can be passed through instead of converted.
+
 ### Edge servers
 
 Edges take viewers off the master. Install the server the same way on another machine and choose **Edge** on the first start. The edge lists the masters it finds on the local network; press **Connect to master**, or type the master's address. The master then shows a request with a four-digit code: press **Accept** if the edge shows the same code.
@@ -86,6 +88,7 @@ Edges and master talk over HTTPS and RTSPS with their own certificates, so the c
   Or leave the library where it is and start the server with `NDI_RUNTIME_DIR_V6="$HOME/NDI SDK for Linux/lib/x86_64-linux-gnu"`. `ndi-bridge check` prints the NDI version when everything is in place, and `ndi-bridge list` the sources it sees; the server checks the same at start (option `-ndi` for another path).
 - License points of the NDI SDK (read the whole agreement in the SDK): keep the SDK up to date, mark NDI® as a trademark of Vizrt NDI AB, and do not pass SDK files on except those its documentation lists as redistributable. **A fixed-purpose appliance (a locked box, embedded Linux, a locked cloud image) needs a commercial license from NDI**; a normal Linux server that its owner can change is covered by the free SDK license.
 - **NDI Discovery Server:** where NDI runs with a Discovery Server (NDI Access Manager › Advanced), enter its address in **Settings › NDI Discovery Server** (`10.1.1.10` or `10.1.1.10:5959`; several separated by commas). NDI inputs and **Find** then also list the sources registered there, and the server's NDI outputs are announced only there, not with mDNS. The server keeps its own NDI settings in `data/ndi/ndi-config.v1.json` (not `~/.ndi`) and restarts its NDI inputs and outputs when the setting changes. Port 5959 TCP to the Discovery Server must be open.
+- For 1080p50/60 over NDI, give UDP a larger send buffer, otherwise Linux drops packets that NDI has to send again: `sudo sysctl -w net.core.wmem_default=1048576 net.core.wmem_max=8388608` (and the same two lines in `/etc/sysctl.d/90-ndi.conf` to keep them).
 - NDI HX (compressed H.264/H.265 NDI) needs NDI's Advanced SDK and is not built.
 
 ### Without a Polytron

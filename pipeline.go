@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -46,6 +47,13 @@ func (r *running) isLive() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.live
+}
+
+// input returns what is known about the channel's input and whether it is converted.
+func (r *running) input() (*Program, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.info, r.converted
 }
 
 // hasAudio tells whether the channel's input has sound, as far as is known.
@@ -396,14 +404,18 @@ func (m *Manager) ingestArgs(cfg Config, c Channel, src string, p Program, conve
 		encoder = m.pickEncoder(cfg.Encoder)
 	}
 	args := []string{"-y", "-v", "error", "-nostdin", "-progress", "pipe:1", "-stats_period", "1"}
-	if encoder == "vaapi" {
-		args = append(args, "-vaapi_device", "/dev/dri/renderD128")
+	gpu := gpuChain(encoder, p)
+	if encoder == "vaapi" && !gpu {
+		args = append(args, "-vaapi_device", vaapiDevice)
 	}
 	// Without this limit FFmpeg studies some streams for more than ten seconds.
 	args = append(args, "-analyzeduration", "3000000", "-probesize", "10000000", "-fflags", "+genpts+discardcorrupt")
 	if encoder == "" {
 		// Only the preview needs decoding here, so key frames are enough.
 		args = append(args, "-skip_frame", "nokey")
+	}
+	if gpu {
+		args = append(args, hwInputArgs(encoder)...)
 	}
 	args = append(args, inputArgs(src, cfg.InputIP)...)
 
@@ -420,10 +432,62 @@ func (m *Manager) ingestArgs(cfg Config, c Channel, src string, p Program, conve
 		}
 		args = append(args, "-f", "rtsp", "-rtsp_transport", "tcp", m.engine.internalURL(mainPath(c.ID)))
 	}
+	preview := "select='isnan(prev_selected_t)+gte(t-prev_selected_t,2)',scale=480:270"
+	if gpu {
+		// Only the picture chosen every 2 s is copied from the GPU.
+		preview = "select='isnan(prev_selected_t)+gte(t-prev_selected_t,2)',hwdownload,format=nv12,scale=480:270"
+	}
 	return append(args, "-map", mapVideo(p), "-an",
-		"-vf", "select='isnan(prev_selected_t)+gte(t-prev_selected_t,2)',scale=480:270",
+		"-vf", preview,
 		"-fps_mode", "vfr", "-c:v", "mjpeg", "-pix_fmt", "yuvj420p", "-q:v", "5",
 		"-f", "image2", "-update", "1", "-atomic_writing", "1", m.previewFile(c.ID))
+}
+
+const vaapiDevice = "/dev/dri/renderD128"
+
+// Set once by detectEncoders before anything runs, then only read: which
+// hardware encoder can also decode and filter which codec ("nvidia|h264").
+var hwChains = map[string]bool{}
+
+// gpuChain tells whether a conversion stays on the GPU from decoding to
+// encoding: the pictures never travel to the processor, which then has a
+// quarter of the work (1080i: 31 % of a core instead of 7 %). Only for
+// formats the GPU decoded in the start-up test (8-bit 4:2:0); raw NDI
+// pictures and everything else use the processor as before.
+func gpuChain(encoder string, p Program) bool {
+	return !p.ndi && p.PixFmt == "yuv420p" && hwChains[encoder+"|"+p.Video]
+}
+
+// hwInputArgs: FFmpeg's options before the input for a GPU chain. Intel
+// chips (Quick Sync or VA-API) decode and filter through VA-API.
+func hwInputArgs(encoder string) []string {
+	if encoder == "nvidia" {
+		return []string{"-hwaccel", "cuda", "-hwaccel_output_format", "cuda"}
+	}
+	return []string{"-hwaccel", "vaapi", "-hwaccel_device", vaapiDevice, "-hwaccel_output_format", "vaapi"}
+}
+
+// hwFilter is the picture filter of a GPU chain: deinterlace (when the
+// input is interlaced) and scale, on the GPU.
+func hwFilter(encoder, scale string, interlaced bool) string {
+	switch encoder {
+	case "nvidia":
+		f := "scale_cuda=" + scale + ",setsar=1"
+		if interlaced {
+			f = "yadif_cuda=mode=send_frame:deint=interlaced," + f
+		}
+		return f
+	}
+	f := "scale_vaapi=" + scale + ":format=nv12,setsar=1"
+	if interlaced {
+		// rate=frame: one picture per frame like yadif's send_frame; auto=1 leaves progressive frames alone.
+		f = "deinterlace_vaapi=rate=frame:auto=1," + f
+	}
+	if encoder == "intel" {
+		// Quick Sync encodes VA-API pictures after mapping them, without a copy.
+		f += ",hwmap=derive_device=qsv,format=qsv"
+	}
+	return f
 }
 
 func videoArgs(encoder string, p Program, maxHeight int) []string {
@@ -433,7 +497,8 @@ func videoArgs(encoder string, p Program, maxHeight int) []string {
 	}
 	h -= h % 2
 	// dar keeps 16:9 SD channels, which are stored as 720x576, from looking squeezed.
-	filter := fmt.Sprintf("scale=w='trunc(%d*dar/2)*2':h=%d,setsar=1", h, h)
+	scale := fmt.Sprintf("w='trunc(%d*dar/2)*2':h=%d", h, h)
+	filter := "scale=" + scale + ",setsar=1"
 	if p.Interlaced {
 		filter = "yadif=mode=send_frame:deint=interlaced," + filter
 		if p.ndi {
@@ -461,7 +526,8 @@ func videoArgs(encoder string, p Program, maxHeight int) []string {
 		codec = []string{"-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency"}
 	case "nvidia":
 		pix = "yuv420p"
-		codec = []string{"-c:v", "h264_nvenc", "-preset", "p4", "-tune", "ll"}
+		// p2 instead of p4 halves the encoder's work; at these bitrates the difference is hard to see.
+		codec = []string{"-c:v", "h264_nvenc", "-preset", "p2", "-tune", "ll"}
 	case "vaapi":
 		pix = "nv12,hwupload"
 		codec = []string{"-c:v", "h264_vaapi"}
@@ -470,7 +536,11 @@ func videoArgs(encoder string, p Program, maxHeight int) []string {
 	if fps < 1 || fps > 120 {
 		fps = 25
 	}
-	args := append([]string{"-vf", filter + ",format=" + pix}, codec...)
+	vf := filter + ",format=" + pix
+	if gpuChain(encoder, p) {
+		vf = hwFilter(encoder, scale, p.Interlaced)
+	}
+	args := append([]string{"-vf", vf}, codec...)
 	return append(args, "-profile:v", "main", "-bf", "0", "-g", fmt.Sprint(int(fps*2+0.5)),
 		"-b:v", fmt.Sprintf("%dk", kbit), "-maxrate", fmt.Sprintf("%dk", kbit*5/4), "-bufsize", fmt.Sprintf("%dk", kbit*2))
 }
@@ -492,6 +562,63 @@ func (m *Manager) detectEncoders() {
 		cancel()
 	}
 	log.Printf("hardware encoders: %v", m.encoders)
+	m.detectChains()
+}
+
+// detectChains tries each hardware encoder's GPU chain (decode, deinterlace,
+// scale, encode, and the preview's copy back) on a short interlaced clip per
+// codec, so a driver without, say, MPEG-2 decoding keeps the old way.
+func (m *Manager) detectChains() {
+	if len(m.encoders) == 0 {
+		return
+	}
+	dir, err := os.MkdirTemp("", "chaintest")
+	if err != nil {
+		return
+	}
+	defer os.RemoveAll(dir)
+	clips := map[string][]string{
+		"h264":       {"-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-flags", "+ildct+ilme"},
+		"mpeg2video": {"-c:v", "mpeg2video", "-flags", "+ildct+ilme"},
+	}
+	var found []string
+	for codec, enc := range clips {
+		clip := filepath.Join(dir, codec+".ts")
+		args := append([]string{"-v", "error", "-nostdin", "-f", "lavfi", "-i", "testsrc2=size=720x576:rate=50",
+			"-vf", "interlace", "-t", "2"}, enc...)
+		ctx, cancel := context.WithTimeout(m.ctx, 30*time.Second)
+		err := exec.CommandContext(ctx, *ffmpegPath, append(args, "-f", "mpegts", clip)...).Run()
+		cancel()
+		if err != nil {
+			continue
+		}
+		for _, e := range m.encoders {
+			hwChains[e+"|"+codec] = true // so videoArgs builds the chain for the test
+			p := Program{Video: codec, PixFmt: "yuv420p", Width: 720, Height: 576, FPS: 25, Interlaced: true}
+			args := append([]string{"-v", "error", "-nostdin"}, hwInputArgs(e)...)
+			args = append(args, "-i", clip, "-map", "0:v:0")
+			args = append(args, videoArgs(e, p, 0)...)
+			args = append(args, "-f", "null", "-", "-map", "0:v:0", "-vf", "hwdownload,format=nv12,scale=480:270", "-f", "null", "-")
+			ctx, cancel := context.WithTimeout(m.ctx, 30*time.Second)
+			out, err := exec.CommandContext(ctx, *ffmpegPath, args...).CombinedOutput()
+			cancel()
+			if err != nil {
+				delete(hwChains, e+"|"+codec)
+				if msg := strings.TrimSpace(string(out)); msg != "" {
+					log.Printf("GPU chain %s for %s does not work, the processor decodes: %s", e, codec, lastLine(msg))
+				}
+				continue
+			}
+			found = append(found, e+" "+codec)
+		}
+	}
+	slices.Sort(found)
+	log.Printf("GPU chains (decode to encode on the GPU): %v", found)
+}
+
+func lastLine(s string) string {
+	lines := strings.Split(s, "\n")
+	return lines[len(lines)-1]
 }
 
 func (m *Manager) pickEncoder(setting string) string {
