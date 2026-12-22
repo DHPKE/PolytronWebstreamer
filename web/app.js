@@ -1,0 +1,337 @@
+import {play} from "/player.js";
+
+const $ = s => document.querySelector(s);
+const el = (tag, props = {}, ...children) => {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...children.filter(c => c != null));
+  return e;
+};
+
+async function api(method, path, body) {
+  const res = await fetch("/api" + path, {
+    method,
+    headers: method === "GET" ? {} : {"Content-Type": "application/json"},
+    body: method === "GET" ? undefined : JSON.stringify(body ?? {}),
+  });
+  const data = await res.json().catch(() => null);
+  if (res.status === 401 && path !== "/login") showGate(false);
+  if (!res.ok) throw new Error(data?.error ?? "The server did not answer correctly.");
+  return data;
+}
+
+const sentence = s => s ? s[0].toUpperCase() + s.slice(1) : s;
+
+// Runs a form action, shows its error in the form and blocks double clicks.
+async function run(form, button, busyText, action) {
+  const error = form.querySelector(".error"), text = button.textContent;
+  error.textContent = "";
+  button.disabled = true;
+  if (busyText) button.textContent = busyText;
+  try { await action(); } catch (e) { error.textContent = sentence(e.message); }
+  button.disabled = false;
+  if (busyText) button.textContent = text;
+}
+
+// ---- sign in ----
+let timer, state;
+
+async function showGate(setup) {
+  clearTimeout(timer);
+  document.querySelectorAll("dialog[open]").forEach(d => d.close());
+  $("#app").hidden = true;
+  $("#gate").hidden = false;
+  $("#gate-title").textContent = setup ? "Welcome" : "Sign in";
+  $("#gate-text").hidden = !setup;
+  $("#gate-button").textContent = setup ? "Set password" : "Sign in";
+  $("#gate-password").autocomplete = setup ? "new-password" : "current-password";
+  $("#gate-form").onsubmit = e => {
+    e.preventDefault();
+    run(e.target, $("#gate-button"), "", async () => {
+      await api("POST", setup ? "/setup" : "/login", {password: $("#gate-password").value});
+      $("#gate-password").value = "";
+      showApp();
+    });
+  };
+  $("#gate-password").focus();
+}
+
+function showApp() {
+  $("#gate").hidden = true;
+  $("#app").hidden = false;
+  refresh();
+}
+
+// ---- channel tiles ----
+const formats = [["hls", "HLS"], ["webrtc", "WebRTC"], ["rtmp", "RTMP"], ["srt", "SRT"]];
+const codecNames = {mpeg2video: "MPEG-2", h264: "H.264", hevc: "H.265"};
+const tiles = new Map();
+
+async function refresh() {
+  clearTimeout(timer);
+  try {
+    state = await api("GET", "/state");
+    $("#offline").hidden = true;
+    render();
+  } catch {
+    if ($("#app").hidden) return;
+    $("#offline").hidden = false;
+  }
+  clearTimeout(timer);
+  timer = setTimeout(refresh, 2000);
+}
+
+function describe(p) {
+  if (!p) return "";
+  const size = p.height ? ` ${p.width}×${p.height}${p.interlaced ? "i" : "p"}` : "";
+  return (codecNames[p.video] ?? p.video.toUpperCase()) + size;
+}
+
+function render() {
+  const {channels, status} = state;
+  $("#empty").hidden = channels.length > 0;
+  const live = channels.filter(c => status[c.id]?.state === "live").length;
+  const watching = Object.values(status).flatMap(s => Object.values(s.viewers ?? {})).reduce((a, b) => a + b, 0);
+  $("#summary").textContent = channels.length ? `${live} of ${channels.length} live, ${watching} watching` : "";
+
+  for (const [id, t] of tiles) if (!channels.some(c => c.id === id)) { t.root.remove(); tiles.delete(id); }
+  for (const c of channels) {
+    if (!tiles.has(c.id)) {
+      const t = makeTile(c.id);
+      tiles.set(c.id, t);
+      $("#grid").append(t.root);
+    }
+    updateTile(tiles.get(c.id), c, status[c.id]);
+  }
+}
+
+function makeTile(id) {
+  const img = el("img", {alt: "", hidden: true});
+  img.onload = () => { img.hidden = false; };
+  img.onerror = () => { img.hidden = true; };
+  const badge = el("span", {className: "badge"});
+  const screen = el("button", {className: "preview", onclick: () => openPlayer(id)}, img, badge);
+  const name = el("h2"), info = el("p", {className: "info"});
+  const switches = {};
+  const row = el("div", {className: "switches"});
+  for (const [key, label] of formats) {
+    const count = el("span", {className: "count"});
+    const box = el("input", {type: "checkbox"});
+    box.onchange = () => setOutput(id, key, box);
+    switches[key] = {box, count};
+    row.append(el("label", {className: "switch"}, box, label, count));
+  }
+  const ndi = el("input", {type: "checkbox", disabled: true});
+  row.append(el("label", {className: "switch off", title: "NDI needs an add-on that is not installed yet"}, ndi, "NDI"));
+  const links = el("button", {textContent: "Addresses", onclick: () => openLinks(id)});
+  const edit = el("button", {textContent: "Edit", onclick: () => openChannel(id)});
+  const error = el("p", {className: "error", role: "alert"});
+  const root = el("article", {className: "card tile"}, screen, name, info, row, error,
+    el("div", {className: "actions"}, links, edit));
+  return {root, img, badge, screen, name, info, switches, error, busy: 0, loaded: 0};
+}
+
+const stateNames = {live: "Live", starting: "Starting", nosignal: "No signal", off: "Off"};
+
+function updateTile(t, c, s) {
+  const st = s?.state ?? "off";
+  t.name.textContent = c.name;
+  t.screen.ariaLabel = `Watch ${c.name}`;
+  t.screen.disabled = st !== "live";
+  t.badge.textContent = stateNames[st];
+  t.badge.className = "badge " + st;
+  if (st === "live") {
+    if (Date.now() - t.loaded > 1900) { t.loaded = Date.now(); t.img.src = `/api/channels/${encodeURIComponent(c.id)}/preview.jpg?t=${t.loaded}`; }
+  } else t.img.hidden = true;
+  let info = describe(s?.input);
+  if (info && s.converted) info += ", converted for browsers";
+  if (st === "nosignal" || (st !== "live" && s?.problem)) info = sentence(s.problem);
+  t.info.textContent = info || (st === "off" ? "Switched off" : "Reading the stream");
+  const failing = c.pushes.filter(p => p.enabled && s?.pushes?.[p.id] && !["running", "waiting"].includes(s.pushes[p.id]));
+  if (!t.busy) t.error.textContent = failing.length ? `Cannot send to ${failing.map(p => p.name || "a destination").join(", ")}. Open Edit for details.` : "";
+  for (const [key] of formats) {
+    if (!t.busy) t.switches[key].box.checked = c.outputs[key];
+    const n = s?.viewers?.[key];
+    t.switches[key].count.textContent = n || "";
+    t.switches[key].count.title = n ? `${n} watching` : "";
+  }
+}
+
+async function setOutput(id, key, box) {
+  const t = tiles.get(id), c = state.channels.find(c => c.id === id);
+  t.busy++;
+  c.outputs[key] = box.checked; // so that quick clicks on two switches add up
+  try {
+    await api("PUT", `/channels/${encodeURIComponent(id)}`, {outputs: c.outputs});
+    t.error.textContent = "";
+  } catch (e) {
+    c.outputs[key] = !box.checked;
+    box.checked = !box.checked;
+    t.error.textContent = sentence(e.message);
+  }
+  t.busy--;
+}
+
+// ---- dialogs ----
+document.querySelectorAll("[data-close]").forEach(b => b.onclick = () => b.closest("dialog").close());
+const open = d => { d.querySelectorAll(".error").forEach(e => e.textContent = ""); d.showModal(); };
+const option = (value, text) => el("option", {value, textContent: text});
+
+let stopPlayer = () => {};
+function openPlayer(id) {
+  const c = state.channels.find(c => c.id === id), d = $("#player");
+  d.querySelector("h2").textContent = c.name;
+  open(d);
+  stopPlayer = play(d.querySelector(".screen"), id, c.outputs);
+}
+$("#player").addEventListener("close", () => stopPlayer());
+
+function openLinks(id) {
+  const c = state.channels.find(c => c.id === id), host = location.hostname, o = state.outputs;
+  const rows = [
+    [c.outputs.hls || c.outputs.webrtc, "Player page", `${location.origin}/watch/${id}`],
+    [c.outputs.hls, "HLS", `${location.origin}/live/${id}/index.m3u8`],
+    [c.outputs.webrtc, "WebRTC (WHEP)", `${location.origin}/rtc/${id}/whep`],
+    [c.outputs.rtmp, "RTMP", `rtmp://${host}:${o.rtmp}/live/${id}`],
+    [c.outputs.srt, "SRT", `srt://${host}:${o.srt}?streamid=read:live/${id}`],
+  ].filter(r => r[0]);
+  $("#link-list").replaceChildren(...(rows.length ? rows.map(([, label, url]) => {
+    const input = el("input", {value: url, readOnly: true, onfocus: e => e.target.select()});
+    const copy = el("button", {type: "button", textContent: "Copy", onclick: async () => {
+      input.select();
+      // The clipboard API only exists on https pages.
+      if (navigator.clipboard) await navigator.clipboard.writeText(url); else document.execCommand("copy");
+      copy.textContent = "Copied";
+      setTimeout(() => copy.textContent = "Copy", 1500);
+    }});
+    return el("label", {}, label, el("div", {className: "row"}, input, copy));
+  }) : [el("p", {textContent: "Switch on an output to get its address."})]));
+  open($("#links"));
+}
+
+function pushRow(p, problem) {
+  const enabled = el("input", {type: "checkbox", checked: p.enabled, ariaLabel: "Send to this destination"});
+  const name = el("input", {value: p.name, placeholder: "Name", ariaLabel: "Name of the destination", className: "short"});
+  const url = el("input", {value: p.url, placeholder: "rtmp://server/app/key", ariaLabel: "Address of the destination", spellcheck: false, autocomplete: "off", required: true});
+  const row = el("div", {className: "push"},
+    el("div", {className: "row"}, enabled, name, url, el("button", {type: "button", textContent: "Remove", onclick: () => row.remove()})),
+    problem ? el("p", {className: "error", textContent: problem}) : null);
+  row.value = () => ({id: p.id, name: name.value.trim(), url: url.value.trim(), enabled: enabled.checked});
+  return row;
+}
+$("#add-push").onclick = () => $("#pushes").append(pushRow({id: "", name: "", url: "", enabled: true}));
+
+function openChannel(id) {
+  const c = state.channels.find(c => c.id === id), d = $("#channel"), form = d.querySelector("form"), f = form.elements;
+  f.name.value = c.name;
+  f.enabled.checked = c.enabled;
+  f.url.value = c.url;
+  f.convert.value = c.convert;
+  f.height.value = c.height;
+  d.querySelector("details").open = false;
+  $("#pushes").replaceChildren(...c.pushes.map(p => {
+    const s = state.status[id]?.pushes?.[p.id];
+    return pushRow(p, s && s !== "running" && s !== "waiting" ? s : "");
+  }));
+  form.onsubmit = e => {
+    e.preventDefault();
+    run(form, form.querySelector(".primary"), "", async () => {
+      await api("PUT", `/channels/${encodeURIComponent(id)}`, {
+        name: f.name.value, enabled: f.enabled.checked, url: f.url.value, convert: f.convert.value,
+        height: Number(f.height.value), pushes: [...$("#pushes").children].map(r => r.value()),
+      });
+      d.close();
+      refresh();
+    });
+  };
+  $("#delete").onclick = () => {
+    if (confirm(`Delete "${c.name}"? Its viewers are disconnected.`))
+      run(form, $("#delete"), "", async () => { await api("DELETE", `/channels/${encodeURIComponent(id)}`); d.close(); refresh(); });
+  };
+  open(d);
+}
+
+$("#open-settings").onclick = () => {
+  const d = $("#settings"), form = d.querySelector("form"), f = form.elements, {settings, machine} = state;
+  f.inputIP.replaceChildren(option("", "Automatic"), ...machine.ports.map(p => option(p.ip, `${p.name} (${p.ip})`)));
+  if (settings.inputIP && !machine.ports.some(p => p.ip === settings.inputIP)) f.inputIP.append(option(settings.inputIP, `${settings.inputIP} (not connected)`));
+  f.inputIP.value = settings.inputIP;
+  const names = {nvidia: "NVIDIA graphics card", intel: "Intel graphics", vaapi: "Intel or AMD graphics (VA-API)"};
+  f.encoder.replaceChildren(option("auto", "Automatic"), option("cpu", "Processor"), ...(machine.encoders ?? []).map(e => option(e, names[e])));
+  f.encoder.value = settings.encoder;
+  if (!f.encoder.value) f.encoder.value = "auto";
+  form.onsubmit = e => {
+    e.preventDefault();
+    run(form, form.querySelector(".primary"), "", async () => {
+      await api("PUT", "/settings", {inputIP: f.inputIP.value, encoder: f.encoder.value});
+      d.close();
+      refresh();
+    });
+  };
+  open(d);
+};
+$("#sign-out").onclick = async () => { await api("POST", "/logout").catch(() => {}); showGate(false); };
+
+// ---- add channels ----
+const openAdd = () => {
+  $("#scan-form").hidden = false;
+  $("#found-form").hidden = true;
+  open($("#add"));
+  $("#scan-address").select();
+};
+$("#open-add").onclick = $("#empty-add").onclick = openAdd;
+
+$("#scan-form").onsubmit = e => {
+  e.preventDefault();
+  run(e.target, $("#scan-button"), "Searching…", async () => {
+    const {searched, found} = await api("POST", "/scan", {address: $("#scan-address").value});
+    const rows = found.flatMap(f => f.programs?.length
+      ? f.programs.map(p => foundRow(f, p, f.programs.length > 1))
+      : searched > 1 ? [foundProblem(f)] : []);
+    if (!rows.length) throw new Error(searched > 1
+      ? `None of the ${searched} addresses is sending. Check the address and the network port in Settings.`
+      : `${sentence(found[0]?.error ?? "no signal")}. Check the address and the network port in Settings.`);
+    $("#found").replaceChildren(...rows);
+    $("#found-title").textContent = rows.length === 1 ? "1 channel found" : `${rows.length} channels found`;
+    $("#scan-form").hidden = true;
+    $("#found-form").hidden = false;
+    countFound();
+  });
+};
+
+function foundRow(f, p, several) {
+  const exists = state.channels.some(c => c.url === f.url && (c.program === p.number || (c.program === 0 && !several)));
+  const readable = p.width > 0;
+  const box = el("input", {type: "checkbox", checked: readable && !exists, disabled: !readable, onchange: countFound, ariaLabel: "Add this channel"});
+  const name = el("input", {value: p.name || `Channel ${f.url.split("://")[1]}`, ariaLabel: "Channel name", maxLength: 100, disabled: !readable});
+  const note = !readable ? "No picture, possibly encrypted" : exists ? `${describe(p)}, already added` : describe(p);
+  const row = el("div", {className: "found-row"}, box,
+    p.preview ? el("img", {src: p.preview, alt: ""}) : el("div", {className: "nopic"}),
+    el("div", {}, name, el("p", {className: "info", textContent: `${f.url.split("://")[1]} · ${note}`})));
+  row.value = () => box.checked ? {name: name.value, url: f.url, program: several ? p.number : 0} : null;
+  return row;
+}
+
+function foundProblem(f) {
+  const row = el("div", {className: "found-row"}, el("span"), el("div", {className: "nopic"}),
+    el("div", {}, el("p", {className: "info", textContent: `${f.url.split("://")[1]} · ${sentence(f.error)}`})));
+  row.value = () => null;
+  return row;
+}
+
+const chosen = () => [...$("#found").children].map(r => r.value()).filter(Boolean);
+function countFound() {
+  const n = chosen().length;
+  $("#found-button").disabled = !n;
+  $("#found-button").textContent = n === 1 ? "Add 1 channel" : `Add ${n} channels`;
+}
+$("#found-form").onsubmit = e => {
+  e.preventDefault();
+  run(e.target, $("#found-button"), "", async () => {
+    await api("POST", "/channels", chosen());
+    $("#add").close();
+    refresh();
+  });
+};
+
+const session = await (await fetch("/api/session")).json();
+if (session.signedIn) showApp(); else showGate(session.needsSetup);

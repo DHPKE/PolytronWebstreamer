@@ -1,0 +1,387 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/url"
+	"os"
+	"os/exec"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// Program is one TV program inside a stream.
+type Program struct {
+	Number     int     `json:"number"`
+	Name       string  `json:"name"`
+	Video      string  `json:"video"`
+	Width      int     `json:"width"`
+	Height     int     `json:"height"`
+	FPS        float64 `json:"fps"`
+	Interlaced bool    `json:"interlaced"`
+	BFrames    bool    `json:"bFrames"`
+	PixFmt     string  `json:"-"`
+	Audio      string  `json:"audio"`
+	Preview    string  `json:"preview,omitempty"`
+
+	videoIndex, audioIndex int
+}
+
+type probeStream struct {
+	Index      int    `json:"index"`
+	CodecName  string `json:"codec_name"`
+	CodecType  string `json:"codec_type"`
+	Width      int    `json:"width"`
+	Height     int    `json:"height"`
+	PixFmt     string `json:"pix_fmt"`
+	FieldOrder string `json:"field_order"`
+	BFrames    int    `json:"has_b_frames"`
+	FrameRate  string `json:"avg_frame_rate"`
+	RealRate   string `json:"r_frame_rate"`
+}
+
+// inputArgs are the ffmpeg options that open an address reliably.
+func inputArgs(addr, inputIP string) []string {
+	u, err := url.Parse(addr)
+	if err != nil {
+		return []string{"-i", addr}
+	}
+	switch u.Scheme {
+	case "udp":
+		q := "fifo_size=280000&overrun_nonfatal=1&buffer_size=4194304&timeout=8000000"
+		if inputIP != "" {
+			q += "&localaddr=" + inputIP
+		}
+		return []string{"-i", addr + "?" + q}
+	case "rtp":
+		q := "buffer_size=4194304&timeout=8000000"
+		if inputIP != "" {
+			q += "&localaddr=" + inputIP
+		}
+		return []string{"-i", addr + "?" + q}
+	case "rtsp":
+		return []string{"-rtsp_transport", "tcp", "-timeout", "8000000", "-i", addr}
+	case "http", "https":
+		return []string{"-rw_timeout", "8000000", "-i", addr}
+	}
+	return []string{"-i", addr}
+}
+
+func probe(ctx context.Context, addr, inputIP string) ([]Program, error) {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	args := []string{"-v", "error", "-of", "json", "-show_programs", "-show_streams",
+		"-analyzeduration", "4000000", "-probesize", "10000000"}
+	cmd := exec.CommandContext(ctx, *ffprobePath, append(args, inputArgs(addr, inputIP)...)...)
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	tail := &tailWriter{}
+	cmd.Stderr = tail
+	runErr := cmd.Run()
+	var res struct {
+		Programs []struct {
+			ID      int               `json:"program_id"`
+			Tags    map[string]string `json:"tags"`
+			Streams []probeStream     `json:"streams"`
+		} `json:"programs"`
+		Streams []probeStream `json:"streams"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &res); err != nil || len(res.Streams) == 0 {
+		for _, quiet := range []string{"timed out", "I/O error", "Input/output error"} {
+			if strings.Contains(tail.last(), quiet) {
+				return nil, errors.New("no signal")
+			}
+		}
+		if ctx.Err() != nil || runErr == nil {
+			return nil, errors.New("no signal")
+		}
+		// The message repeats the address with internal options, which only confuses.
+		msg := tail.last()
+		return nil, errors.New("no signal: " + msg[strings.LastIndex(msg, ": ")+1:])
+	}
+	var list []Program
+	for _, p := range res.Programs {
+		if g, ok := describe(p.Streams); ok {
+			g.Number, g.Name = p.ID, strings.TrimSpace(p.Tags["service_name"])
+			list = append(list, g)
+		}
+	}
+	if len(list) == 0 {
+		if g, ok := describe(res.Streams); ok {
+			list = append(list, g)
+		}
+	}
+	if len(list) == 0 {
+		return nil, errors.New("the stream has no video")
+	}
+	sort.SliceStable(list, func(a, b int) bool { return list[a].Number < list[b].Number })
+	return list, nil
+}
+
+func describe(streams []probeStream) (Program, bool) {
+	g := Program{videoIndex: -1, audioIndex: -1}
+	for _, s := range streams {
+		switch {
+		case s.CodecType == "video" && g.videoIndex < 0:
+			g.videoIndex, g.Video, g.Width, g.Height, g.PixFmt = s.Index, s.CodecName, s.Width, s.Height, s.PixFmt
+			g.BFrames = s.BFrames > 0
+			switch s.FieldOrder {
+			case "tt", "bb", "tb", "bt":
+				g.Interlaced = true
+			}
+			if g.FPS = parseRate(s.FrameRate); g.FPS == 0 {
+				g.FPS = parseRate(s.RealRate)
+			}
+		case s.CodecType == "audio" && g.audioIndex < 0:
+			g.audioIndex, g.Audio = s.Index, s.CodecName
+		}
+	}
+	return g, g.videoIndex >= 0
+}
+
+func parseRate(s string) float64 {
+	a, b, _ := strings.Cut(s, "/")
+	n, _ := strconv.ParseFloat(a, 64)
+	d, _ := strconv.ParseFloat(b, 64)
+	if d == 0 {
+		return 0
+	}
+	return n / d
+}
+
+func pickProgram(list []Program, number int) (Program, error) {
+	if number == 0 {
+		return list[0], nil
+	}
+	for _, p := range list {
+		if p.Number == number {
+			return p, nil
+		}
+	}
+	return Program{}, fmt.Errorf("program %d is no longer in this stream", number)
+}
+
+// snapshot grabs one picture for the list of found streams.
+func snapshot(ctx context.Context, addr, inputIP string, p Program) string {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	args := append([]string{"-v", "error", "-nostdin"}, inputArgs(addr, inputIP)...)
+	args = append(args, "-map", mapVideo(p), "-frames:v", "1", "-vf", "scale=320:180",
+		"-q:v", "6", "-f", "image2pipe", "-c:v", "mjpeg", "pipe:1")
+	b, err := exec.CommandContext(ctx, *ffmpegPath, args...).Output()
+	if err != nil || len(b) == 0 {
+		return ""
+	}
+	return "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(b)
+}
+
+func mapVideo(p Program) string {
+	if p.Number > 0 {
+		return fmt.Sprintf("0:p:%d:v:0", p.Number)
+	}
+	return "0:v:0"
+}
+
+func mapAudio(p Program) string {
+	if p.Number > 0 {
+		return fmt.Sprintf("0:p:%d:a:0", p.Number)
+	}
+	return "0:a:0"
+}
+
+const maxScan = 2048
+
+// expandRange turns "239.1.1.1-20:1234,5000" into single addresses.
+func expandRange(s string) ([]string, error) {
+	s = strings.TrimSpace(s)
+	scheme := "udp"
+	if a, b, ok := strings.Cut(s, "://"); ok {
+		scheme, s = strings.ToLower(a), strings.TrimPrefix(b, "@")
+	}
+	if scheme != "udp" && scheme != "rtp" {
+		one, err := normalizeInput(scheme + "://" + s)
+		if err != nil {
+			return nil, err
+		}
+		return []string{one}, nil
+	}
+	host, portText, ok := strings.Cut(s, ":")
+	if !ok {
+		return nil, errors.New("add the port, for example 239.1.1.1:1234")
+	}
+	parts := strings.Split(host, ".")
+	if len(parts) != 4 {
+		return nil, errors.New("use an address such as 239.1.1.1:1234 or a range such as 239.1.1.1-20:1234")
+	}
+	hosts := []string{""}
+	for i, p := range parts {
+		lo, hi, err := parseSpan(p, 0, 255)
+		if err != nil {
+			return nil, errors.New("this address is not valid")
+		}
+		var next []string
+		for _, h := range hosts {
+			for n := lo; n <= hi; n++ {
+				if len(next) > maxScan {
+					return nil, fmt.Errorf("this range is too large, search at most %d addresses at once", maxScan)
+				}
+				dot := "."
+				if i == 0 {
+					dot = ""
+				}
+				next = append(next, h+dot+strconv.Itoa(n))
+			}
+		}
+		hosts = next
+	}
+	var out []string
+	for _, pt := range strings.Split(portText, ",") {
+		lo, hi, err := parseSpan(strings.TrimSpace(pt), 1, 65535)
+		if err != nil {
+			return nil, errors.New("this port is not valid")
+		}
+		if len(out)+(hi-lo+1)*len(hosts) > maxScan {
+			return nil, fmt.Errorf("this range is too large, search at most %d addresses at once", maxScan)
+		}
+		for port := lo; port <= hi; port++ {
+			for _, h := range hosts {
+				out = append(out, fmt.Sprintf("%s://%s:%d", scheme, h, port))
+			}
+		}
+	}
+	return out, nil
+}
+
+func parseSpan(s string, lowest, highest int) (int, int, error) {
+	a, b, isSpan := strings.Cut(s, "-")
+	lo, err := strconv.Atoi(a)
+	if err != nil {
+		return 0, 0, err
+	}
+	hi := lo
+	if isSpan {
+		if hi, err = strconv.Atoi(b); err != nil {
+			return 0, 0, err
+		}
+	}
+	if lo < lowest || hi > highest || hi < lo {
+		return 0, 0, errors.New("out of range")
+	}
+	return lo, hi, nil
+}
+
+// hasPackets joins a multicast group and reports whether data arrives.
+func hasPackets(ctx context.Context, addr, inputIP string, wait time.Duration) (bool, error) {
+	u, err := url.Parse(addr)
+	if err != nil {
+		return false, err
+	}
+	ip := net.ParseIP(u.Hostname()).To4()
+	port, _ := strconv.Atoi(u.Port())
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return false, err
+	}
+	f := os.NewFile(uintptr(fd), "scan")
+	defer f.Close()
+	syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1)
+	bind := syscall.SockaddrInet4{Port: port}
+	if ip.IsMulticast() {
+		// Binding to the group keeps out packets for other groups on the same port.
+		copy(bind.Addr[:], ip)
+	}
+	if err := syscall.Bind(fd, &bind); err != nil {
+		return false, err
+	}
+	if ip.IsMulticast() {
+		m := syscall.IPMreq{}
+		copy(m.Multiaddr[:], ip)
+		if l := net.ParseIP(inputIP).To4(); l != nil {
+			copy(m.Interface[:], l)
+		}
+		if err := syscall.SetsockoptIPMreq(fd, syscall.IPPROTO_IP, syscall.IP_ADD_MEMBERSHIP, &m); err != nil {
+			return false, fmt.Errorf("cannot join multicast on this network port: %w", err)
+		}
+	}
+	conn, err := net.FilePacketConn(f)
+	if err != nil {
+		return false, err
+	}
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { conn.SetReadDeadline(time.Now()) })
+	defer stop()
+	conn.SetReadDeadline(time.Now().Add(wait))
+	_, _, err = conn.ReadFrom(make([]byte, 2048))
+	return err == nil, nil
+}
+
+// Found is one address that carries a stream.
+type Found struct {
+	URL      string    `json:"url"`
+	Programs []Program `json:"programs"`
+	Error    string    `json:"error,omitempty"`
+}
+
+func scan(ctx context.Context, addrs []string, inputIP string) ([]Found, error) {
+	var alive []string
+	if len(addrs) == 1 {
+		alive = addrs
+	} else {
+		ok := make([]bool, len(addrs))
+		errs := make([]error, len(addrs))
+		// Kept low because switches limit how many groups one device may join quickly.
+		each(len(addrs), 64, func(i int) { ok[i], errs[i] = hasPackets(ctx, addrs[i], inputIP, 2*time.Second) })
+		failed := 0
+		for i, a := range addrs {
+			if ok[i] {
+				alive = append(alive, a)
+			}
+			if errs[i] != nil {
+				failed++
+			}
+		}
+		if failed == len(addrs) {
+			return nil, errs[0]
+		}
+	}
+	found := make([]Found, len(alive))
+	each(len(alive), 4, func(i int) {
+		f := Found{URL: alive[i]}
+		var err error
+		if f.Programs, err = probe(ctx, f.URL, inputIP); err != nil {
+			f.Error = err.Error()
+		}
+		each(len(f.Programs), 2, func(n int) {
+			if f.Programs[n].Width > 0 {
+				f.Programs[n].Preview = snapshot(ctx, f.URL, inputIP, f.Programs[n])
+			}
+		})
+		found[i] = f
+	})
+	return found, ctx.Err()
+}
+
+// each runs fn for 0..n-1 with a limited number at the same time.
+func each(n, limit int, fn func(int)) {
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, limit)
+	for i := range n {
+		wg.Add(1)
+		slots <- struct{}{}
+		go func() {
+			defer wg.Done()
+			fn(i)
+			<-slots
+		}()
+	}
+	wg.Wait()
+}

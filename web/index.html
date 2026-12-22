@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Streaming server</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<main id="gate" class="gate" hidden>
+  <form id="gate-form" class="card">
+    <h1 id="gate-title">Sign in</h1>
+    <p id="gate-text" hidden>Choose a password for this server. You need it to change channels.</p>
+    <label>Password <input type="password" id="gate-password" required autocomplete="current-password"></label>
+    <p class="error" role="alert"></p>
+    <button class="primary" id="gate-button">Sign in</button>
+  </form>
+</main>
+
+<div id="app" hidden>
+  <header>
+    <h1>Channels</h1>
+    <p id="summary"></p>
+    <button id="open-settings">Settings</button>
+    <button id="open-add" class="primary">Add channels</button>
+  </header>
+  <p id="offline" class="notice" role="status" hidden>No connection to the server. Trying again.</p>
+  <div id="empty" class="empty" hidden>
+    <h2>No channels yet</h2>
+    <p>Enter the multicast address of your Polytron and the server finds its channels.</p>
+    <button class="primary" id="empty-add">Add channels</button>
+  </div>
+  <div id="grid" class="grid"></div>
+</div>
+
+<dialog id="add">
+  <form id="scan-form">
+    <h2>Add channels</h2>
+    <label>Address or range
+      <input id="scan-address" placeholder="239.1.1.1-20:1234" required autocomplete="off" spellcheck="false">
+    </label>
+    <p class="hint">One address such as 239.1.1.1:1234, or a range such as 239.1.1.1-20:1234. Addresses starting with rtp, srt, rtmp, rtsp or http also work.</p>
+    <p class="error" role="alert"></p>
+    <div class="actions"><button type="button" data-close>Cancel</button><button class="primary" id="scan-button">Find channels</button></div>
+  </form>
+  <form id="found-form" hidden>
+    <h3 id="found-title"></h3>
+    <div id="found" class="found"></div>
+    <p class="error" role="alert"></p>
+    <div class="actions"><button type="button" data-close>Cancel</button><button class="primary" id="found-button">Add</button></div>
+  </form>
+</dialog>
+
+<dialog id="settings">
+  <form>
+    <h2>Settings</h2>
+    <label>Network port connected to the Polytron <select name="inputIP"></select></label>
+    <label>Video conversion runs on <select name="encoder"></select></label>
+    <p class="hint">Changing these interrupts running channels for a few seconds.</p>
+    <p class="error" role="alert"></p>
+    <div class="actions"><button type="button" id="sign-out" class="left">Sign out</button><button type="button" data-close>Cancel</button><button class="primary">Save</button></div>
+  </form>
+</dialog>
+
+<dialog id="channel">
+  <form>
+    <h2>Channel settings</h2>
+    <label>Name <input name="name" required maxlength="100" autocomplete="off"></label>
+    <label class="switch"><input type="checkbox" name="enabled"> Channel is on</label>
+    <h3>Send to another server</h3>
+    <p class="hint">For example YouTube or a second RTMP or SRT server.</p>
+    <div id="pushes"></div>
+    <button type="button" id="add-push">Add destination</button>
+    <details>
+      <summary>Advanced</summary>
+      <label>Address <input name="url" required autocomplete="off" spellcheck="false"></label>
+      <label>Video conversion
+        <select name="convert">
+          <option value="auto">Automatic (only when needed)</option>
+          <option value="always">Always convert</option>
+          <option value="never">Never convert</option>
+        </select></label>
+      <label>Largest picture size
+        <select name="height">
+          <option value="0">Same as the input</option><option value="1080">1080p</option><option value="720">720p</option><option value="480">480p</option>
+        </select></label>
+    </details>
+    <p class="error" role="alert"></p>
+    <div class="actions"><button type="button" id="delete" class="danger left">Delete channel</button><button type="button" data-close>Cancel</button><button class="primary">Save</button></div>
+  </form>
+</dialog>
+
+<dialog id="links">
+  <h2>Addresses</h2>
+  <div id="link-list"></div>
+  <div class="actions"><button type="button" data-close>Close</button></div>
+</dialog>
+
+<dialog id="player" class="wide">
+  <h2></h2>
+  <div class="screen"></div>
+  <div class="actions"><button type="button" data-close>Close</button></div>
+</dialog>
+
+<script src="/hls.min.js"></script>
+<script type="module" src="/app.js"></script>
+</body>
+</html>

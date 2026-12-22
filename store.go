@@ -1,0 +1,238 @@
+package main
+
+import (
+	"crypto/pbkdf2"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+// Outputs are the formats that viewers and devices can open.
+type Outputs struct {
+	HLS    bool `json:"hls"`
+	WebRTC bool `json:"webrtc"`
+	RTMP   bool `json:"rtmp"`
+	SRT    bool `json:"srt"`
+}
+
+func (o Outputs) any() bool { return o.HLS || o.WebRTC || o.RTMP || o.SRT }
+
+// Push sends a channel to another server, such as YouTube.
+type Push struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	URL     string `json:"url"`
+	Enabled bool   `json:"enabled"`
+}
+
+type Channel struct {
+	ID      string  `json:"id"`
+	Name    string  `json:"name"`
+	URL     string  `json:"url"`
+	Program int     `json:"program"` // 0 = first program that has video
+	Enabled bool    `json:"enabled"`
+	Convert string  `json:"convert"` // auto, always, never
+	Height  int     `json:"height"`  // maximum height, 0 = same as input
+	Outputs Outputs `json:"outputs"`
+	Pushes  []Push  `json:"pushes"`
+}
+
+func (c Channel) clone() Channel {
+	c.Pushes = append([]Push{}, c.Pushes...)
+	return c
+}
+
+type Config struct {
+	PasswordSalt string    `json:"passwordSalt"`
+	PasswordHash string    `json:"passwordHash"`
+	EngineSecret string    `json:"engineSecret"`
+	InputIP      string    `json:"inputIP"` // address of the network port that receives multicast
+	Encoder      string    `json:"encoder"` // auto, cpu, nvidia, intel, vaapi
+	Channels     []Channel `json:"channels"`
+}
+
+type Store struct {
+	mu   sync.Mutex
+	path string
+	cfg  Config
+}
+
+func openStore(dir string) (*Store, error) {
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return nil, err
+	}
+	s := &Store{path: filepath.Join(dir, "config.json")}
+	b, err := os.ReadFile(s.path)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		s.cfg = Config{EngineSecret: randomHex(24), Encoder: "auto"}
+		return s, s.save()
+	case err != nil:
+		return nil, err
+	}
+	if err := json.Unmarshal(b, &s.cfg); err != nil {
+		return nil, fmt.Errorf("%s is damaged: %w", s.path, err)
+	}
+	return s, nil
+}
+
+// save writes a complete new file first, so a power cut cannot leave half a file.
+func (s *Store) save() error {
+	b, err := json.MarshalIndent(s.cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := s.path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(b)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(tmp, s.path)
+}
+
+func (s *Store) get() Config {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.copyLocked()
+}
+
+func (s *Store) copyLocked() Config {
+	c := s.cfg
+	c.Channels = make([]Channel, len(s.cfg.Channels))
+	for i, ch := range s.cfg.Channels {
+		c.Channels[i] = ch.clone()
+	}
+	return c
+}
+
+// update applies fn to a copy and keeps the result only if fn and saving both work.
+func (s *Store) update(fn func(*Config) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	old := s.cfg
+	next := s.copyLocked()
+	if err := fn(&next); err != nil {
+		return err
+	}
+	s.cfg = next
+	if err := s.save(); err != nil {
+		s.cfg = old
+		return err
+	}
+	return nil
+}
+
+func randomHex(n int) string {
+	b := make([]byte, n)
+	rand.Read(b) // never fails since Go 1.24
+	return hex.EncodeToString(b)
+}
+
+func hashPassword(password, salt string) (string, error) {
+	k, err := pbkdf2.Key(sha256.New, password, []byte(salt), 600_000, 32)
+	return hex.EncodeToString(k), err
+}
+
+func (c Config) checkPassword(password string) bool {
+	h, err := hashPassword(password, c.PasswordSalt)
+	return err == nil && c.PasswordHash != "" && subtle.ConstantTimeCompare([]byte(h), []byte(c.PasswordHash)) == 1
+}
+
+var notSlug = regexp.MustCompile(`[^a-z0-9]+`)
+
+// newID turns a channel name into a short address part that is not in use yet.
+func newID(name string, channels []Channel) string {
+	r := strings.NewReplacer("ä", "ae", "ö", "oe", "ü", "ue", "ß", "ss")
+	base := strings.Trim(notSlug.ReplaceAllString(r.Replace(strings.ToLower(name)), "-"), "-")
+	if len(base) > 40 {
+		base = strings.Trim(base[:40], "-")
+	}
+	if base == "" {
+		base = "channel"
+	}
+	used := map[string]bool{}
+	for _, c := range channels {
+		used[c.ID] = true
+	}
+	id := base
+	for n := 2; used[id]; n++ {
+		id = base + "-" + strconv.Itoa(n)
+	}
+	return id
+}
+
+func hasControl(s string) bool {
+	return strings.ContainsFunc(s, func(r rune) bool { return r < 32 || r == 127 })
+}
+
+// normalizeInput accepts "239.1.1.1:1234" as well as full addresses.
+func normalizeInput(s string) (string, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", errors.New("enter the address of the stream")
+	}
+	if hasControl(s) {
+		return "", errors.New("the address contains characters that are not allowed")
+	}
+	if !strings.Contains(s, "://") {
+		s = "udp://" + s
+	}
+	u, err := url.Parse(strings.Replace(s, "://@", "://", 1))
+	if err != nil {
+		return "", errors.New("this address is not valid")
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	switch u.Scheme {
+	case "udp", "rtp":
+		ip := net.ParseIP(u.Hostname())
+		if ip == nil || ip.To4() == nil {
+			return "", errors.New("use an IPv4 address, for example 239.1.1.1:1234")
+		}
+		if p, err := strconv.Atoi(u.Port()); err != nil || p < 1 || p > 65535 {
+			return "", errors.New("add the port, for example 239.1.1.1:1234")
+		}
+		return u.Scheme + "://" + u.Host, nil
+	case "srt", "rtmp", "rtmps", "rtsp", "http", "https":
+		if u.Hostname() == "" {
+			return "", errors.New("this address has no server name")
+		}
+		return u.String(), nil
+	}
+	return "", fmt.Errorf("%q addresses are not supported", u.Scheme)
+}
+
+func normalizePush(s string) (string, error) {
+	s = strings.TrimSpace(s)
+	u, err := url.Parse(s)
+	if err != nil || u.Hostname() == "" || hasControl(s) {
+		return "", errors.New("the destination address is not valid")
+	}
+	switch u.Scheme {
+	case "rtmp", "rtmps", "srt":
+		return s, nil
+	}
+	return "", errors.New("destinations must start with rtmp://, rtmps:// or srt://")
+}

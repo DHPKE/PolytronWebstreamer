@@ -1,0 +1,18 @@
+services:
+  streamserver:
+    build: .
+    restart: unless-stopped
+    # Multicast only reaches the container through the host's network.
+    network_mode: host
+    volumes:
+      - ./data:/data
+    # Uncomment on machines with Intel or AMD graphics to convert video there.
+    # devices:
+    #   - /dev/dri:/dev/dri
+
+  # Test channels without a Polytron: docker compose --profile test up --build
+  simulator:
+    profiles: [test]
+    build: .
+    network_mode: host
+    entrypoint: ["sh", "/fake-polytron.sh"]
