@@ -28,6 +28,7 @@
   <header>
     <h1>Polytron Webstreamer</h1>
     <p id="summary"></p>
+    <button id="open-site">Website</button>
     <button id="open-edges">Edges</button>
     <button id="open-settings">Settings</button>
     <button id="open-add" class="primary">Add channels</button>
@@ -98,6 +99,86 @@
     <div id="found" class="found"></div>
     <p class="error" role="alert"></p>
     <div class="actions"><button type="button" data-close>Cancel</button><button class="primary" id="found-button">Add</button></div>
+  </form>
+</dialog>
+
+<dialog id="site" class="wide editor-dialog" aria-labelledby="site-heading">
+  <form>
+    <div class="editor">
+      <div class="editor-form">
+        <h2 id="site-heading">Website</h2>
+        <label class="switch"><input type="checkbox" name="published"> Published at the main address</label>
+        <p class="hint" id="site-where"></p>
+
+        <h3>Content</h3>
+        <label>Title <input name="title" maxlength="100" autocomplete="off"></label>
+        <label>Introduction <textarea name="intro" rows="2" maxlength="600"></textarea></label>
+        <label>Footer <textarea name="footer" rows="2" maxlength="600" placeholder="Contact, imprint, opening hours"></textarea></label>
+
+        <h3>Logo</h3>
+        <div class="picture">
+          <span class="picture-box"><img id="logo-img" alt="" hidden><span id="logo-none">No logo</span></span>
+          <div class="row">
+            <label class="button">Upload<input type="file" id="logo-file" accept="image/png,image/jpeg,image/webp,image/gif" hidden></label>
+            <button type="button" id="logo-remove">Remove</button>
+          </div>
+        </div>
+        <p class="hint">PNG with a transparent background looks best, at most 600 KB. It appears next to the title.</p>
+
+        <h3>Layout</h3>
+        <div class="choices">
+          <label class="choice"><input type="radio" name="layout" value="theater"><span class="mini theater"><i></i><i></i><i></i><i></i></span>Theater</label>
+          <label class="choice"><input type="radio" name="layout" value="guide"><span class="mini guide"><i></i><i></i><i></i><i></i></span>Guide</label>
+          <label class="choice"><input type="radio" name="layout" value="wall"><span class="mini wall"><i></i><i></i><i></i><i></i><i></i><i></i></span>TV wall</label>
+        </div>
+
+        <h3>Design</h3>
+        <div class="choices">
+          <label class="choice"><input type="radio" name="theme" value="dark"><span class="swatch dark"></span>Dark</label>
+          <label class="choice"><input type="radio" name="theme" value="light"><span class="swatch light"></span>Light</label>
+          <label class="choice"><input type="radio" name="theme" value="black"><span class="swatch black"></span>Black</label>
+        </div>
+        <label class="inline">Accent colour <input type="color" name="accent"></label>
+
+        <h3>Corner bug</h3>
+        <label class="switch"><input type="checkbox" name="bugOn"> Show a corner bug over the picture</label>
+        <div id="bug-settings" class="stack">
+          <div class="picture">
+            <span class="picture-box checker"><img id="bug-img" alt="" hidden><span id="bug-none">Uses the logo</span></span>
+            <div class="row">
+              <label class="button">Own picture<input type="file" id="bug-file" accept="image/png,image/jpeg,image/webp,image/gif" hidden></label>
+              <button type="button" id="bug-remove">Use the logo</button>
+            </div>
+          </div>
+          <div class="corners" role="radiogroup" aria-label="Corner">
+            <label title="Top left"><input type="radio" name="corner" value="top-left"><span>Top left</span></label>
+            <label title="Top right"><input type="radio" name="corner" value="top-right"><span>Top right</span></label>
+            <label title="Bottom left"><input type="radio" name="corner" value="bottom-left"><span>Bottom left</span></label>
+            <label title="Bottom right"><input type="radio" name="corner" value="bottom-right"><span>Bottom right</span></label>
+          </div>
+          <label>Size <span class="range"><input type="range" name="bugSize" min="4" max="30"><output id="bug-size-out"></output></span></label>
+          <label>Visibility <span class="range"><input type="range" name="bugOpacity" min="20" max="100" step="5"><output id="bug-opacity-out"></output></span></label>
+          <p class="hint">Shown on the website and on embedded players. Players such as VLC, and RTMP, SRT and multicast, get the picture without it.</p>
+        </div>
+
+        <h3>Channels</h3>
+        <p class="hint">Drag to change the order, or use the arrows. Channels added later appear on the website by themselves.</p>
+        <ol id="site-channels" class="site-channels"></ol>
+        <p class="hint">Embed copies the code that puts one channel's player on another website.</p>
+        <p class="error" role="alert"></p>
+      </div>
+      <div class="editor-preview">
+        <div class="row preview-bar">
+          <span class="hint">Preview, before saving</span>
+          <span class="seg" role="radiogroup" aria-label="Preview size">
+            <label><input type="radio" name="device" value="desktop" checked><span>Computer</span></label>
+            <label><input type="radio" name="device" value="phone"><span>Phone</span></label>
+          </span>
+        </div>
+        <div class="frame-box"><iframe id="site-frame" title="Preview of the website"></iframe></div>
+      </div>
+    </div>
+    <div class="actions"><a id="site-open" class="left" target="_blank" rel="noopener">Open the website</a><button type="button" data-close>Close</button><button class="primary">Save</button></div>
   </form>
 </dialog>
 

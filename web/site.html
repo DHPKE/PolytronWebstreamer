@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en" data-theme="dark" data-layout="theater">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live</title>
+<link rel="stylesheet" href="/site.css">
+<link rel="stylesheet" href="/frame.css">
+</head>
+<body>
+<header class="top">
+  <div class="wrap">
+    <img id="logo" class="logo" alt="" hidden>
+    <div class="heading">
+      <h1 id="title"></h1>
+      <p id="intro" hidden></p>
+    </div>
+  </div>
+</header>
+<main id="main" class="wrap"></main>
+<footer class="wrap"><p id="footer" hidden></p></footer>
+<dialog id="viewer" aria-labelledby="viewer-name">
+  <div class="viewer-head"><h2 id="viewer-name"></h2><button type="button" class="close" aria-label="Close">✕</button></div>
+  <div class="viewer-stage"></div>
+  <p class="viewer-text"></p>
+</dialog>
+<script src="/hls.min.js"></script>
+<script type="module" src="/site.js"></script>
+</body>
+</html>

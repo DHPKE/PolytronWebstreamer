@@ -1,6 +1,6 @@
 # Polytron Webstreamer
 
-Receives TV channels from a Polytron headend over UDP multicast and offers them as HLS, WebRTC, RTMP and SRT. Everything is set up in a web interface.
+Receives TV channels from a Polytron headend over UDP multicast and offers them as HLS, WebRTC, RTMP and SRT, on a website of its own and as multicast with SAP on the local network. Everything is set up in a web interface.
 
 ## Run it
 
@@ -10,7 +10,7 @@ You need a Linux machine with Docker that is on the same network as the Polytron
 docker compose up -d --build
 ```
 
-Open `http://<address of the machine>:8080`, choose **Master** and a password, press **Add channels** and enter an address such as `239.1.1.1:1234` or a range such as `239.1.1.1-20:1234`.
+Open `http://<address of the machine>:8080` (the administration; once the website is published it is at `/admin/`), choose **Master** and a password, press **Add channels** and enter an address such as `224.2.2.1:1234`, several ports such as `224.2.2.1:1234-1250`, or several addresses such as `239.1.1.1-20:1234`.
 
 If the machine has several network ports, choose the one connected to the Polytron under **Settings**.
 
@@ -31,6 +31,14 @@ Edges and master talk over HTTPS and RTSPS with their own certificates, so the c
 - Enter the server's public name or IP address under **Settings → Public address**. WebRTC needs it when the server is behind a router. For an edge, its address for viewers is used.
 - The server also answers over HTTPS on port 8443. Under **Settings → HTTPS certificate** upload a certificate for the server's name, for example `fullchain.pem` and `privkey.pem` from Let's Encrypt, and replace it before it expires. Without one, browsers warn.
 - A page on HTTPS can only use edges that also have HTTPS: give each such edge a certificate (the same button on the edge's page) and an `https://` address for viewers on the master.
+
+### Website
+
+- **Website** in the administration opens the editor: title, introduction, footer, logo, layout (Theater: a large player with the channels below; Guide: the player with a channel list beside it; TV wall: all channels as pictures, the player opens on top), design (Dark, Light, Black) and an accent colour. Choose which channels appear, their order (drag them) and a short description. The preview on the right shows every change before it is saved, as on a computer or a phone.
+- **Corner bug:** a small logo over the picture, in a corner you choose, with size and visibility. It uses the logo or its own picture (PNG with transparency). It appears on the website and on embedded players; VLC, RTMP, SRT and multicast get the picture without it. The player's own fullscreen button keeps it in view.
+- Switch on **Published at the main address**: viewers then see the website at `http://server:8080/` (or the HTTPS address), and the administration is at `/admin/`. Until then the main address leads to the administration.
+- **Embed** next to a channel copies the code for its player (`/watch/<id>`) on another website. The website itself can also be embedded.
+- The website's player spreads viewers over the edges and moves to another one when an edge fails, like the player page.
 
 ### Multicast for VLC, decoders and audio networks
 

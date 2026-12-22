@@ -38,6 +38,17 @@ func (s *Server) handler() http.Handler {
 	mux := http.NewServeMux()
 	web, _ := fs.Sub(webFiles, "web")
 	mux.Handle("/", http.FileServerFS(web))
+	// The website is at the main address once it is published; the administration is at /admin/.
+	mux.HandleFunc("GET /{$}", s.siteHome(web))
+	mux.HandleFunc("GET /admin/{$}", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFileFS(w, r, web, "index.html")
+	})
+	mux.HandleFunc("GET /site/{$}", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFileFS(w, r, web, "site.html") // the editor's preview; shows nothing unless published or signed in
+	})
+	mux.HandleFunc("GET /api/site", s.siteInfo)
+	mux.HandleFunc("GET /api/site/preview/{id}", s.sitePreview)
+	mux.HandleFunc("GET /site/img/{name}", s.siteImage)
 	mux.HandleFunc("GET /watch/{id}", func(w http.ResponseWriter, r *http.Request) {
 		http.ServeFileFS(w, r, web, "watch.html")
 	})
@@ -79,6 +90,8 @@ func (s *Server) handler() http.Handler {
 	only("master", "PUT /api/channels/{id}", s.changeChannel)
 	only("master", "DELETE /api/channels/{id}", s.deleteChannel)
 	only("master", "PUT /api/settings", s.settings)
+	only("master", "PUT /api/site", s.saveSite)
+	only("master", "POST /api/site/image", s.uploadSiteImage)
 	only("master", "POST /api/edges/{id}/accept", s.acceptEdge)
 	only("master", "POST /api/edges/{id}/reject", s.rejectEdge)
 	only("master", "PUT /api/edges/{id}", s.changeEdge)
@@ -133,8 +146,8 @@ func secure(next http.Handler) http.Handler {
 		if !strings.HasPrefix(r.URL.Path, "/live/") && !strings.HasPrefix(r.URL.Path, "/rtc/") {
 			h.Set("Cache-Control", "no-cache")
 			csp := "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'"
-			if strings.HasPrefix(r.URL.Path, "/watch/") {
-				// The player may fetch the stream from an edge server.
+			if p := r.URL.Path; p == "/" || p == "/site/" || strings.HasPrefix(p, "/watch/") {
+				// The player may fetch the stream from an edge server, and other websites may embed it.
 				csp = strings.Replace(csp, "media-src 'self' blob:", "media-src 'self' blob: http: https:; connect-src 'self' http: https:", 1)
 			} else {
 				csp += "; frame-ancestors 'self'"
@@ -314,6 +327,7 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 		"settings": map[string]any{"inputIP": cfg.InputIP, "encoder": cfg.Encoder, "publicHost": cfg.PublicHost,
 			"multicastIP": cfg.MulticastIP, "multicastTTL": multicastTTL(cfg), "aes67": cfg.AES67, "ptpClock": cfg.PTPClock},
 		"announced": s.announcer.sessionsView(),
+		"site":      cfg.Site.withDefaults(cfg.Channels),
 		"https":     https,
 		"machine":   map[string]any{"ports": networkPorts(), "encoders": s.manager.encoders},
 		"outputs":   map[string]int{"rtmp": portRTMP, "srt": portSRT},
@@ -555,7 +569,11 @@ func (s *Server) watchInfo(w http.ResponseWriter, r *http.Request) {
 				// Edges first; this server only takes viewers when no edge can.
 				servers = append(s.cluster.pick(cfg, ""), "")
 			}
-			reply(w, map[string]any{"name": c.Name, "hls": c.Outputs.HLS, "webrtc": c.Outputs.WebRTC, "servers": servers})
+			var bug map[string]any
+			if cfg.Role == "master" {
+				bug = bugView(cfg.Site.withDefaults(nil))
+			}
+			reply(w, map[string]any{"name": c.Name, "hls": c.Outputs.HLS, "webrtc": c.Outputs.WebRTC, "servers": servers, "bug": bug})
 			return
 		}
 	}

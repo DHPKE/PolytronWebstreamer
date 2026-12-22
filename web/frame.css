@@ -1,0 +1,13 @@
+/* The player's corner bug and fullscreen button, on the website and on embedded players. */
+.screen { position: relative; overflow: hidden; background: #05080b; color: #fff; }
+.screen video { display: block; width: 100%; height: 100%; object-fit: contain; }
+.screen > p { position: absolute; inset: 0; display: grid; place-items: center; margin: 0; padding: 16px; text-align: center; pointer-events: none; color: #a9b2ba; }
+.screen:fullscreen { width: 100vw; height: 100vh; }
+.bug { position: absolute; height: auto; max-height: 30%; object-fit: contain; pointer-events: none; user-select: none; }
+.bug.top-left { top: 4%; left: 3%; } .bug.top-right { top: 4%; right: 3%; }
+.bug.bottom-left { bottom: 13%; left: 3%; } .bug.bottom-right { bottom: 13%; right: 3%; }
+.full { position: absolute; top: 10px; right: 10px; display: grid; place-items: center; width: 36px; height: 36px; min-height: 0; padding: 0; border: 0; border-radius: 8px; background: rgba(10, 12, 14, .55); color: #fff; cursor: pointer; opacity: 0; transition: opacity .2s; backdrop-filter: blur(6px); }
+.full svg { width: 20px; height: 20px; }
+.screen:hover .full, .full:focus-visible { opacity: 1; }
+.bug.top-right ~ .full { top: auto; bottom: 56px; }
+@media (hover: none) { .full { opacity: .8; } }

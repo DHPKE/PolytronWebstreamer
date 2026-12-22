@@ -70,6 +70,7 @@ type Config struct {
 	AES67        bool      `json:"aes67"`        // AES67 sound is offered; off by default, it needs a PTP network
 	PTPClock     string    `json:"ptpClock"`     // PTP grandmaster for AES67, empty: traceable
 	Channels     []Channel `json:"channels"`     // on an edge: a copy of the master's channels
+	Site         Site      `json:"site"`         // the public website (master only)
 
 	Edges  []Edge      `json:"edges,omitempty"`  // master: edges it accepted
 	EdgeID string      `json:"edgeID,omitempty"` // edge: its name for the master
@@ -142,6 +143,7 @@ func (s *Store) copyLocked() Config {
 		c.Channels[i] = ch.clone()
 	}
 	c.Edges = append([]Edge(nil), s.cfg.Edges...)
+	c.Site.Channels = append([]SiteChannel(nil), s.cfg.Site.Channels...)
 	if s.cfg.Master != nil {
 		m := *s.cfg.Master
 		c.Master = &m

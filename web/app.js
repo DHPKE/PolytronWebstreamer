@@ -343,6 +343,155 @@ $("#open-settings").onclick = () => {
 };
 $("#sign-out").onclick = async () => { await api("POST", "/logout").catch(() => {}); showGate(false); };
 
+// ---- website editor ----
+// Works on a copy of the saved website; every change goes to the preview at
+// once, and Save stores it. Pictures are uploaded at once but only used once saved.
+let site;
+const siteForm = $("#site form"), sf = siteForm.elements, frame = $("#site-frame");
+const imgURL = name => name ? `/site/img/${name}` : "";
+
+$("#open-site").onclick = () => {
+  site = structuredClone(state.site);
+  sf.published.checked = site.published;
+  sf.title.value = site.title;
+  sf.intro.value = site.intro;
+  sf.footer.value = site.footer;
+  sf.layout.value = site.layout;
+  sf.theme.value = site.theme;
+  sf.accent.value = site.accent;
+  sf.bugOn.checked = site.bug.on;
+  sf.corner.value = site.bug.corner;
+  sf.bugSize.value = site.bug.size;
+  sf.bugOpacity.value = site.bug.opacity;
+  sf.device.value = "desktop";
+  $("#site-open").href = `${location.origin}/`;
+  siteChannels();
+  showSite();
+  frame.src = "/site/";
+  open($("#site"));
+};
+$("#site").addEventListener("close", () => { frame.src = "about:blank"; });
+frame.addEventListener("load", () => sendDraft());
+
+function showSite() {
+  $("#site-where").textContent = sf.published.checked
+    ? `Viewers see it at ${location.origin}/ — this administration moves to ${location.origin}/admin/.`
+    : "Only you see it, in the preview. The main address leads to this administration.";
+  for (const [kind, name] of [["logo", site.logo], ["bug", site.bug.image]]) {
+    $(`#${kind}-img`).hidden = !name;
+    if (name) $(`#${kind}-img`).src = imgURL(name);
+    $(`#${kind}-none`).hidden = !!name;
+  }
+  $("#logo-remove").disabled = !site.logo;
+  $("#bug-remove").disabled = !site.bug.image;
+  $("#bug-settings").hidden = !sf.bugOn.checked;
+  $("#bug-size-out").textContent = `${sf.bugSize.value} %`;
+  $("#bug-opacity-out").textContent = `${sf.bugOpacity.value} %`;
+  $(".frame-box").classList.toggle("phone", sf.device.value === "phone");
+}
+
+// What the form says, as the server stores it.
+function siteValue() {
+  return {
+    ...site, published: sf.published.checked, title: sf.title.value, intro: sf.intro.value, footer: sf.footer.value,
+    layout: sf.layout.value, theme: sf.theme.value, accent: sf.accent.value,
+    bug: {...site.bug, on: sf.bugOn.checked, corner: sf.corner.value, size: Number(sf.bugSize.value), opacity: Number(sf.bugOpacity.value)},
+    channels: [...$("#site-channels").children].map(li => li.entry()),
+  };
+}
+
+function sendDraft() {
+  if (!frame.contentWindow || !$("#site").open) return;
+  const v = siteValue(), image = v.bug.image || v.logo;
+  frame.contentWindow.postMessage({type: "site-draft", site: {
+    title: v.title.trim(), intro: v.intro.trim(), footer: v.footer.trim(), layout: v.layout, theme: v.theme, accent: v.accent,
+    logo: imgURL(v.logo), channels: v.channels,
+    bug: v.bug.on && image ? {url: imgURL(image), corner: v.bug.corner, size: v.bug.size, opacity: v.bug.opacity} : null,
+  }}, location.origin);
+}
+
+siteForm.addEventListener("input", () => { showSite(); sendDraft(); });
+
+function siteChannels() {
+  const list = $("#site-channels");
+  list.replaceChildren(...site.channels.map(sc => {
+    const c = state.channels.find(c => c.id === sc.id);
+    const show = el("input", {type: "checkbox", checked: sc.show});
+    const text = el("input", {value: sc.description, placeholder: "Description (optional)", maxLength: 300, ariaLabel: `Description of ${c.name}`});
+    const move = d => () => {
+      const to = d < 0 ? li.previousElementSibling : li.nextElementSibling?.nextElementSibling;
+      if (d < 0 && !to) return;
+      list.insertBefore(li, to ?? null);
+      li.querySelector(d < 0 ? ".up" : ".down").focus();
+      sendDraft();
+    };
+    const embed = el("button", {type: "button", textContent: "Embed", title: "Copy the code that embeds this channel's player in another website"});
+    embed.onclick = async () => {
+      const code = `<iframe src="${location.origin}/watch/${encodeURIComponent(c.id)}" width="960" height="540" style="border:0;max-width:100%;aspect-ratio:16/9;height:auto" allow="autoplay; fullscreen; picture-in-picture" allowfullscreen title="${c.name.replace(/[&"<>]/g, "")}"></iframe>`;
+      if (navigator.clipboard) await navigator.clipboard.writeText(code); else prompt("Embed code", code);
+      embed.textContent = "Copied";
+      setTimeout(() => embed.textContent = "Embed", 1500);
+    };
+    const off = !c.enabled ? "Channel is off" : !(c.outputs.hls || c.outputs.webrtc) ? "HLS and WebRTC are off" : "";
+    const li = el("li", {className: "site-ch", draggable: true},
+      el("span", {className: "grip", ariaHidden: "true", textContent: "⋮⋮"}),
+      el("div", {className: "site-ch-main"},
+        el("div", {className: "row"}, el("label", {className: "switch"}, show, c.name), off ? el("span", {className: "hint", textContent: off}) : null),
+        text),
+      el("div", {className: "row"},
+        el("button", {type: "button", className: "up", ariaLabel: `Move ${c.name} up`, textContent: "↑", onclick: move(-1)}),
+        el("button", {type: "button", className: "down", ariaLabel: `Move ${c.name} down`, textContent: "↓", onclick: move(1)}),
+        embed));
+    li.entry = () => ({id: sc.id, show: show.checked, description: text.value.trim()}); // not "value": <li> has a numeric one
+    li.ondragstart = e => { li.classList.add("dragging"); e.dataTransfer.effectAllowed = "move"; };
+    li.ondragend = () => { li.classList.remove("dragging"); sendDraft(); };
+    return li;
+  }));
+}
+$("#site-channels").addEventListener("dragover", e => {
+  const dragging = $(".site-ch.dragging");
+  if (!dragging) return;
+  e.preventDefault();
+  const after = [...e.currentTarget.children].find(li => li !== dragging && e.clientY < li.getBoundingClientRect().top + li.offsetHeight / 2);
+  e.currentTarget.insertBefore(dragging, after ?? null);
+});
+
+async function uploadPicture(kind, input) {
+  const file = input.files[0];
+  input.value = "";
+  if (!file) return;
+  const error = siteForm.querySelector(".error");
+  error.textContent = "";
+  if (file.size > 600 * 1024) { error.textContent = "The picture is too large, use at most 600 KB."; return; }
+  const data = await new Promise((done, fail) => {
+    const r = new FileReader();
+    r.onload = () => done(String(r.result).split(",")[1]);
+    r.onerror = fail;
+    r.readAsDataURL(file);
+  });
+  try {
+    const res = await api("POST", "/site/image", {kind, data});
+    if (kind === "logo") site.logo = res.name; else site.bug.image = res.name;
+    showSite();
+    sendDraft();
+  } catch (e) { error.textContent = sentence(e.message); }
+}
+$("#logo-file").onchange = e => uploadPicture("logo", e.target);
+$("#bug-file").onchange = e => uploadPicture("bug", e.target);
+$("#logo-remove").onclick = () => { site.logo = ""; showSite(); sendDraft(); };
+$("#bug-remove").onclick = () => { site.bug.image = ""; showSite(); sendDraft(); };
+
+siteForm.onsubmit = e => {
+  e.preventDefault();
+  run(siteForm, siteForm.querySelector(".primary"), "Saving…", async () => {
+    await api("PUT", "/site", siteValue());
+    await refresh();
+    site = structuredClone(state.site);
+    frame.contentWindow?.postMessage({type: "site-saved"}, location.origin);
+    showSite();
+  });
+};
+
 // ---- add channels ----
 const openAdd = () => {
   $("#scan-form").hidden = false;

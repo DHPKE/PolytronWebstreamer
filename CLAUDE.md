@@ -24,7 +24,7 @@ A Linux server that reads UDP multicast video from Polytron modulators (they sen
 
 1. Master server and simple interface: **built, see below**
 2. Automatic master and edge setup: on first start choose Master or Edge. The edge finds the master on the network or takes a typed address, shows "Connect to master", and the master shows "Accept". Edges fetch each channel once and share it. Viewers are spread over the edges, with failover. **Built, see below**
-3. Website: player, several layouts and designs, visual page editor
+3. Website: player, several layouts and designs, visual page editor. **First version built, see below**
 4. One-command Linux installer, logins, monitoring, load test with 100 viewers
 
 ## How it works
@@ -53,6 +53,15 @@ A Linux server that reads UDP multicast video from Polytron modulators (they sen
 - **HLS address balancing:** a request for `/live/<id>/index.m3u8` on the master without a query is redirected to the least busy edge, for VLC, TVs and other players that get a link. The player page adds `?direct` so its own choice stays.
 - Output switches still work on edges: the edge checks its copy of the channels, and `apply()` drops viewers whose format was switched off.
 
+### Website (`site.go`, `web/site.*`, `web/frame.*`)
+
+- `Config.Site`: published, title, introduction, footer, layout (`theater`, `guide`, `wall`), theme (`dark`, `light`, `black`), accent colour, logo, corner bug (on, own picture or the logo, corner, size 4–30 %, visibility 20–100 %) and the channel list (order, shown, description). `withDefaults` fills what was never set and appends channels that are not listed yet, shown.
+- Addresses: `/` is the website when published on a master, otherwise a redirect to `/admin/` (the administration, which used to be at `/`). `/site/` is the same page for the editor's preview. `/api/site` gives the website to visitors only when published; signed in it also lists hidden channels, so the preview can show them. `/api/site/preview/<id>` serves still pictures of shown channels. The website and `/watch/` may be embedded by other websites (no `frame-ancestors`), the administration may not.
+- Pictures: uploaded as base64 JSON (at most 600 KB; PNG, JPEG, WebP or GIF; SVG is refused because it can carry scripts), stored as `data/site/logo-<random>` or `bug-<random>`, served from `/site/img/<name>` with a long cache. A picture is used only once the website is saved; saving deletes pictures the website no longer uses, so Cancel leaves nothing behind.
+- Editor: a wide dialog with the form and an iframe of `/site/`. Every change is sent to the iframe with `postMessage` (same origin only) and shown without saving; the player keeps playing because its box is moved, not rebuilt. Channel order by drag and drop, or with the arrow buttons for keyboards.
+- Player: `site.js` asks `/api/watch/<id>` for the servers, so the website spreads viewers over the edges like the player page. `frame.js` adds the corner bug and its own fullscreen button for the whole player box (the browser's own button would show only the video, without the bug; `controlslist=nofullscreen` hides it in Chrome; Firefox and iPhone keep theirs, and there the bug is not shown in fullscreen).
+- The corner bug is drawn over the picture in the browser, not into the stream: burning it in would mean converting every channel, also those that are passed through now.
+
 ### Multicast, SAP and AES67 (`multicast.go`, `aes67.go`)
 
 - `Channel.Multicast` holds two switches and two groups ("address:port"). `checkMulticast` (run when channels are added or changed) gives a switched-on output without a group a group of its own (`239.255.20.x` video, `239.255.30.x` audio, port 5004, skipping groups that are inputs or in use). Like the Polytron, outputs may share an address on different ports; each takes its port and the next (RTCP). Refused: an address and port another output uses, or one the server receives from. Groups stay with the channel when switched off.
@@ -70,6 +79,14 @@ A Linux server that reads UDP multicast video from Polytron modulators (they sen
 - A format that is off refuses viewers, and switching it off disconnects them. Strangers cannot publish.
 - After a signal loss a channel shows "No signal" and was live again about 13 seconds after the signal returned.
 - `go test ./...` covers address ranges, access rules and the conversion decision.
+
+## Website tested in WSL (Chromium)
+
+- Published through the API and in the editor. Before publishing `/` leads to `/admin/` and `/api/site` refuses visitors; afterwards `/` is the website, `/admin/` the administration, and a hidden channel and its still picture stay hidden.
+- All three layouts with the three designs: logo, title, introduction, footer, channel cards with Live tags and still pictures. The video plays (WebRTC, 1280×720 and 1024×576) with the corner bug; in the TV wall the player opens on top.
+- Editor: typing a title, choosing another layout, design and corner, and moving a channel down all showed in the preview before saving, while the video kept playing; Save stored them and the public page showed them.
+- Refused: SVG pictures, a colour that is not #rrggbb. `go test` covers the defaults, the order of channels and the checks of the website.
+- Not tested: Safari and iPhone, Firefox's fullscreen, a real logo, many channels on the website, and the load of still pictures (every visitor loads one per channel every 30 seconds from the master).
 
 ## Multicast tested in WSL (same setup as the edges below)
 
@@ -125,4 +142,4 @@ A Linux server that reads UDP multicast video from Polytron modulators (they sen
 2. Test hardware conversion on the real server.
 3. Test edges with real machines: two or three edges, viewers on the internet with HTTPS and the public address, and an edge behind a router.
 4. Try multicast with a real decoder, and AES67 with a real device on PTP (linuxptp on the server). NMOS IS-04/05 if the receivers need it.
-5. Start step 3 (website).
+5. Website: try it with the real logo and channels; maybe more layouts, fonts, a schedule, and the corner bug burned into the stream for RTMP/SRT/multicast if needed.
