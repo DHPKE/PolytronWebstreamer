@@ -14,6 +14,8 @@ Open `http://<address of the machine>:8080`, choose **Master** and a password, p
 
 If the machine has several network ports, choose the one connected to the Polytron under **Settings**.
 
+The Polytron sends each stream to a multicast address and port, often one address with a different port per stream. Search for them with a port range such as `224.2.2.1:1234-1250`. Each channel's input (UDP or RTP, address and port) can be changed later under **Edit**; the tile shows where it receives from.
+
 ### Edge servers
 
 Edges take viewers off the master. Install the server the same way on another machine and choose **Edge** on the first start. The edge lists the masters it finds on the local network; press **Connect to master**, or type the master's address. The master then shows a request with a four-digit code: press **Accept** if the edge shows the same code.
@@ -43,7 +45,7 @@ Edges and master talk over HTTPS and RTSPS with their own certificates, so the c
 docker compose --profile test up --build
 ```
 
-This also sends five test channels. Find them with `239.255.10.1-4:1234`.
+This also sends five test channels. Find them with `239.255.10.1-4:1234`. Run alone, `GROUP=224.2.2.1 sh tools/fake-polytron.sh` sends them the way a Polytron does: one multicast address, ports 1234, 1236, 1238 and 1240 (find them with `224.2.2.1:1234-1240`).
 
 ### On Windows
 

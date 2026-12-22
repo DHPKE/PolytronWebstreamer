@@ -72,38 +72,53 @@ func sapAddress(group net.IP) net.IP {
 	return net.IPv4(224, 2, 127, 254)
 }
 
-func inputGroup(c Channel) net.IP {
+// inputAddr is the multicast address and port a channel receives from, such as "224.2.2.1:1234".
+func inputAddr(c Channel) (ip net.IP, key string) {
 	u := strings.TrimPrefix(strings.TrimPrefix(c.URL, "udp://"), "rtp://")
-	host, _, err := net.SplitHostPort(u)
+	host, port, err := net.SplitHostPort(u)
 	if err != nil {
-		return nil
+		return nil, ""
 	}
-	return net.ParseIP(host).To4()
+	if ip = net.ParseIP(host).To4(); ip == nil || !ip.IsMulticast() {
+		return nil, ""
+	}
+	return ip, net.JoinHostPort(ip.String(), port)
 }
 
 // checkMulticast validates and completes the multicast settings of all
-// channels: it gives switched-on outputs a free group and refuses groups that
-// are used twice or that the server receives from the Polytron.
+// channels. Like the Polytron, several outputs may share a group on different
+// ports; each output takes its port and the next (RTCP). An output may not use
+// an address and port the server receives from, nor one another output uses.
+// A switched-on output without a group gets a group of its own: receivers then
+// only get the channels they join.
 func checkMulticast(channels []Channel) error {
-	inputs := map[string]string{} // group: the channel that receives from it
+	inputs := map[string]string{} // "address:port": the channel that receives from it
+	inputIPs := map[string]bool{} // groups the server receives from
+	used := map[string]string{}   // "address:port": the channel that sends to it
+	usedIPs := map[string]bool{}
 	for _, c := range channels {
-		if ip := inputGroup(c); ip != nil {
-			inputs[ip.String()] = c.Name
+		if ip, key := inputAddr(c); key != "" {
+			inputs[key], inputIPs[ip.String()] = c.Name, true
 		}
 	}
-	used := map[string]string{}
 	claim := func(c Channel, g string) error {
-		ip, _, err := splitGroup(g)
+		ip, port, err := splitGroup(g)
 		if err != nil {
 			return fmt.Errorf("%s: %v", c.Name, err)
 		}
-		if in, ok := inputs[ip.String()]; ok {
-			return fmt.Errorf("%s sends to %s, which %s receives from: the server would receive its own output. Give one of them another group", c.Name, ip, in)
+		for _, p := range []int{port, port + 1} {
+			key := net.JoinHostPort(ip.String(), strconv.Itoa(p))
+			if in, ok := inputs[key]; ok {
+				return fmt.Errorf("%s sends to %s, which %s receives from: the server would receive its own output. Choose another port or address", c.Name, key, in)
+			}
+			if other, ok := used[key]; ok {
+				return fmt.Errorf("%s is used by both %s and %s. Give each its own port (they need two apart) or address", key, other, c.Name)
+			}
 		}
-		if other, ok := used[ip.String()]; ok {
-			return fmt.Errorf("%s is used by both %s and %s; give each its own group", ip, other, c.Name)
+		for _, p := range []int{port, port + 1} {
+			used[net.JoinHostPort(ip.String(), strconv.Itoa(p))] = c.Name
 		}
-		used[ip.String()] = c.Name
+		usedIPs[ip.String()] = true
 		return nil
 	}
 	for _, c := range channels {
@@ -117,24 +132,22 @@ func checkMulticast(channels []Channel) error {
 	}
 	next := func(first string) string {
 		ip := net.ParseIP(first).To4()
-		for {
-			if inputs[ip.String()] == "" && used[ip.String()] == "" {
-				return net.JoinHostPort(ip.String(), strconv.Itoa(multicastPort))
-			}
+		for inputIPs[ip.String()] || usedIPs[ip.String()] {
 			n := binary.BigEndian.Uint32(ip) + 1
 			ip = make(net.IP, 4)
 			binary.BigEndian.PutUint32(ip, n)
 		}
+		return net.JoinHostPort(ip.String(), strconv.Itoa(multicastPort))
 	}
 	for i := range channels {
 		m := &channels[i].Multicast
 		if m.Video && m.Group == "" {
 			m.Group = next(firstVideoGroup)
-			used[strings.Split(m.Group, ":")[0]] = channels[i].Name
+			claim(channels[i], m.Group)
 		}
 		if m.Audio && m.AudioGroup == "" {
 			m.AudioGroup = next(firstAudioGroup)
-			used[strings.Split(m.AudioGroup, ":")[0]] = channels[i].Name
+			claim(channels[i], m.AudioGroup)
 		}
 	}
 	return nil

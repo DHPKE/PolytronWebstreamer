@@ -26,13 +26,13 @@ func TestSplitGroup(t *testing.T) {
 func TestCheckMulticast(t *testing.T) {
 	ch := []Channel{
 		{ID: "a", Name: "A", URL: "udp://239.255.20.1:1234", Multicast: Multicast{Video: true, Audio: true}},
-		{ID: "b", Name: "B", URL: "udp://239.1.1.1:1234", Multicast: Multicast{Video: true}},
-		{ID: "c", Name: "C", URL: "udp://239.1.1.2:1234"},
+		{ID: "b", Name: "B", URL: "udp://224.2.2.1:1234", Multicast: Multicast{Video: true}},
+		{ID: "c", Name: "C", URL: "udp://224.2.2.1:1236"},
 	}
 	if err := checkMulticast(ch); err != nil {
 		t.Fatal(err)
 	}
-	// The first video group is an input, so it is skipped.
+	// Automatic groups skip groups the server receives from or already sends to.
 	if ch[0].Multicast.Group != "239.255.20.2:5004" || ch[1].Multicast.Group != "239.255.20.3:5004" {
 		t.Errorf("groups %q %q", ch[0].Multicast.Group, ch[1].Multicast.Group)
 	}
@@ -43,18 +43,36 @@ func TestCheckMulticast(t *testing.T) {
 	if err := checkMulticast(ch); err != nil || ch[1].Multicast.Group != "239.255.20.3:5004" {
 		t.Errorf("not stable: %v %q", err, ch[1].Multicast.Group)
 	}
-	ch[2].Multicast = Multicast{Video: true, Group: "239.255.20.3:5004"}
-	if err := checkMulticast(ch); err == nil || !strings.Contains(err.Error(), "used by both B and C") {
-		t.Errorf("a group used twice: %v", err)
+	// Like the Polytron: one group, several ports.
+	ch[2].Multicast = Multicast{Video: true, Group: "239.255.20.3:5006"}
+	if err := checkMulticast(ch); err != nil {
+		t.Errorf("same group, other port: %v", err)
 	}
-	// A channel added later whose input is a group the server sends to.
-	added := append(ch[:2:2], Channel{ID: "d", Name: "D", URL: "udp://239.255.20.3:1234"})
+	ch[2].Multicast.Group = "239.255.20.3:5004"
+	if err := checkMulticast(ch); err == nil || !strings.Contains(err.Error(), "239.255.20.3:5004 is used by both B and C") {
+		t.Errorf("an address used twice: %v", err)
+	}
+	// Sending to the input group on another port is fine, on the input port it loops.
+	ch[2].Multicast.Group = "224.2.2.1:5004"
+	if err := checkMulticast(ch); err != nil {
+		t.Errorf("input group, other port: %v", err)
+	}
+	ch[2].Multicast.Group = "224.2.2.1:1234"
+	if err := checkMulticast(ch); err == nil || !strings.Contains(err.Error(), "C sends to 224.2.2.1:1234, which B receives from") {
+		t.Errorf("an input address: %v", err)
+	}
+	// RTCP takes the next port.
+	ch[2].Multicast.Group = "224.2.2.1:1232"
+	ch[1].URL = "udp://224.2.2.1:1233"
+	if err := checkMulticast(ch); err == nil || !strings.Contains(err.Error(), "224.2.2.1:1233") {
+		t.Errorf("the RTCP port: %v", err)
+	}
+	ch[1].URL = "udp://224.2.2.1:1234"
+	ch[2].Multicast.Group = ""
+	// A channel added later whose input is an output.
+	added := append(ch[:3:3], Channel{ID: "d", Name: "D", URL: "udp://239.255.20.3:5004"})
 	if err := checkMulticast(added); err == nil || !strings.Contains(err.Error(), "which D receives from") {
-		t.Errorf("an input on an output group: %v", err)
-	}
-	ch[2].Multicast.Group = "239.1.1.1:6000"
-	if err := checkMulticast(ch); err == nil || !strings.Contains(err.Error(), "C sends to 239.1.1.1, which B receives from") {
-		t.Errorf("an input group: %v", err)
+		t.Errorf("an input on an output: %v", err)
 	}
 }
 

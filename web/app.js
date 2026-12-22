@@ -114,7 +114,7 @@ function makeTile(id) {
   img.onerror = () => { img.hidden = true; };
   const badge = el("span", {className: "badge"});
   const screen = el("button", {className: "preview", onclick: () => openPlayer(id)}, img, badge);
-  const name = el("h2"), info = el("p", {className: "info"});
+  const name = el("h2"), info = el("p", {className: "info"}), source = el("p", {className: "source"});
   const switches = {};
   const row = el("div", {className: "switches"});
   for (const [key, label] of formats) {
@@ -124,8 +124,6 @@ function makeTile(id) {
     switches[key] = {box, count};
     row.append(el("label", {className: "switch"}, box, label, count));
   }
-  const ndi = el("input", {type: "checkbox", disabled: true});
-  row.append(el("label", {className: "switch off", title: "NDI needs an add-on that is not installed yet"}, ndi, "NDI"));
   // Multicast on the local network, for VLC, decoders and (optionally) AES67 audio devices.
   const mcast = {};
   for (const [key, label, title] of [["video", "Multicast", "MPEG-TS over RTP on the local network, announced with SAP"],
@@ -139,9 +137,9 @@ function makeTile(id) {
   const links = el("button", {textContent: "Addresses", onclick: () => openLinks(id)});
   const edit = el("button", {textContent: "Edit", onclick: () => openChannel(id)});
   const error = el("p", {className: "error", role: "alert"});
-  const root = el("article", {className: "card tile"}, screen, name, info, row, error,
+  const root = el("article", {className: "card tile"}, screen, name, source, info, row, error,
     el("div", {className: "actions"}, links, edit));
-  return {root, img, badge, screen, name, info, switches, mcast, error, busy: 0, loaded: 0};
+  return {root, img, badge, screen, name, source, info, switches, mcast, error, busy: 0, loaded: 0};
 }
 
 const stateNames = {live: "Live", starting: "Starting", nosignal: "No signal", off: "Off"};
@@ -149,6 +147,7 @@ const stateNames = {live: "Live", starting: "Starting", nosignal: "No signal", o
 function updateTile(t, c, s) {
   const st = s?.state ?? "off";
   t.name.textContent = c.name;
+  t.source.textContent = "From " + c.url + (c.program ? `, program ${c.program}` : "");
   t.screen.ariaLabel = `Watch ${c.name}`;
   t.screen.disabled = st !== "live";
   t.badge.textContent = stateNames[st];
@@ -258,16 +257,34 @@ function pushRow(p, problem) {
 }
 $("#add-push").onclick = () => $("#pushes").append(pushRow({id: "", name: "", url: "", enabled: true}));
 
+// An address and port typed separately; no address means automatic.
+const group = (host, port) => host.value.trim() ? `${host.value.trim()}:${port.value.trim() || 5004}` : "";
+
 function openChannel(id) {
   const c = state.channels.find(c => c.id === id), d = $("#channel"), form = d.querySelector("form"), f = form.elements;
   f.name.value = c.name;
   f.enabled.checked = c.enabled;
-  f.url.value = c.url;
+  // The input as type, address and port; anything else as a whole address.
+  const m = /^(udp|rtp):\/\/([^:/]+):(\d+)$/.exec(c.url);
+  f.inType.value = m ? m[1] : "other";
+  f.inHost.value = m ? m[2] : "";
+  f.inPort.value = m ? m[3] : "";
+  f.inURL.value = m ? "" : c.url;
+  const showType = () => {
+    const other = f.inType.value === "other";
+    d.querySelectorAll(".in-ip").forEach(e => e.hidden = other);
+    d.querySelector(".in-other").hidden = !other;
+  };
+  f.inType.onchange = showType;
+  showType();
+  const split = g => { const i = g.lastIndexOf(":"); return i < 0 ? ["", ""] : [g.slice(0, i), g.slice(i + 1)]; };
+  [f.mcHost.value, f.mcPort.value] = split(c.multicast.group);
+  [f.acHost.value, f.acPort.value] = split(c.multicast.audioGroup);
+  f.mcVideo.checked = c.multicast.video;
+  f.mcAudio.checked = c.multicast.audio;
+  $("#channel-aes67").hidden = !state.settings.aes67;
   f.convert.value = c.convert;
   f.height.value = c.height;
-  f.mcastGroup.value = c.multicast.group;
-  f.audioGroup.value = c.multicast.audioGroup;
-  f.audioGroup.closest("label").hidden = !state.settings.aes67;
   d.querySelector("details").open = false;
   $("#pushes").replaceChildren(...c.pushes.map(p => {
     const s = state.status[id]?.pushes?.[p.id];
@@ -277,9 +294,11 @@ function openChannel(id) {
     e.preventDefault();
     run(form, form.querySelector(".primary"), "", async () => {
       await api("PUT", `/channels/${encodeURIComponent(id)}`, {
-        name: f.name.value, enabled: f.enabled.checked, url: f.url.value, convert: f.convert.value,
+        name: f.name.value, enabled: f.enabled.checked, convert: f.convert.value,
+        url: f.inType.value === "other" ? f.inURL.value : `${f.inType.value}://${f.inHost.value.trim()}:${f.inPort.value.trim()}`,
         height: Number(f.height.value), pushes: [...$("#pushes").children].map(r => r.value()),
-        multicast: {group: f.mcastGroup.value.trim(), audioGroup: f.audioGroup.value.trim()},
+        multicast: Object.assign({video: f.mcVideo.checked, group: group(f.mcHost, f.mcPort)},
+          state.settings.aes67 ? {audio: f.mcAudio.checked, audioGroup: group(f.acHost, f.acPort)} : {}),
       });
       d.close();
       refresh();

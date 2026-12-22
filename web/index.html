@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Streaming server</title>
+<title>Polytron Webstreamer</title>
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -26,7 +26,7 @@
 
 <div id="app" hidden>
   <header>
-    <h1>Channels</h1>
+    <h1>Polytron Webstreamer</h1>
     <p id="summary"></p>
     <button id="open-edges">Edges</button>
     <button id="open-settings">Settings</button>
@@ -44,7 +44,7 @@
 
 <div id="edge-app" hidden>
   <header>
-    <h1>Edge server</h1>
+    <h1>Webstreamer edge</h1>
     <p id="edge-summary"></p>
     <button type="button" class="open-https">HTTPS certificate</button>
     <button id="edge-sign-out">Sign out</button>
@@ -87,9 +87,9 @@
   <form id="scan-form">
     <h2>Add channels</h2>
     <label>Address or range
-      <input id="scan-address" placeholder="239.1.1.1-20:1234" required autocomplete="off" spellcheck="false">
+      <input id="scan-address" placeholder="224.2.2.1:1234-1250" required autocomplete="off" spellcheck="false">
     </label>
-    <p class="hint">One address such as 239.1.1.1:1234, or a range such as 239.1.1.1-20:1234. Addresses starting with rtp, srt, rtmp, rtsp or http also work.</p>
+    <p class="hint">One address such as 224.2.2.1:1234. Several ports of one address: 224.2.2.1:1234-1250 or 224.2.2.1:1234,1236,1240. Several addresses: 239.1.1.1-20:1234. Plain UDP is assumed; addresses starting with rtp, srt, rtmp, rtsp or http also work.</p>
     <p class="error" role="alert"></p>
     <div class="actions"><button type="button" data-close>Cancel</button><button class="primary" id="scan-button">Find channels</button></div>
   </form>
@@ -130,13 +130,33 @@
     <h2>Channel settings</h2>
     <label>Name <input name="name" required maxlength="100" autocomplete="off"></label>
     <label class="switch"><input type="checkbox" name="enabled"> Channel is on</label>
+    <h3>Input from the Polytron</h3>
+    <div class="addr">
+      <label>Type
+        <select name="inType"><option value="udp">UDP</option><option value="rtp">RTP</option><option value="other">Other</option></select></label>
+      <label class="in-ip">Multicast address <input name="inHost" placeholder="224.2.2.1" autocomplete="off" spellcheck="false"></label>
+      <label class="in-ip">Port <input name="inPort" inputmode="numeric" placeholder="1234" autocomplete="off"></label>
+      <label class="in-other">Address <input name="inURL" placeholder="srt://server:9000" autocomplete="off" spellcheck="false"></label>
+    </div>
+    <p class="hint">The multicast address and port the Polytron sends this stream to. UDP is plain MPEG-TS over UDP, as most modulators send it.</p>
+    <h3>Multicast output</h3>
+    <div class="addr">
+      <label class="switch"><input type="checkbox" name="mcVideo"> Send</label>
+      <label>Multicast address <input name="mcHost" placeholder="Automatic" autocomplete="off" spellcheck="false"></label>
+      <label>Port <input name="mcPort" inputmode="numeric" placeholder="5004" autocomplete="off"></label>
+    </div>
+    <div class="addr" id="channel-aes67">
+      <label class="switch"><input type="checkbox" name="mcAudio"> AES67</label>
+      <label>Multicast address <input name="acHost" placeholder="Automatic" autocomplete="off" spellcheck="false"></label>
+      <label>Port <input name="acPort" inputmode="numeric" placeholder="5004" autocomplete="off"></label>
+    </div>
+    <p class="hint">For VLC and decoders on the local network, announced with SAP. Several channels can share an address with different ports (two apart, such as 5004 and 5006). Empty: a free address is chosen.</p>
     <h3>Send to another server</h3>
     <p class="hint">For example YouTube or a second RTMP or SRT server.</p>
     <div id="pushes"></div>
     <button type="button" id="add-push">Add destination</button>
     <details>
       <summary>Advanced</summary>
-      <label>Address <input name="url" required autocomplete="off" spellcheck="false"></label>
       <label>Video conversion
         <select name="convert">
           <option value="auto">Automatic (only when needed)</option>
@@ -147,8 +167,6 @@
         <select name="height">
           <option value="0">Same as the input</option><option value="1080">1080p</option><option value="720">720p</option><option value="480">480p</option>
         </select></label>
-      <label>Multicast group <input name="mcastGroup" placeholder="Automatic, such as 239.255.20.1:5004" autocomplete="off" spellcheck="false"></label>
-      <label>AES67 group <input name="audioGroup" placeholder="Automatic, such as 239.255.30.1:5004" autocomplete="off" spellcheck="false"></label>
     </details>
     <p class="error" role="alert"></p>
     <div class="actions"><button type="button" id="delete" class="danger left">Delete channel</button><button type="button" data-close>Cancel</button><button class="primary">Save</button></div>
