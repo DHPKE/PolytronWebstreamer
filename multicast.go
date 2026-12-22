@@ -85,10 +85,10 @@ func inputGroup(c Channel) net.IP {
 // channels: it gives switched-on outputs a free group and refuses groups that
 // are used twice or that the server receives from the Polytron.
 func checkMulticast(channels []Channel) error {
-	inputs := map[string]bool{}
+	inputs := map[string]string{} // group: the channel that receives from it
 	for _, c := range channels {
 		if ip := inputGroup(c); ip != nil {
-			inputs[ip.String()] = true
+			inputs[ip.String()] = c.Name
 		}
 	}
 	used := map[string]string{}
@@ -97,8 +97,8 @@ func checkMulticast(channels []Channel) error {
 		if err != nil {
 			return fmt.Errorf("%s: %v", c.Name, err)
 		}
-		if inputs[ip.String()] {
-			return fmt.Errorf("%s: %s is a group the server receives from, it would receive its own output", c.Name, ip)
+		if in, ok := inputs[ip.String()]; ok {
+			return fmt.Errorf("%s sends to %s, which %s receives from: the server would receive its own output. Give one of them another group", c.Name, ip, in)
 		}
 		if other, ok := used[ip.String()]; ok {
 			return fmt.Errorf("%s is used by both %s and %s; give each its own group", ip, other, c.Name)
@@ -118,7 +118,7 @@ func checkMulticast(channels []Channel) error {
 	next := func(first string) string {
 		ip := net.ParseIP(first).To4()
 		for {
-			if !inputs[ip.String()] && used[ip.String()] == "" {
+			if inputs[ip.String()] == "" && used[ip.String()] == "" {
 				return net.JoinHostPort(ip.String(), strconv.Itoa(multicastPort))
 			}
 			n := binary.BigEndian.Uint32(ip) + 1

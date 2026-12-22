@@ -47,8 +47,13 @@ func TestCheckMulticast(t *testing.T) {
 	if err := checkMulticast(ch); err == nil || !strings.Contains(err.Error(), "used by both B and C") {
 		t.Errorf("a group used twice: %v", err)
 	}
+	// A channel added later whose input is a group the server sends to.
+	added := append(ch[:2:2], Channel{ID: "d", Name: "D", URL: "udp://239.255.20.3:1234"})
+	if err := checkMulticast(added); err == nil || !strings.Contains(err.Error(), "which D receives from") {
+		t.Errorf("an input on an output group: %v", err)
+	}
 	ch[2].Multicast.Group = "239.1.1.1:6000"
-	if err := checkMulticast(ch); err == nil || !strings.Contains(err.Error(), "receives") {
+	if err := checkMulticast(ch); err == nil || !strings.Contains(err.Error(), "C sends to 239.1.1.1, which B receives from") {
 		t.Errorf("an input group: %v", err)
 	}
 }
@@ -130,6 +135,12 @@ func TestPCMBuffer(t *testing.T) {
 	b.done = true
 	if b.take(out) {
 		t.Error("kept going after the input ended")
+	}
+}
+
+func TestTAIOffset(t *testing.T) {
+	if d := taiNow().Sub(time.Now()); d < 36*time.Second || d > 38*time.Second {
+		t.Errorf("TAI is %v ahead of UTC", d)
 	}
 }
 

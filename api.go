@@ -372,7 +372,8 @@ func (s *Server) addChannels(w http.ResponseWriter, r *http.Request) {
 			c.Channels = append(c.Channels, Channel{ID: newID(name, c.Channels), Name: name, URL: addr, Program: n.Program,
 				Enabled: true, Convert: "auto", Outputs: Outputs{HLS: true, WebRTC: true}, Pushes: []Push{}})
 		}
-		return nil
+		// A search over the server's own multicast groups finds its output; receiving that would loop.
+		return checkMulticast(c.Channels)
 	})
 	s.finish(w, err)
 }

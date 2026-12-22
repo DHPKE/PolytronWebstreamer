@@ -9,12 +9,12 @@ package main
 import (
 	"encoding/binary"
 	"io"
+	"log"
 	"math/rand/v2"
 	"net"
 	"sync"
 	"syscall"
 	"time"
-	"unsafe"
 )
 
 const (
@@ -29,18 +29,30 @@ const (
 	aes67Low      = 20 * msBytes
 	aes67TooMuch  = 500 * msBytes
 	aes67MaxFix   = 480 // sample frames to skip or repeat per second at most (1 %)
-	clockTAI      = 11
 	aes67NoSignal = 15 * time.Second
 )
 
-// taiNow reads CLOCK_TAI, which equals the PTP time when phc2sys keeps the
-// system clock and the kernel's TAI offset in step.
+// taiNow is the time in TAI, the time scale of PTP: the system clock (UTC)
+// plus the kernel's TAI offset. With linuxptp, phc2sys keeps the system clock
+// on the PTP clock. Many systems never set the kernel's offset; then the
+// offset valid since 2017 is used, so the timestamps still match PTP.
 func taiNow() time.Time {
-	var ts syscall.Timespec
-	if _, _, e := syscall.Syscall(syscall.SYS_CLOCK_GETTIME, clockTAI, uintptr(unsafe.Pointer(&ts)), 0); e != 0 {
-		return time.Now()
+	return time.Now().Add(taiOffset())
+}
+
+const taiSince2017 = 37 * time.Second
+
+var warnTAI sync.Once
+
+func taiOffset() time.Duration {
+	var tx syscall.Timex
+	if _, err := syscall.Adjtimex(&tx); err == nil && tx.Tai > 0 {
+		return time.Duration(tx.Tai) * time.Second
 	}
-	return time.Unix(ts.Unix())
+	warnTAI.Do(func() {
+		log.Printf("AES67: the system knows no TAI offset, using %v (chrony or ntpd with leapsectz, or phc2sys, can set it)", taiSince2017)
+	})
+	return taiSince2017
 }
 
 // rtpTimestamp counts samples since 1970 in TAI, wrapped to 32 bits (AES67 with mediaclk:direct=0).
