@@ -82,6 +82,7 @@ func (s *Server) handler() http.Handler {
 		})
 	}
 	admin("GET /api/state", s.state)
+	admin("PUT /api/password", s.changePassword)
 	admin("GET /api/channels/{id}/preview.jpg", s.preview)
 	admin("PUT /api/certificate", s.uploadCertificate)
 	admin("DELETE /api/certificate", s.removeCertificate)
@@ -267,6 +268,47 @@ func (s *Server) signIn(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusUnauthorized, errors.New("the password is not correct"))
 		return
 	}
+	s.newSession(w, r)
+	reply(w, true)
+}
+
+// changePassword sets a new password. It asks for the current one too, so a
+// session left open on another computer cannot lock the owner out, and it
+// signs out every other browser.
+func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
+	var q struct{ Current, New string }
+	if !read(w, r, &q) {
+		return
+	}
+	if len(q.New) < 8 {
+		fail(w, http.StatusBadRequest, errors.New("use at least 8 characters for the new password"))
+		return
+	}
+	s.login.Lock()
+	ok := s.store.get().checkPassword(q.Current)
+	if !ok {
+		time.Sleep(500 * time.Millisecond)
+	}
+	s.login.Unlock()
+	if !ok {
+		fail(w, http.StatusForbidden, errors.New("the current password is not correct"))
+		return
+	}
+	salt := randomHex(16)
+	hash, err := hashPassword(q.New, salt)
+	if err == nil {
+		err = s.store.update(func(c *Config) error {
+			c.PasswordSalt, c.PasswordHash = salt, hash
+			return nil
+		})
+	}
+	if err != nil {
+		fail(w, http.StatusInternalServerError, err)
+		return
+	}
+	s.mu.Lock()
+	s.sessions = map[string]time.Time{}
+	s.mu.Unlock()
 	s.newSession(w, r)
 	reply(w, true)
 }

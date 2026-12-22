@@ -48,6 +48,7 @@
     <h1>Webstreamer edge</h1>
     <p id="edge-summary"></p>
     <button type="button" class="open-https">HTTPS certificate</button>
+    <button type="button" class="open-password">Password</button>
     <button id="edge-sign-out">Sign out</button>
   </header>
   <p id="edge-offline" class="notice" role="status" hidden>No connection to this server. Trying again.</p>
@@ -190,7 +191,7 @@
     <p class="hint">Changing these interrupts running channels for a few seconds.</p>
     <label>Public address <input name="publicHost" placeholder="tv.example.com or 203.0.113.5" autocomplete="off" spellcheck="false"></label>
     <p class="hint">The name or IP address viewers on the internet use to reach this server. WebRTC needs it when the server is behind a router. Leave it empty on a local network. Edges use their address for viewers.</p>
-    <button type="button" class="open-https">HTTPS certificate</button>
+    <div class="buttons"><button type="button" class="open-https">HTTPS certificate</button><button type="button" class="open-password">Change password</button></div>
     <h3>Multicast on the local network</h3>
     <p class="hint">Channels switched to Multicast are sent as MPEG-TS over RTP and announced with SAP, so VLC (Local Network › SAP) and decoders list them by name.</p>
     <label>Network port for multicast <select name="multicastIP"></select></label>
@@ -278,6 +279,19 @@
     <p class="hint">A certificate for the name viewers use, for example <i>fullchain.pem</i> and <i>privkey.pem</i> from Let's Encrypt. Upload a new one before it expires. Edges and the master trust each other with their own certificates, so this does not affect them.</p>
     <p class="error" role="alert"></p>
     <div class="actions"><button type="button" id="https-remove" class="danger left">Remove certificate</button><button type="button" data-close>Cancel</button><button class="primary">Upload</button></div>
+  </form>
+</dialog>
+
+<dialog id="password">
+  <form>
+    <h2>Change password</h2>
+    <input type="text" name="username" value="admin" autocomplete="username" hidden>
+    <label>Current password <input type="password" name="current" autocomplete="current-password" required></label>
+    <label>New password <input type="password" name="new" autocomplete="new-password" minlength="8" required></label>
+    <label>New password again <input type="password" name="again" autocomplete="new-password" minlength="8" required></label>
+    <p class="hint">At least 8 characters. Other browsers signed in to this server are signed out.</p>
+    <p class="error" role="alert"></p>
+    <div class="actions"><button type="button" data-close>Cancel</button><button class="primary">Change password</button></div>
   </form>
 </dialog>
 

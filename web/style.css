@@ -61,6 +61,7 @@ label input:not([type=checkbox]), label select { font-weight: 400; }
 .error:empty { display: none; }
 .row { display: flex; gap: 8px; align-items: center; }
 .actions { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
+.buttons { display: flex; gap: 8px; flex-wrap: wrap; }
 .actions .left { margin-right: auto; }
 
 /* ---- top bar ---- */

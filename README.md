@@ -10,7 +10,7 @@ You need a Linux machine with Docker that is on the same network as the Polytron
 docker compose up -d --build
 ```
 
-Open `http://<address of the machine>:8080` (the administration; once the website is published it is at `/admin/`), choose **Master** and a password, press **Add channels** and enter an address such as `224.2.2.1:1234`, several ports such as `224.2.2.1:1234-1250`, or several addresses such as `239.1.1.1-20:1234`.
+Open `http://<address of the machine>:8080` (the administration; once the website is published it is at `/admin/`), choose **Master** and a password, press **Add channels** and enter an address such as `224.2.2.1:1234`, several ports such as `224.2.2.1:1234-1250`, or several addresses such as `239.1.1.1-20:1234`. To change the password later: **Settings → Change password** (on an edge: **Password**); it asks for the current one and signs out every other browser.
 
 If the machine has several network ports, choose the one connected to the Polytron under **Settings**.
 

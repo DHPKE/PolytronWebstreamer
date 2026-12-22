@@ -29,7 +29,7 @@ A Linux server that reads UDP multicast video from Polytron modulators (they sen
 
 ## How it works
 
-- `main.go` start and stop. `store.go` settings in `data/config.json`, input checks. `api.go` web API, sign-in, proxy for HLS and WebRTC on port 8080.
+- `main.go` start and stop. `store.go` settings in `data/config.json`, input checks. `api.go` web API, sign-in, proxy for HLS and WebRTC on port 8080. `PUT /api/password` (master and edge) needs the current password (403 when wrong, so the page shows the error instead of the sign-in), checks it under the same lock and delay as sign-in, stores a new salt and hash, and ends every other session; the caller gets a new one.
 - `probe.go` finds streams: joins multicast groups, then reads programs with ffprobe.
 - `pipeline.go` decides per channel which FFmpeg programs run. `Manager.apply()` compares wanted and running and restarts only what changed. `proc.go` keeps programs running.
 - `engine.go` writes the MediaMTX configuration and runs it. MediaMTX asks `authorize()` about every viewer; that is what makes the output switches work. Switching a format off also disconnects its viewers.

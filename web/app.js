@@ -815,7 +815,25 @@ document.querySelectorAll(".open-https").forEach(b => b.onclick = () => {
   open(d);
 });
 
-$("#edge-sign-out").onclick = async () => { await api("POST", "/logout").catch(() => {}); showGate(false); };
+// ---- password, on master and edge ----
+document.querySelectorAll(".open-password").forEach(b => b.onclick = () => {
+  const d = $("#password"), form = d.querySelector("form"), f = form.elements;
+  form.reset();
+  form.querySelector(".error").textContent = "";
+  form.onsubmit = e => {
+    e.preventDefault();
+    run(form, form.querySelector(".primary"), "Changing…", async () => {
+      if (f.new.value !== f.again.value) throw new Error("the two new passwords are not the same");
+      await api("PUT", "/password", {current: f.current.value, new: f.new.value});
+      form.reset();
+      d.close();
+      alert("The password is changed. Other browsers have to sign in again.");
+    });
+  };
+  open(d);
+});
+
+$("#edge-sign-out").onclick =async () => { await api("POST", "/logout").catch(() => {}); showGate(false); };
 
 const session = await (await fetch("/api/session")).json();
 if (session.signedIn) showApp(); else showGate(session.needsSetup);
