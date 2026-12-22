@@ -56,12 +56,17 @@ func (c Channel) clone() Channel {
 }
 
 type Config struct {
+	Role         string    `json:"role"` // master or edge, empty until the first start is finished
 	PasswordSalt string    `json:"passwordSalt"`
 	PasswordHash string    `json:"passwordHash"`
 	EngineSecret string    `json:"engineSecret"`
-	InputIP      string    `json:"inputIP"` // address of the network port that receives multicast
-	Encoder      string    `json:"encoder"` // auto, cpu, nvidia, intel, vaapi
-	Channels     []Channel `json:"channels"`
+	InputIP      string    `json:"inputIP"`  // address of the network port that receives multicast
+	Encoder      string    `json:"encoder"`  // auto, cpu, nvidia, intel, vaapi
+	Channels     []Channel `json:"channels"` // on an edge: a copy of the master's channels
+
+	Edges  []Edge      `json:"edges,omitempty"`  // master: edges it accepted
+	EdgeID string      `json:"edgeID,omitempty"` // edge: its name for the master
+	Master *MasterLink `json:"master,omitempty"` // edge: the master it belongs to
 }
 
 type Store struct {
@@ -85,6 +90,10 @@ func openStore(dir string) (*Store, error) {
 	}
 	if err := json.Unmarshal(b, &s.cfg); err != nil {
 		return nil, fmt.Errorf("%s is damaged: %w", s.path, err)
+	}
+	if s.cfg.Role == "" && (s.cfg.PasswordHash != "" || len(s.cfg.Channels) > 0) {
+		// Set up before edges existed.
+		s.cfg.Role = "master"
 	}
 	return s, nil
 }
@@ -124,6 +133,11 @@ func (s *Store) copyLocked() Config {
 	c.Channels = make([]Channel, len(s.cfg.Channels))
 	for i, ch := range s.cfg.Channels {
 		c.Channels[i] = ch.clone()
+	}
+	c.Edges = append([]Edge(nil), s.cfg.Edges...)
+	if s.cfg.Master != nil {
+		m := *s.cfg.Master
+		c.Master = &m
 	}
 	return c
 }

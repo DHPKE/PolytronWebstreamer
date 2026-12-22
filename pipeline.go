@@ -61,9 +61,15 @@ func (m *Manager) apply() {
 	cfg := m.store.get()
 	wanted := map[string]bool{}
 	for _, c := range cfg.Channels {
-		if c.Enabled {
+		switch {
+		case !c.Enabled:
+		case cfg.Role != "edge":
 			wanted[c.ID] = true
 			m.applyChannel(cfg, c)
+		case cfg.Master != nil && c.Outputs.any():
+			// Edges fetch the finished channel from the master and never send pushes.
+			wanted[c.ID] = true
+			m.applyRelay(cfg, c)
 		}
 	}
 	for id, r := range m.channels {

@@ -38,16 +38,17 @@ let timer, state;
 async function showGate(setup) {
   clearTimeout(timer);
   document.querySelectorAll("dialog[open]").forEach(d => d.close());
-  $("#app").hidden = true;
+  $("#app").hidden = $("#edge-app").hidden = true;
   $("#gate").hidden = false;
   $("#gate-title").textContent = setup ? "Welcome" : "Sign in";
-  $("#gate-text").hidden = !setup;
+  $("#gate-text").hidden = $("#gate-role").hidden = !setup;
   $("#gate-button").textContent = setup ? "Set password" : "Sign in";
   $("#gate-password").autocomplete = setup ? "new-password" : "current-password";
   $("#gate-form").onsubmit = e => {
     e.preventDefault();
     run(e.target, $("#gate-button"), "", async () => {
-      await api("POST", setup ? "/setup" : "/login", {password: $("#gate-password").value});
+      const role = $("#gate-form").elements.role.value;
+      await api("POST", setup ? "/setup" : "/login", {password: $("#gate-password").value, role});
       $("#gate-password").value = "";
       showApp();
     });
@@ -57,7 +58,6 @@ async function showGate(setup) {
 
 function showApp() {
   $("#gate").hidden = true;
-  $("#app").hidden = false;
   refresh();
 }
 
@@ -70,11 +70,14 @@ async function refresh() {
   clearTimeout(timer);
   try {
     state = await api("GET", "/state");
-    $("#offline").hidden = true;
-    render();
+    $("#offline").hidden = $("#edge-offline").hidden = true;
+    const edge = state.role === "edge";
+    $("#app").hidden = edge;
+    $("#edge-app").hidden = !edge;
+    if (edge) renderEdge(); else render();
   } catch {
-    if ($("#app").hidden) return;
-    $("#offline").hidden = false;
+    if (!$("#gate").hidden) return;
+    $("#offline").hidden = $("#edge-offline").hidden = false;
   }
   clearTimeout(timer);
   timer = setTimeout(refresh, 2000);
@@ -92,6 +95,7 @@ function render() {
   const live = channels.filter(c => status[c.id]?.state === "live").length;
   const watching = Object.values(status).flatMap(s => Object.values(s.viewers ?? {})).reduce((a, b) => a + b, 0);
   $("#summary").textContent = channels.length ? `${live} of ${channels.length} live, ${watching} watching` : "";
+  renderEdges();
 
   for (const [id, t] of tiles) if (!channels.some(c => c.id === id)) { t.root.remove(); tiles.delete(id); }
   for (const c of channels) {
@@ -194,6 +198,7 @@ function openLinks(id) {
     [c.outputs.rtmp, "RTMP", `rtmp://${host}:${o.rtmp}/live/${id}`],
     [c.outputs.srt, "SRT", `srt://${host}:${o.srt}?streamid=read:live/${id}`],
   ].filter(r => r[0]);
+  $("#links-edges").hidden = !state.edges?.length;
   $("#link-list").replaceChildren(...(rows.length ? rows.map(([, label, url]) => {
     const input = el("input", {value: url, readOnly: true, onfocus: e => e.target.select()});
     const copy = el("button", {type: "button", textContent: "Copy", onclick: async () => {
@@ -332,6 +337,166 @@ $("#found-form").onsubmit = e => {
     refresh();
   });
 };
+
+// ---- edge servers, as the master sees them ----
+function renderEdges() {
+  const {edges, requests} = state, online = edges.filter(e => e.online).length;
+  $("#open-edges").textContent = edges.length ? `Edges ${online}/${edges.length}` : "Edges";
+  // Rebuild only when the list changes, so a click in progress is not lost.
+  const ids = requests.map(q => q.id + q.code).join();
+  if ($("#requests").dataset.ids === ids) return void ($("#edges").open && updateEdgeList());
+  $("#requests").dataset.ids = ids;
+  $("#requests").replaceChildren(...requests.map(q => {
+    const box = el("div", {className: "notice request", role: "status"},
+      el("p", {}, "The edge ", el("b", {textContent: q.name}), ` at ${q.ip} wants to connect. Accept it only if the edge shows the code `,
+        el("b", {className: "code-inline", textContent: q.code}), "."));
+    const error = el("p", {className: "error", role: "alert"});
+    const decide = (verb, button) => run(box, button, "", async () => {
+      await api("POST", `/edges/${encodeURIComponent(q.id)}/${verb}`);
+      refresh();
+    });
+    const no = el("button", {type: "button", textContent: "Decline", onclick: () => decide("reject", no)});
+    const yes = el("button", {type: "button", className: "primary", textContent: "Accept", onclick: () => decide("accept", yes)});
+    box.append(error, el("div", {className: "actions"}, no, yes));
+    return box;
+  }));
+  if ($("#edges").open) updateEdgeList();
+}
+
+const edgeRows = new Map();
+function updateEdgeList() {
+  const list = $("#edge-list");
+  for (const [id, row] of edgeRows) if (!state.edges.some(e => e.id === id)) { row.root.remove(); edgeRows.delete(id); }
+  for (const e of state.edges) {
+    if (!edgeRows.has(e.id)) {
+      const row = edgeRow(e);
+      edgeRows.set(e.id, row);
+      list.append(row.root);
+    }
+    const row = edgeRows.get(e.id);
+    row.status.textContent = e.online ? `Online, ${e.viewers} watching` : "Offline, viewers go to other servers";
+    row.status.className = "info " + (e.online ? "" : "bad");
+  }
+  if (!state.edges.length) list.replaceChildren(el("p", {className: "empty-note", textContent: "No edges yet. This server serves all viewers itself."}));
+  else list.querySelector(".empty-note")?.remove();
+}
+
+function edgeRow(e) {
+  const form = el("form", {className: "edge card"});
+  const name = el("input", {value: e.name, required: true, maxLength: 100, autocomplete: "off"});
+  const url = el("input", {value: e.url, required: true, spellcheck: false, autocomplete: "off"});
+  const status = el("p", {className: "info"});
+  const save = el("button", {className: "primary", textContent: "Save"});
+  const remove = el("button", {type: "button", className: "danger left", textContent: "Remove"});
+  form.append(el("div", {className: "row"}, el("h3", {textContent: e.name}), status),
+    el("label", {}, "Name", name),
+    el("label", {}, "Address for viewers", url),
+    el("p", {className: "hint", textContent: "Viewers' browsers open this address. Change it if viewers reach the edge under another name or address."}),
+    el("p", {className: "error", role: "alert"}),
+    el("div", {className: "actions"}, remove, save));
+  form.onsubmit = ev => {
+    ev.preventDefault();
+    run(form, save, "", async () => {
+      await api("PUT", `/edges/${encodeURIComponent(e.id)}`, {name: name.value, url: url.value});
+      form.querySelector("h3").textContent = name.value.trim();
+      refresh();
+    });
+  };
+  remove.onclick = () => {
+    if (confirm(`Remove the edge "${name.value}"? Its viewers move to other servers.`))
+      run(form, remove, "", async () => { await api("DELETE", `/edges/${encodeURIComponent(e.id)}`); refresh(); });
+  };
+  return {root: form, status};
+}
+
+$("#open-edges").onclick = () => {
+  edgeRows.clear();
+  $("#edge-list").replaceChildren();
+  updateEdgeList();
+  open($("#edges"));
+};
+
+// ---- this server as an edge ----
+const linkText = {
+  connected: m => `Connected to ${m.name}. Viewers can watch here and on the master's player page.`,
+  offline: m => `Cannot reach ${m.name} at ${m.url}. Trying again; viewers are sent to other servers meanwhile.`,
+};
+
+function renderEdge() {
+  const m = state.master, link = m?.link ?? {}, st = m ? link.state || "pending" : "none";
+  const waiting = st === "pending";
+  const linked = st === "connected" || st === "offline";
+  $("#connect").hidden = waiting || linked;
+  $("#waiting").hidden = !waiting;
+  $("#linked").hidden = !linked;
+
+  if (!$("#connect").hidden) {
+    $("#connect-problem").textContent = st === "rejected" ? "The master declined this edge."
+      : st === "removed" ? "The master no longer knows this edge. Connect again." : "";
+    const found = state.found;
+    $("#searching").textContent = found.length ? "Masters found on the network:" : "Looking for masters on the network…";
+    const known = [...$("#found-masters").children].map(r => r.dataset.url).join();
+    if (known !== found.map(f => f.url).join()) {
+      $("#found-masters").replaceChildren(...found.map(f => {
+        const button = el("button", {type: "button", className: "primary", textContent: "Connect to master"});
+        const row = el("div", {className: "master-row"},
+          el("div", {}, el("b", {textContent: f.name}), el("p", {className: "info", textContent: f.url.replace("http://", "")})), button);
+        row.dataset.url = f.url;
+        button.onclick = () => connect(f.url, $("#connect-form"), button);
+        return row;
+      }));
+    }
+  }
+  if (waiting) {
+    $("#wait-name").textContent = m.name;
+    $("#wait-code").textContent = link.code;
+    $("#wait-problem").textContent = link.problem ? sentence(link.problem) + ". Trying again." : "";
+  }
+  if (linked) {
+    $("#link-text").textContent = linkText[st](m);
+    $("#link-text").className = st === "offline" ? "error" : "";
+  }
+
+  const {channels, status} = state;
+  const live = channels.filter(c => status[c.id]?.state === "live").length;
+  const watching = Object.values(status).flatMap(s => Object.values(s.viewers ?? {})).reduce((a, b) => a + b, 0);
+  $("#edge-summary").textContent = linked && channels.length ? `${live} of ${channels.length} channels here, ${watching} watching` : "";
+  $("#relays").replaceChildren(...(linked ? channels : []).map(c => {
+    const s = status[c.id], on = c.enabled && Object.values(c.outputs).some(Boolean);
+    const st = on ? s?.state ?? "starting" : "off";
+    const n = Object.values(s?.viewers ?? {}).reduce((a, b) => a + b, 0);
+    return el("div", {className: "card relay"},
+      el("span", {className: "badge " + st, textContent: on ? stateNames[st] : "Off"}),
+      el("b", {textContent: c.name}),
+      el("span", {className: "info", textContent: st === "live" ? `${n} watching` : on ? "Waiting for the master" : "Switched off on the master"}));
+  }));
+}
+
+async function connect(address, form, button) {
+  await run(form, button, "Connecting…", async () => {
+    await api("POST", "/edge/connect", {address});
+    refresh();
+  });
+}
+$("#connect-form").onsubmit = e => {
+  e.preventDefault();
+  connect($("#master-address").value, e.target, e.target.querySelector("button"));
+};
+const disconnect = async (question, button) => {
+  if (question && !confirm(question)) return;
+  button.disabled = true;
+  await api("POST", "/edge/disconnect").catch(() => {});
+  button.disabled = false;
+  refresh();
+};
+$("#cancel-connect").onclick = e => disconnect("", e.target);
+$("#disconnect").onclick = e => disconnect("Disconnect from the master? Viewers watching here move to other servers.", e.target);
+$("#become-master").onclick = async () => {
+  if (!confirm("Use this server as the master? It then receives the channels from the Polytron itself.")) return;
+  await api("POST", "/become-master").catch(e => alert(sentence(e.message)));
+  refresh();
+};
+$("#edge-sign-out").onclick = async () => { await api("POST", "/logout").catch(() => {}); showGate(false); };
 
 const session = await (await fetch("/api/session")).json();
 if (session.signedIn) showApp(); else showGate(session.needsSetup);

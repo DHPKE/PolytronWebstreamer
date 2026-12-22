@@ -21,6 +21,7 @@ var webFiles embed.FS
 type Server struct {
 	store   *Store
 	manager *Manager
+	cluster *Cluster
 
 	mu       sync.Mutex
 	sessions map[string]time.Time
@@ -42,6 +43,10 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("POST /api/setup", s.setup)
 	mux.HandleFunc("POST /api/login", s.signIn)
 	mux.HandleFunc("POST /api/logout", s.signOut)
+	// Edges call these on the master. Join only asks; a person has to accept.
+	mux.HandleFunc("POST /api/edge/join", s.edgeJoin)
+	mux.HandleFunc("POST /api/edge/sync", s.edgeSync)
+	mux.HandleFunc("POST /api/edge/leave", s.edgeLeave)
 
 	admin := func(pattern string, h http.HandlerFunc) {
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
@@ -52,18 +57,52 @@ func (s *Server) handler() http.Handler {
 			h(w, r)
 		})
 	}
+	only := func(role, pattern string, h http.HandlerFunc) {
+		admin(pattern, func(w http.ResponseWriter, r *http.Request) {
+			if s.store.get().Role != role {
+				fail(w, http.StatusConflict, errors.New("only a "+role+" can do this"))
+				return
+			}
+			h(w, r)
+		})
+	}
 	admin("GET /api/state", s.state)
-	admin("POST /api/scan", s.scan)
-	admin("POST /api/channels", s.addChannels)
-	admin("PUT /api/channels/{id}", s.changeChannel)
-	admin("DELETE /api/channels/{id}", s.deleteChannel)
 	admin("GET /api/channels/{id}/preview.jpg", s.preview)
-	admin("PUT /api/settings", s.settings)
+	only("master", "POST /api/scan", s.scan)
+	only("master", "POST /api/channels", s.addChannels)
+	only("master", "PUT /api/channels/{id}", s.changeChannel)
+	only("master", "DELETE /api/channels/{id}", s.deleteChannel)
+	only("master", "PUT /api/settings", s.settings)
+	only("master", "POST /api/edges/{id}/accept", s.acceptEdge)
+	only("master", "POST /api/edges/{id}/reject", s.rejectEdge)
+	only("master", "PUT /api/edges/{id}", s.changeEdge)
+	only("master", "DELETE /api/edges/{id}", s.deleteEdge)
+	only("edge", "POST /api/edge/connect", s.connectMaster)
+	only("edge", "POST /api/edge/disconnect", s.disconnectMaster)
+	only("edge", "POST /api/become-master", s.becomeMaster)
 
 	// Viewers use one port for everything a browser needs.
-	mux.Handle("/live/", engineProxy(engineHLS))
+	mux.Handle("/live/", s.balance(engineProxy(engineHLS)))
 	mux.Handle("/rtc/", engineProxy(engineWebRTC))
 	return secure(mux)
+}
+
+// balance sends a player that opens an HLS address on the master, such as VLC
+// or a TV, to the least busy edge. The player page chooses a server itself
+// and marks its requests with a query, so those stay where they are.
+func (s *Server) balance(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" && r.URL.RawQuery == "" && strings.HasSuffix(r.URL.Path, "/index.m3u8") {
+			if cfg := s.store.get(); cfg.Role == "master" {
+				if edges := s.cluster.pick(cfg, ""); len(edges) > 0 {
+					w.Header().Set("Cache-Control", "no-store")
+					http.Redirect(w, r, edges[0]+r.URL.EscapedPath(), http.StatusFound)
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func engineProxy(addr string) http.Handler {
@@ -88,7 +127,10 @@ func secure(next http.Handler) http.Handler {
 		if !strings.HasPrefix(r.URL.Path, "/live/") && !strings.HasPrefix(r.URL.Path, "/rtc/") {
 			h.Set("Cache-Control", "no-cache")
 			csp := "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'"
-			if !strings.HasPrefix(r.URL.Path, "/watch/") {
+			if strings.HasPrefix(r.URL.Path, "/watch/") {
+				// The player may fetch the stream from an edge server.
+				csp = strings.Replace(csp, "media-src 'self' blob:", "media-src 'self' blob: http: https:; connect-src 'self' http: https:", 1)
+			} else {
 				csp += "; frame-ancestors 'self'"
 			}
 			h.Set("Content-Security-Policy", csp)
@@ -154,8 +196,15 @@ func (s *Server) sessionInfo(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
-	var q struct{ Password string }
+	var q struct{ Password, Role string }
 	if !read(w, r, &q) {
+		return
+	}
+	if q.Role == "" {
+		q.Role = "master"
+	}
+	if q.Role != "master" && q.Role != "edge" {
+		fail(w, http.StatusBadRequest, errors.New("choose master or edge"))
 		return
 	}
 	if len(q.Password) < 8 {
@@ -169,7 +218,7 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 			if c.PasswordHash != "" {
 				return errors.New("a password is already set")
 			}
-			c.PasswordSalt, c.PasswordHash = salt, hash
+			c.PasswordSalt, c.PasswordHash, c.Role = salt, hash, q.Role
 			return nil
 		})
 	}
@@ -233,9 +282,27 @@ func networkPorts() []networkPort {
 
 func (s *Server) state(w http.ResponseWriter, _ *http.Request) {
 	cfg := s.store.get()
+	status := s.manager.status()
+	if cfg.Role == "edge" {
+		var master any
+		if cfg.Master != nil {
+			master = map[string]any{"url": cfg.Master.URL, "name": cfg.Master.Name, "link": s.cluster.linkView()}
+		}
+		reply(w, map[string]any{
+			"role": "edge", "channels": cfg.Channels, "status": status, "master": master,
+			"found":   s.cluster.foundMasters(),
+			"outputs": map[string]int{"rtmp": portRTMP, "srt": portSRT},
+		})
+		return
+	}
+	s.cluster.edgeViewers(status)
+	edges, requests := s.cluster.masterView(cfg)
 	reply(w, map[string]any{
+		"role":     "master",
 		"channels": cfg.Channels,
-		"status":   s.manager.status(),
+		"status":   status,
+		"edges":    edges,
+		"requests": requests,
 		"settings": map[string]any{"inputIP": cfg.InputIP, "encoder": cfg.Encoder},
 		"machine":  map[string]any{"ports": networkPorts(), "encoders": s.manager.encoders},
 		"outputs":  map[string]int{"rtmp": portRTMP, "srt": portSRT},
@@ -411,11 +478,20 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 	}))
 }
 
-// watchInfo tells the public player what it may play. It reveals nothing else.
+// watchInfo tells the public player what it may play and which servers it
+// may play it from, best first. It reveals nothing else.
 func (s *Server) watchInfo(w http.ResponseWriter, r *http.Request) {
-	for _, c := range s.store.get().Channels {
+	cfg := s.store.get()
+	for _, c := range cfg.Channels {
 		if c.ID == r.PathValue("id") && c.Enabled {
-			reply(w, map[string]any{"name": c.Name, "hls": c.Outputs.HLS, "webrtc": c.Outputs.WebRTC})
+			var servers []string
+			if cfg.Role == "edge" {
+				servers = s.cluster.edgeServers(cfg)
+			} else {
+				// Edges first; this server only takes viewers when no edge can.
+				servers = append(s.cluster.pick(cfg, ""), "")
+			}
+			reply(w, map[string]any{"name": c.Name, "hls": c.Outputs.HLS, "webrtc": c.Outputs.WebRTC, "servers": servers})
 			return
 		}
 	}

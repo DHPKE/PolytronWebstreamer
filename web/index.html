@@ -10,7 +10,14 @@
 <main id="gate" class="gate" hidden>
   <form id="gate-form" class="card">
     <h1 id="gate-title">Sign in</h1>
-    <p id="gate-text" hidden>Choose a password for this server. You need it to change channels.</p>
+    <fieldset id="gate-role" class="roles" hidden>
+      <legend>What does this server do?</legend>
+      <label class="role"><input type="radio" name="role" value="master" checked>
+        <span><b>Master</b><small>Receives the channels from the Polytron.</small></span></label>
+      <label class="role"><input type="radio" name="role" value="edge">
+        <span><b>Edge</b><small>Helps a master serve more viewers.</small></span></label>
+    </fieldset>
+    <p id="gate-text" hidden>Choose a password for this server. You need it to change its settings.</p>
     <label>Password <input type="password" id="gate-password" required autocomplete="current-password"></label>
     <p class="error" role="alert"></p>
     <button class="primary" id="gate-button">Sign in</button>
@@ -21,16 +28,58 @@
   <header>
     <h1>Channels</h1>
     <p id="summary"></p>
+    <button id="open-edges">Edges</button>
     <button id="open-settings">Settings</button>
     <button id="open-add" class="primary">Add channels</button>
   </header>
   <p id="offline" class="notice" role="status" hidden>No connection to the server. Trying again.</p>
+  <div id="requests"></div>
   <div id="empty" class="empty" hidden>
     <h2>No channels yet</h2>
     <p>Enter the multicast address of your Polytron and the server finds its channels.</p>
     <button class="primary" id="empty-add">Add channels</button>
   </div>
   <div id="grid" class="grid"></div>
+</div>
+
+<div id="edge-app" hidden>
+  <header>
+    <h1>Edge server</h1>
+    <p id="edge-summary"></p>
+    <button id="edge-sign-out">Sign out</button>
+  </header>
+  <p id="edge-offline" class="notice" role="status" hidden>No connection to this server. Trying again.</p>
+
+  <section id="connect" class="card panel" hidden>
+    <h2>Connect to a master</h2>
+    <p class="hint">The master is the server that receives the channels from the Polytron. This edge fetches each channel once from it and serves viewers.</p>
+    <p id="connect-problem" class="error" role="alert"></p>
+    <p id="searching" class="hint">Looking for masters on the network…</p>
+    <div id="found-masters" class="masters"></div>
+    <form id="connect-form">
+      <label>Or enter the address of the master
+        <div class="row"><input id="master-address" placeholder="192.168.1.10" required autocomplete="off" spellcheck="false">
+          <button class="primary">Connect to master</button></div></label>
+      <p class="error" role="alert"></p>
+    </form>
+    <button type="button" id="become-master" class="link">Use this server as the master instead</button>
+  </section>
+
+  <section id="waiting" class="card panel" hidden>
+    <h2>Waiting for the master</h2>
+    <p>Open the web interface of <b id="wait-name"></b> and press <b>Accept</b>. The master shows this code:</p>
+    <p id="wait-code" class="code"></p>
+    <p id="wait-problem" class="error" role="alert"></p>
+    <div class="actions"><button type="button" id="cancel-connect">Cancel</button></div>
+  </section>
+
+  <section id="linked" hidden>
+    <div class="card panel row">
+      <p id="link-text"></p>
+      <button type="button" id="disconnect" class="danger">Disconnect</button>
+    </div>
+    <div id="relays" class="relays"></div>
+  </section>
 </div>
 
 <dialog id="add">
@@ -90,9 +139,17 @@
   </form>
 </dialog>
 
+<dialog id="edges">
+  <h2>Edge servers</h2>
+  <p class="hint">Edges take viewers off this server: the player page sends each viewer to the least busy edge and moves to another server when one fails. To add one, install this server on another machine, choose <b>Edge</b> and connect it to this master.</p>
+  <div id="edge-list"></div>
+  <div class="actions"><button type="button" data-close>Close</button></div>
+</dialog>
+
 <dialog id="links">
   <h2>Addresses</h2>
   <div id="link-list"></div>
+  <p id="links-edges" class="hint" hidden>The player page and the HLS address send each viewer to the least busy edge. RTMP and SRT devices stay on the server they connect to: give them an edge's address instead of this one to take load off the master.</p>
   <div class="actions"><button type="button" data-close>Close</button></div>
 </dialog>
 

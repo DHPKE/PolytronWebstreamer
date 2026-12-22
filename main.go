@@ -6,6 +6,7 @@ import (
 	"context"
 	"flag"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -57,9 +58,16 @@ func main() {
 	manager.detectEncoders()
 	manager.apply()
 
+	_, port, err := net.SplitHostPort(*listen)
+	if err != nil {
+		log.Fatalf("-listen: %v", err)
+	}
+	cluster := newCluster(store, engine, manager, port)
+	go cluster.run(work)
+
 	srv := &http.Server{
 		Addr:              *listen,
-		Handler:           (&Server{store: store, manager: manager, sessions: map[string]time.Time{}}).handler(),
+		Handler:           (&Server{store: store, manager: manager, cluster: cluster, sessions: map[string]time.Time{}}).handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {

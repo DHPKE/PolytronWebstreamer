@@ -10,9 +10,17 @@ You need a Linux machine with Docker that is on the same network as the Polytron
 docker compose up -d --build
 ```
 
-Open `http://<address of the machine>:8080`, choose a password, press **Add channels** and enter an address such as `239.1.1.1:1234` or a range such as `239.1.1.1-20:1234`.
+Open `http://<address of the machine>:8080`, choose **Master** and a password, press **Add channels** and enter an address such as `239.1.1.1:1234` or a range such as `239.1.1.1-20:1234`.
 
 If the machine has several network ports, choose the one connected to the Polytron under **Settings**.
+
+### Edge servers
+
+Edges take viewers off the master. Install the server the same way on another machine and choose **Edge** on the first start. The edge lists the masters it finds on the local network; press **Connect to master**, or type the master's address. The master then shows a request with a four-digit code: press **Accept** if the edge shows the same code.
+
+From then on the edge fetches each channel once from the master and serves viewers itself. The player page `/watch/<channel>` and the HLS address on the master send each new viewer to the least busy edge, and the player moves to another server when one fails. RTMP and SRT devices stay on the server they connect to, so give them an edge's address.
+
+Under **Edges** on the master you can change the address viewers use to reach an edge, for example when it has a public name, or remove it.
 
 ### Without a Polytron
 
@@ -31,6 +39,8 @@ Use Docker inside WSL 2 for development with the test channels. Real multicast f
 | Port | Use |
 | --- | --- |
 | 8080 TCP | Web interface, player, HLS and the start of WebRTC |
+| 8080 UDP | Edges find the master on the local network |
+| 8554 TCP | Edges fetch the channels from the master (RTSP, only with the edge's password) |
 | 8189 UDP and TCP | WebRTC video |
 | 1935 TCP | RTMP |
 | 8890 UDP | SRT |

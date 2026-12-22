@@ -1,0 +1,921 @@
+package main
+
+// Edge servers take viewers off the master. An edge asks to join, the master
+// accepts it, and from then on the edge fetches every channel once from the
+// master and hands it to its own viewers. The public player spreads viewers
+// over the edges and moves to another server when one fails.
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"math/rand/v2"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"reflect"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	discoveryPort = 8080 // UDP: masters announce themselves here
+	discoveryApp  = "polytron-webstreamer"
+	edgeTimeout   = 15 * time.Second // an edge without contact for this long is offline
+	syncEvery     = 3 * time.Second
+	maxPending    = 10
+	pendingTime   = 10 * time.Minute
+)
+
+// Edge is a server the master accepted. Key is its password for fetching channels.
+type Edge struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	Key  string `json:"key"`
+	URL  string `json:"url"` // address viewers use
+}
+
+// MasterLink is what an edge knows about its master.
+type MasterLink struct {
+	URL      string `json:"url"`
+	Key      string `json:"key"`
+	Name     string `json:"name"`
+	RTSPPort int    `json:"rtspPort"`
+}
+
+// pairCode is shown on both machines, so the person accepting knows it is the right edge.
+func pairCode(id, key string) string {
+	h := sha256.Sum256([]byte(id + ":" + key))
+	return fmt.Sprintf("%04d", binary.BigEndian.Uint32(h[:4])%10000)
+}
+
+func hostName() string {
+	if h, err := os.Hostname(); err == nil && h != "" {
+		return h
+	}
+	return "Server"
+}
+
+// Cluster holds what master and edge know about each other while running.
+type Cluster struct {
+	store   *Store
+	engine  *Engine
+	manager *Manager
+	port    string // web port of this server
+	client  http.Client
+
+	mu sync.Mutex
+	// master side
+	pending map[string]*joinRequest
+	edges   map[string]*edgeInfo
+	// edge side
+	link    linkState
+	servers []string // other edges for failover, best first
+	found   map[string]foundMaster
+}
+
+type joinRequest struct {
+	ID, Name, Key, IP, Port string
+	at                      time.Time
+	rejected                bool
+}
+
+type edgeInfo struct {
+	seen     time.Time
+	ip       string
+	viewers  map[string]map[string]int
+	total    int
+	assigned int // viewers sent there since its last report
+}
+
+type linkState struct {
+	State   string `json:"state"` // pending, connected, offline, rejected, removed
+	Problem string `json:"problem"`
+	Code    string `json:"code"`
+}
+
+type foundMaster struct {
+	Name string `json:"name"`
+	URL  string `json:"url"`
+	seen time.Time
+}
+
+func newCluster(store *Store, engine *Engine, manager *Manager, port string) *Cluster {
+	return &Cluster{store: store, engine: engine, manager: manager, port: port,
+		client:  http.Client{Timeout: 8 * time.Second},
+		pending: map[string]*joinRequest{}, edges: map[string]*edgeInfo{}, found: map[string]foundMaster{}}
+}
+
+func (c *Cluster) run(ctx context.Context) {
+	go c.announce(ctx)
+	if c.store.get().Role != "master" {
+		go c.listen(ctx)
+	}
+	for {
+		if cfg := c.store.get(); cfg.Role == "edge" && cfg.Master != nil {
+			c.syncOnce(ctx, cfg)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(syncEvery):
+		}
+	}
+}
+
+// ---- finding the master ----
+
+type beacon struct {
+	App  string `json:"app"`
+	Name string `json:"name"`
+	Port string `json:"port"`
+}
+
+// announce lets edges on the local network find this master.
+func (c *Cluster) announce(ctx context.Context) {
+	conn, err := net.ListenUDP("udp4", nil)
+	if err != nil {
+		log.Printf("announcing on the network: %v", err)
+		return
+	}
+	defer conn.Close()
+	msg, _ := json.Marshal(beacon{discoveryApp, hostName(), c.port})
+	for {
+		if c.store.get().Role == "master" {
+			for _, ip := range broadcastAddrs() {
+				conn.WriteToUDP(msg, &net.UDPAddr{IP: ip, Port: discoveryPort})
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+func broadcastAddrs() []net.IP {
+	var list []net.IP
+	all, _ := net.Interfaces()
+	for _, i := range all {
+		if i.Flags&net.FlagUp == 0 || i.Flags&net.FlagLoopback != 0 || i.Flags&net.FlagBroadcast == 0 {
+			continue
+		}
+		addrs, _ := i.Addrs()
+		for _, a := range addrs {
+			n, ok := a.(*net.IPNet)
+			if !ok || n.IP.To4() == nil || len(n.Mask) != net.IPv4len {
+				continue
+			}
+			b := make(net.IP, 4)
+			for k := range b {
+				b[k] = n.IP.To4()[k] | ^n.Mask[k]
+			}
+			list = append(list, b)
+		}
+	}
+	return list
+}
+
+func (c *Cluster) listen(ctx context.Context) {
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{Port: discoveryPort})
+	if err != nil {
+		log.Printf("looking for masters: %v", err)
+		return
+	}
+	context.AfterFunc(ctx, func() { conn.Close() })
+	buf := make([]byte, 1500)
+	for {
+		n, from, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			return
+		}
+		var b beacon
+		if json.Unmarshal(buf[:n], &b) != nil || b.App != discoveryApp {
+			continue
+		}
+		if p, err := strconv.Atoi(b.Port); err != nil || p < 1 || p > 65535 {
+			continue
+		}
+		name, err := cleanName(b.Name)
+		if err != nil {
+			name = from.IP.String()
+		}
+		u := "http://" + net.JoinHostPort(from.IP.String(), b.Port)
+		c.mu.Lock()
+		c.found[u] = foundMaster{Name: name, URL: u, seen: time.Now()}
+		c.mu.Unlock()
+	}
+}
+
+func (c *Cluster) foundMasters() []foundMaster {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	list := []foundMaster{}
+	for u, f := range c.found {
+		if time.Since(f.seen) > 10*time.Second {
+			delete(c.found, u)
+			continue
+		}
+		list = append(list, f)
+	}
+	sort.Slice(list, func(a, b int) bool { return list[a].Name+list[a].URL < list[b].Name+list[b].URL })
+	return list
+}
+
+// masterURL accepts "10.0.0.5", "10.0.0.5:8080" and full addresses.
+func masterURL(s string) (string, error) {
+	s = strings.TrimSpace(s)
+	if s == "" || hasControl(s) {
+		return "", errors.New("enter the address of the master")
+	}
+	if !strings.Contains(s, "://") {
+		s = "http://" + s
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return "", errors.New("this address is not valid")
+	}
+	if u.Port() == "" && u.Scheme == "http" {
+		u.Host = net.JoinHostPort(u.Hostname(), "8080")
+	}
+	return u.Scheme + "://" + u.Host, nil
+}
+
+// viewerURL checks the address viewers use to reach an edge.
+func viewerURL(s string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(s))
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") || hasControl(s) {
+		return "", errors.New("enter an address such as http://192.168.1.20:8080")
+	}
+	return u.Scheme + "://" + u.Host, nil
+}
+
+// ---- master side ----
+
+var edgeIDPattern = regexp.MustCompile(`^[0-9a-f]{8,32}$`)
+var edgeKeyPattern = regexp.MustCompile(`^[0-9a-f]{32,128}$`)
+var channelIDPattern = regexp.MustCompile(`^[a-z0-9-]{1,64}$`)
+
+func findEdge(cfg Config, id string) *Edge {
+	for i := range cfg.Edges {
+		if cfg.Edges[i].ID == id {
+			return &cfg.Edges[i]
+		}
+	}
+	return nil
+}
+
+func sameKey(a, b string) bool {
+	return a != "" && subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
+// edgeMayRead decides whether an accepted edge may fetch a channel from the master.
+func edgeMayRead(cfg Config, user, password, path string) bool {
+	id, ok := strings.CutPrefix(user, "edge-")
+	kind, ch, _ := strings.Cut(path, "/")
+	if !ok || kind != "live" || cfg.Role != "master" {
+		return false
+	}
+	e := findEdge(cfg, id)
+	if e == nil || !sameKey(password, e.Key) {
+		return false
+	}
+	for _, c := range cfg.Channels {
+		if c.ID == ch {
+			return c.Enabled
+		}
+	}
+	return false
+}
+
+func (c *Cluster) addRequest(q joinRequest) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for id, p := range c.pending {
+		if time.Since(p.at) > pendingTime {
+			delete(c.pending, id)
+		}
+	}
+	if c.pending[q.ID] == nil && len(c.pending) >= maxPending {
+		return errors.New("too many edges are waiting, accept or decline them on the master first")
+	}
+	q.at = time.Now()
+	c.pending[q.ID] = &q
+	return nil
+}
+
+func (c *Cluster) request(id string) *joinRequest {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	p := c.pending[id]
+	if p == nil || time.Since(p.at) > pendingTime {
+		return nil
+	}
+	cp := *p
+	return &cp
+}
+
+// heard records a report from an edge.
+func (c *Cluster) heard(id, ip string, viewers map[string]map[string]int) {
+	total := 0
+	for _, m := range viewers {
+		for _, n := range m {
+			total += n
+		}
+	}
+	c.mu.Lock()
+	c.edges[id] = &edgeInfo{seen: time.Now(), ip: ip, viewers: viewers, total: total}
+	c.mu.Unlock()
+}
+
+func (c *Cluster) forget(id string) {
+	c.mu.Lock()
+	info := c.edges[id]
+	delete(c.edges, id)
+	delete(c.pending, id)
+	c.mu.Unlock()
+	if info != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		c.engine.kickFrom(ctx, info.ip)
+	}
+}
+
+func (i *edgeInfo) online() bool { return i != nil && time.Since(i.seen) < edgeTimeout }
+
+// pick returns the viewer addresses of online edges, least busy first, and
+// counts a new viewer for the first one so a crowd does not land on one edge.
+func (c *Cluster) pick(cfg Config, except string) []string {
+	type cand struct {
+		url  string
+		load int
+		id   string
+	}
+	var list []cand
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, e := range cfg.Edges {
+		if i := c.edges[e.ID]; e.ID != except && e.URL != "" && i.online() {
+			list = append(list, cand{e.URL, i.total + i.assigned, e.ID})
+		}
+	}
+	rand.Shuffle(len(list), func(a, b int) { list[a], list[b] = list[b], list[a] })
+	sort.SliceStable(list, func(a, b int) bool { return list[a].load < list[b].load })
+	urls := make([]string, len(list))
+	for k, l := range list {
+		urls[k] = l.url
+	}
+	if len(list) > 0 && except == "" {
+		c.edges[list[0].id].assigned++
+	}
+	return urls
+}
+
+// edgeViewers adds the viewers of all online edges to the master's counts.
+func (c *Cluster) edgeViewers(status map[string]Status) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, i := range c.edges {
+		if !i.online() {
+			continue
+		}
+		for id, m := range i.viewers {
+			s, ok := status[id]
+			if !ok {
+				continue
+			}
+			if s.Viewers == nil {
+				s.Viewers = map[string]int{}
+			}
+			for p, n := range m {
+				if _, known := viewerLists[p]; known && n > 0 {
+					s.Viewers[p] += n
+				}
+			}
+			status[id] = s
+		}
+	}
+}
+
+type edgeView struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	URL     string `json:"url"`
+	IP      string `json:"ip"`
+	Online  bool   `json:"online"`
+	Viewers int    `json:"viewers"`
+}
+
+type requestView struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	IP   string `json:"ip"`
+	Code string `json:"code"`
+}
+
+func (c *Cluster) masterView(cfg Config) ([]edgeView, []requestView) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	edges := []edgeView{}
+	for _, e := range cfg.Edges {
+		v := edgeView{ID: e.ID, Name: e.Name, URL: e.URL}
+		if i := c.edges[e.ID]; i != nil {
+			v.IP, v.Online, v.Viewers = i.ip, i.online(), i.total
+		}
+		edges = append(edges, v)
+	}
+	requests := []requestView{}
+	for _, p := range c.pending {
+		if !p.rejected && time.Since(p.at) < pendingTime && findEdge(cfg, p.ID) == nil {
+			requests = append(requests, requestView{p.ID, p.Name, p.IP, pairCode(p.ID, p.Key)})
+		}
+	}
+	sort.Slice(requests, func(a, b int) bool { return requests[a].Name+requests[a].ID < requests[b].Name+requests[b].ID })
+	return edges, requests
+}
+
+func remoteIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+func replyStatus(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(v)
+}
+
+// edgeJoin receives a request from an edge that wants to connect. Anyone can
+// send one, so requests only wait for a person to accept them.
+func (s *Server) edgeJoin(w http.ResponseWriter, r *http.Request) {
+	var q struct{ ID, Name, Key, Port string }
+	if !read(w, r, &q) {
+		return
+	}
+	if s.store.get().Role != "master" {
+		fail(w, http.StatusConflict, errors.New("this server is not a master"))
+		return
+	}
+	if p, err := strconv.Atoi(q.Port); !edgeIDPattern.MatchString(q.ID) || !edgeKeyPattern.MatchString(q.Key) || err != nil || p < 1 || p > 65535 {
+		fail(w, http.StatusBadRequest, errors.New("the request could not be read"))
+		return
+	}
+	name, err := cleanName(q.Name)
+	if err != nil {
+		name = "Edge " + remoteIP(r)
+	}
+	if err := s.cluster.addRequest(joinRequest{ID: q.ID, Name: name, Key: q.Key, IP: remoteIP(r), Port: q.Port}); err != nil {
+		fail(w, http.StatusTooManyRequests, err)
+		return
+	}
+	log.Printf("edge %q at %s asks to connect, code %s", name, remoteIP(r), pairCode(q.ID, q.Key))
+	reply(w, map[string]string{"name": hostName(), "code": pairCode(q.ID, q.Key)})
+}
+
+func edgeAuth(r *http.Request) (string, string) {
+	token, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	id, key, _ := strings.Cut(token, ":")
+	return id, key
+}
+
+type channelInfo struct {
+	ID      string  `json:"id"`
+	Name    string  `json:"name"`
+	Enabled bool    `json:"enabled"`
+	Outputs Outputs `json:"outputs"`
+}
+
+// edgeSync is called by every edge every few seconds. The edge reports its
+// viewers and gets the channels back.
+func (s *Server) edgeSync(w http.ResponseWriter, r *http.Request) {
+	var q struct {
+		Viewers map[string]map[string]int
+	}
+	if !read(w, r, &q) {
+		return
+	}
+	id, key := edgeAuth(r)
+	cfg := s.store.get()
+	if e := findEdge(cfg, id); cfg.Role == "master" && e != nil && sameKey(key, e.Key) {
+		s.cluster.heard(id, remoteIP(r), q.Viewers)
+		channels := []channelInfo{}
+		for _, c := range cfg.Channels {
+			channels = append(channels, channelInfo{c.ID, c.Name, c.Enabled, c.Outputs})
+		}
+		reply(w, map[string]any{"name": hostName(), "rtspPort": portRTSP, "channels": channels,
+			"servers": s.cluster.pick(cfg, id)})
+		return
+	}
+	if p := s.cluster.request(id); p != nil && sameKey(key, p.Key) {
+		if p.rejected {
+			fail(w, http.StatusForbidden, errors.New("the master declined this edge"))
+			return
+		}
+		replyStatus(w, http.StatusAccepted, map[string]string{"code": pairCode(p.ID, p.Key)})
+		return
+	}
+	fail(w, http.StatusUnauthorized, errors.New("the master does not know this edge"))
+}
+
+// edgeLeave is sent by an edge that disconnects.
+func (s *Server) edgeLeave(w http.ResponseWriter, r *http.Request) {
+	id, key := edgeAuth(r)
+	cfg := s.store.get()
+	if e := findEdge(cfg, id); e != nil && sameKey(key, e.Key) {
+		s.removeEdge(w, id)
+		return
+	}
+	if p := s.cluster.request(id); p != nil && sameKey(key, p.Key) {
+		s.cluster.forget(id)
+	}
+	reply(w, true)
+}
+
+func (s *Server) acceptEdge(w http.ResponseWriter, r *http.Request) {
+	p := s.cluster.request(r.PathValue("id"))
+	if p == nil || p.rejected {
+		fail(w, http.StatusNotFound, errors.New("this request has expired, connect the edge again"))
+		return
+	}
+	err := s.store.update(func(c *Config) error {
+		if e := findEdge(*c, p.ID); e != nil {
+			e.Key = p.Key
+			return nil
+		}
+		c.Edges = append(c.Edges, Edge{ID: p.ID, Name: p.Name, Key: p.Key,
+			URL: "http://" + net.JoinHostPort(p.IP, p.Port)})
+		return nil
+	})
+	if err != nil {
+		fail(w, http.StatusInternalServerError, err)
+		return
+	}
+	s.cluster.mu.Lock()
+	delete(s.cluster.pending, p.ID)
+	s.cluster.mu.Unlock()
+	log.Printf("edge %q accepted", p.Name)
+	reply(w, true)
+}
+
+func (s *Server) rejectEdge(w http.ResponseWriter, r *http.Request) {
+	s.cluster.mu.Lock()
+	defer s.cluster.mu.Unlock()
+	if p := s.cluster.pending[r.PathValue("id")]; p != nil {
+		p.rejected = true
+	}
+	reply(w, true)
+}
+
+func (s *Server) changeEdge(w http.ResponseWriter, r *http.Request) {
+	var q struct{ Name, URL string }
+	if !read(w, r, &q) {
+		return
+	}
+	err := s.store.update(func(c *Config) error {
+		e := findEdge(*c, r.PathValue("id"))
+		if e == nil {
+			return errors.New("this edge no longer exists")
+		}
+		name, err := cleanName(q.Name)
+		if err != nil {
+			return err
+		}
+		u, err := viewerURL(q.URL)
+		if err != nil {
+			return err
+		}
+		e.Name, e.URL = name, u
+		return nil
+	})
+	if err != nil {
+		fail(w, http.StatusBadRequest, err)
+		return
+	}
+	reply(w, true)
+}
+
+func (s *Server) deleteEdge(w http.ResponseWriter, r *http.Request) {
+	s.removeEdge(w, r.PathValue("id"))
+}
+
+func (s *Server) removeEdge(w http.ResponseWriter, id string) {
+	err := s.store.update(func(c *Config) error {
+		for i := range c.Edges {
+			if c.Edges[i].ID == id {
+				c.Edges = append(c.Edges[:i], c.Edges[i+1:]...)
+				return nil
+			}
+		}
+		return errors.New("this edge no longer exists")
+	})
+	if err != nil {
+		fail(w, http.StatusBadRequest, err)
+		return
+	}
+	// Its password no longer works, and this ends what it is fetching.
+	s.cluster.forget(id)
+	reply(w, true)
+}
+
+// ---- edge side ----
+
+func (c *Cluster) setLink(l linkState) {
+	c.mu.Lock()
+	c.link = l
+	c.mu.Unlock()
+}
+
+func (c *Cluster) linkView() linkState {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.link
+}
+
+func (c *Cluster) post(ctx context.Context, cfg Config, path string, body any) (*http.Response, error) {
+	b, _ := json.Marshal(body)
+	req, err := http.NewRequestWithContext(ctx, "POST", cfg.Master.URL+path, bytes.NewReader(b))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+cfg.EdgeID+":"+cfg.Master.Key)
+	return c.client.Do(req)
+}
+
+func errorText(res *http.Response) string {
+	var e struct{ Error string }
+	json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&e)
+	if e.Error != "" {
+		return e.Error
+	}
+	return "the master answered " + res.Status
+}
+
+func (c *Cluster) syncOnce(ctx context.Context, cfg Config) {
+	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	res, err := c.post(ctx, cfg, "/api/edge/sync", map[string]any{"viewers": c.engine.countViewers(ctx)})
+	if err != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return // shutting down
+		}
+		// Relays keep running: they reconnect by themselves when the master is back.
+		state := "offline"
+		if was := c.linkView().State; was == "" || was == "pending" {
+			state = "pending"
+		}
+		c.setLink(linkState{State: state, Problem: "the master cannot be reached", Code: pairCode(cfg.EdgeID, cfg.Master.Key)})
+		return
+	}
+	defer res.Body.Close()
+	code := pairCode(cfg.EdgeID, cfg.Master.Key)
+	switch res.StatusCode {
+	case http.StatusOK:
+		var q struct {
+			Name     string
+			RTSPPort int
+			Channels []channelInfo
+			Servers  []string
+		}
+		if json.NewDecoder(io.LimitReader(res.Body, 8<<20)).Decode(&q) != nil {
+			c.setLink(linkState{State: "offline", Problem: "the master's answer could not be read", Code: code})
+			return
+		}
+		var servers []string
+		for _, u := range q.Servers {
+			if v, err := viewerURL(u); err == nil {
+				servers = append(servers, v)
+			}
+		}
+		c.mu.Lock()
+		c.link = linkState{State: "connected", Code: code}
+		c.servers = servers
+		c.mu.Unlock()
+		channels := make([]Channel, 0, len(q.Channels))
+		for _, ch := range q.Channels {
+			if _, err := cleanName(ch.Name); err != nil || !channelIDPattern.MatchString(ch.ID) {
+				continue
+			}
+			channels = append(channels, Channel{ID: ch.ID, Name: ch.Name, Enabled: ch.Enabled, Outputs: ch.Outputs,
+				Convert: "auto", Pushes: []Push{}})
+		}
+		name, err := cleanName(q.Name)
+		if err != nil {
+			name = cfg.Master.Name
+		}
+		c.keep(channels, name, q.RTSPPort)
+	case http.StatusAccepted:
+		c.setLink(linkState{State: "pending", Code: code})
+	case http.StatusForbidden:
+		c.setLink(linkState{State: "rejected", Problem: errorText(res), Code: code})
+		c.keep(nil, cfg.Master.Name, cfg.Master.RTSPPort)
+	case http.StatusUnauthorized:
+		c.setLink(linkState{State: "removed", Problem: errorText(res), Code: code})
+		c.keep(nil, cfg.Master.Name, cfg.Master.RTSPPort)
+	default:
+		c.setLink(linkState{State: "offline", Problem: errorText(res), Code: code})
+	}
+}
+
+// keep stores what the master sent and starts or stops relays when it changed.
+func (c *Cluster) keep(channels []Channel, name string, rtspPort int) {
+	if channels == nil {
+		channels = []Channel{}
+	}
+	if rtspPort < 1 || rtspPort > 65535 {
+		rtspPort = portRTSP
+	}
+	changed := false
+	c.store.update(func(cfg *Config) error {
+		if cfg.Role != "edge" || cfg.Master == nil {
+			return errors.New("no longer an edge")
+		}
+		if reflect.DeepEqual(cfg.Channels, channels) && cfg.Master.Name == name && cfg.Master.RTSPPort == rtspPort {
+			return errors.New("unchanged")
+		}
+		cfg.Channels, cfg.Master.Name, cfg.Master.RTSPPort = channels, name, rtspPort
+		changed = true
+		return nil
+	})
+	if changed {
+		c.manager.apply()
+	}
+}
+
+// edgeServers is the failover list a viewer of this edge gets.
+func (c *Cluster) edgeServers(cfg Config) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	list := append([]string{""}, c.servers...)
+	if cfg.Master != nil {
+		list = append(list, cfg.Master.URL)
+	}
+	return list
+}
+
+func (s *Server) connectMaster(w http.ResponseWriter, r *http.Request) {
+	var q struct{ Address string }
+	if !read(w, r, &q) {
+		return
+	}
+	u, err := masterURL(q.Address)
+	if err != nil {
+		fail(w, http.StatusBadRequest, err)
+		return
+	}
+	cfg := s.store.get()
+	if cfg.Role != "edge" {
+		fail(w, http.StatusConflict, errors.New("this server is not an edge"))
+		return
+	}
+	id := cfg.EdgeID
+	if id == "" {
+		id = randomHex(8)
+	}
+	key := randomHex(24)
+	b, _ := json.Marshal(map[string]string{"id": id, "name": hostName(), "key": key, "port": s.cluster.port})
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "POST", u+"/api/edge/join", bytes.NewReader(b))
+	req.Header.Set("Content-Type", "application/json")
+	res, err := s.cluster.client.Do(req)
+	if err != nil {
+		fail(w, http.StatusBadGateway, fmt.Errorf("no master answers at %s", u))
+		return
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		fail(w, http.StatusBadGateway, errors.New(errorText(res)))
+		return
+	}
+	var a struct{ Name string }
+	json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&a)
+	name, err := cleanName(a.Name)
+	if err != nil {
+		name = u
+	}
+	err = s.store.update(func(c *Config) error {
+		c.EdgeID, c.Master, c.Channels = id, &MasterLink{URL: u, Key: key, Name: name, RTSPPort: portRTSP}, []Channel{}
+		return nil
+	})
+	if err != nil {
+		fail(w, http.StatusInternalServerError, err)
+		return
+	}
+	s.cluster.setLink(linkState{State: "pending", Code: pairCode(id, key)})
+	s.manager.apply()
+	reply(w, true)
+}
+
+func (s *Server) disconnectMaster(w http.ResponseWriter, r *http.Request) {
+	cfg := s.store.get()
+	if cfg.Master != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		if res, err := s.cluster.post(ctx, cfg, "/api/edge/leave", map[string]any{}); err == nil {
+			res.Body.Close()
+		}
+		cancel()
+	}
+	err := s.store.update(func(c *Config) error {
+		c.Master, c.Channels = nil, []Channel{}
+		return nil
+	})
+	if err != nil {
+		fail(w, http.StatusInternalServerError, err)
+		return
+	}
+	s.cluster.setLink(linkState{})
+	s.manager.apply()
+	reply(w, true)
+}
+
+// becomeMaster turns an edge that is not connected into a master.
+func (s *Server) becomeMaster(w http.ResponseWriter, r *http.Request) {
+	s.finish(w, s.store.update(func(c *Config) error {
+		if c.Role != "edge" || c.Master != nil {
+			return errors.New("disconnect from the master first")
+		}
+		c.Role, c.Channels = "master", []Channel{}
+		return nil
+	}))
+}
+
+// ---- relay on the edge ----
+
+func (m *Manager) applyRelay(cfg Config, c Channel) {
+	r := m.channels[c.ID]
+	if r == nil {
+		r = &running{pushes: map[string]*proc{}}
+		m.channels[c.ID] = r
+	}
+	u, _ := url.Parse(cfg.Master.URL)
+	src := (&url.URL{Scheme: "rtsp", User: url.UserPassword("edge-"+cfg.EdgeID, cfg.Master.Key),
+		Host: net.JoinHostPort(u.Hostname(), strconv.Itoa(cfg.Master.RTSPPort)), Path: "/" + mainPath(c.ID)}).String()
+	key := fmt.Sprint("relay|", src, "|", c.Outputs.WebRTC)
+	if r.ingest != nil && r.ingest.key == key {
+		return
+	}
+	if r.ingest != nil {
+		r.ingest.stop()
+	}
+	if r.rtc != nil {
+		r.rtc.stop()
+		r.rtc = nil
+	}
+	for id, p := range r.pushes {
+		p.stop()
+		delete(r.pushes, id)
+	}
+	r.mu.Lock()
+	r.info, r.problem, r.converted = nil, "", false
+	r.mu.Unlock()
+	r.ingest = startProc(m.ctx, m.relaySpec(key, src, c, r, cfg.Master.Key))
+}
+
+// relaySpec fetches a channel once from the master and offers it here with
+// AAC sound for HLS, RTMP and SRT and with Opus sound for WebRTC.
+func (m *Manager) relaySpec(key, src string, c Channel, r *running, secret string) procSpec {
+	args := []string{"-v", "error", "-nostdin", "-progress", "pipe:1", "-fflags", "nobuffer",
+		"-analyzeduration", "1000000", "-rtsp_transport", "tcp", "-timeout", "8000000", "-i", src,
+		// Copying AAC from RTSP to RTSP stalls FFmpeg after a few seconds, so the sound is encoded again.
+		"-map", "0", "-c:v", "copy", "-c:a", "aac", "-b:a", "160k",
+		"-f", "rtsp", "-rtsp_transport", "tcp", m.engine.internalURL(mainPath(c.ID))}
+	if c.Outputs.WebRTC {
+		args = append(args, "-map", "0", "-c:v", "copy", "-c:a", "libopus", "-b:a", "128k",
+			"-f", "rtsp", "-rtsp_transport", "tcp", m.engine.internalURL(rtcPath(c.ID)))
+	}
+	return procSpec{
+		key:     key,
+		label:   c.ID + " relay",
+		command: func(context.Context) (string, []string, error) { return *ffmpegPath, args, nil },
+		onStdout: func(rd io.Reader) {
+			watchProgress(rd, 15*time.Second, func() {
+				r.mu.Lock()
+				r.live = true
+				r.mu.Unlock()
+			})
+		},
+		onExit: func() {
+			r.mu.Lock()
+			r.live = false
+			r.mu.Unlock()
+		},
+		redact: func(s string) string { return m.engine.redact(strings.ReplaceAll(s, secret, "***")) },
+	}
+}

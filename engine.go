@@ -27,6 +27,7 @@ const (
 	engineRTSP   = "127.0.0.1:8554"
 	engineHLS    = "127.0.0.1:8888"
 	engineWebRTC = "127.0.0.1:8889"
+	portRTSP     = 8554 // reached from outside only by edges
 	portRTMP     = 1935
 	portSRT      = 8890
 	portWebRTC   = 8189
@@ -61,7 +62,7 @@ authHTTPAddress: http://%s/
 api: true
 apiAddress: %s
 rtsp: true
-rtspAddress: %s
+rtspAddress: :%d
 rtspTransports: [tcp]
 rtmp: true
 rtmpAddress: :%d
@@ -79,7 +80,7 @@ srtAddress: :%d
 moq: false
 paths:
   all_others:
-`, ln.Addr(), engineAPI, engineRTSP, portRTMP, engineHLS, engineWebRTC, portWebRTC, portWebRTC, portSRT)
+`, ln.Addr(), engineAPI, portRTSP, portRTMP, engineHLS, engineWebRTC, portWebRTC, portWebRTC, portSRT)
 	file := filepath.Join(e.dir, "mediamtx.yml")
 	if err := os.WriteFile(file, []byte(conf), 0o600); err != nil {
 		return nil, err
@@ -95,19 +96,31 @@ paths:
 
 // authorize answers MediaMTX for every viewer. It is what makes the output switches work.
 func (e *Engine) authorize(w http.ResponseWriter, r *http.Request) {
-	var q struct{ User, Password, Action, Path, Protocol string }
+	var q authRequest
 	if json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&q) != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	cfg := e.store.get()
-	if q.User == engineUser && subtle.ConstantTimeCompare([]byte(q.Password), []byte(cfg.EngineSecret)) == 1 {
-		return
+	if !mayUse(e.store.get(), q) {
+		w.WriteHeader(http.StatusUnauthorized)
 	}
-	if q.Action == "read" && allowed(cfg, q.Path, q.Protocol) {
-		return
+}
+
+type authRequest struct{ User, Password, IP, Action, Path, Protocol string }
+
+func mayUse(cfg Config, q authRequest) bool {
+	// The internal password never leaves this machine.
+	if q.User == engineUser {
+		ip := net.ParseIP(q.IP)
+		return ip != nil && ip.IsLoopback() && subtle.ConstantTimeCompare([]byte(q.Password), []byte(cfg.EngineSecret)) == 1
 	}
-	w.WriteHeader(http.StatusUnauthorized)
+	if q.Action != "read" {
+		return false
+	}
+	if q.Protocol == "rtsp" {
+		return edgeMayRead(cfg, q.User, q.Password, q.Path)
+	}
+	return allowed(cfg, q.Path, q.Protocol)
 }
 
 func allowed(cfg Config, path, protocol string) bool {
@@ -211,4 +224,22 @@ func (e *Engine) countViewers(ctx context.Context) map[string]map[string]int {
 		}
 	}
 	return res
+}
+
+// kickFrom ends what a removed edge is fetching from this master.
+func (e *Engine) kickFrom(ctx context.Context, ip string) {
+	var res struct {
+		Items []struct {
+			ID         string `json:"id"`
+			RemoteAddr string `json:"remoteAddr"`
+		} `json:"items"`
+	}
+	if ip == "" || e.call(ctx, "GET", "/rtspsessions/list?itemsPerPage=1000", &res) != nil {
+		return
+	}
+	for _, s := range res.Items {
+		if host, _, err := net.SplitHostPort(s.RemoteAddr); err == nil && host == ip {
+			e.call(ctx, "POST", "/rtspsessions/kick/"+s.ID, nil)
+		}
+	}
 }

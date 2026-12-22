@@ -6,7 +6,7 @@ const res = await fetch("/api/watch/" + encodeURIComponent(id));
 if (res.ok) {
   const channel = await res.json();
   document.title = channel.name;
-  play(screen, id, channel);
+  play(screen, id, channel, channel.servers);
 } else {
   screen.innerHTML = "<p>This channel is not available.</p>";
 }
