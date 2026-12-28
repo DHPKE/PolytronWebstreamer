@@ -1,0 +1,28 @@
+# Installed by install.sh as /etc/systemd/system/polytron-webstreamer.service.
+# Own options belong in a drop-in, which updates keep: systemctl edit polytron-webstreamer
+[Unit]
+Description=Polytron Webstreamer
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+# The user is in the groups render and video for the graphics chip.
+User=polytron
+Group=polytron
+StateDirectory=polytron-webstreamer
+StateDirectoryMode=0750
+WorkingDirectory=/var/lib/polytron-webstreamer
+ExecStart=/usr/local/bin/polytron-webstreamer -mediamtx /usr/local/bin/mediamtx -data /var/lib/polytron-webstreamer
+Restart=always
+RestartSec=3
+# The server stops its FFmpeg programs before the engine.
+KillMode=mixed
+TimeoutStopSec=20
+LimitNOFILE=65536
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

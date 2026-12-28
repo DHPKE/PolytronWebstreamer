@@ -1,0 +1,6 @@
+# Converts video on an Intel graphics chip. Only for machines that have /dev/dri:
+# docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build
+services:
+  streamserver:
+    devices:
+      - /dev/dri:/dev/dri

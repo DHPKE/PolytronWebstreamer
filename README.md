@@ -4,11 +4,50 @@ Receives TV channels from a Polytron headend over UDP multicast and offers them 
 
 ## Run it
 
-You need a Linux machine with Docker that is on the same network as the Polytron.
+You need a Linux machine that is on the same network as the Polytron. Install the server directly or with Docker, not both at once on one machine: they use the same ports.
+
+**Directly, as a system service** (Debian 13 or newer, also DietPi):
+
+```sh
+sudo apt install git
+git clone https://github.com/DHPKE/PolytronWebstreamer
+cd PolytronWebstreamer
+sudo sh install.sh
+```
+
+This installs FFmpeg, Go, MediaMTX and, for Intel or AMD graphics, the driver; then it builds the server and starts it, also after every reboot.
+
+- Update: `git pull && sudo sh install.sh`. The settings stay.
+- Log: `journalctl -u polytron-webstreamer -f`
+- Settings and data: `/var/lib/polytron-webstreamer`
+- Own start options: `sudo systemctl edit polytron-webstreamer`
+
+**With Docker** (with the Compose and Buildx plugins):
 
 ```sh
 docker compose up -d --build
 ```
+
+On a machine with an Intel graphics chip, let the container use it for video conversion:
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build
+```
+
+- Update: `git pull`, then the same command again.
+- Log: `docker compose logs -f`
+- Settings and data: the folder `data`
+
+To move from Docker to the system service with all settings, run in the project folder:
+
+```sh
+docker compose down
+sudo mkdir -p /var/lib/polytron-webstreamer
+sudo cp -a data/. /var/lib/polytron-webstreamer/
+sudo sh install.sh
+```
+
+### First start
 
 Open `http://<address of the machine>:8080` (the administration; once the website is published it is at `/admin/`), choose **Master** and a password, press **Add channels** and enter an address such as `224.2.2.1:1234`, several ports such as `224.2.2.1:1234-1250`, or several addresses such as `239.1.1.1-20:1234`. To change the password later: **Settings → Change password** (on an edge: **Password**); it asks for the current one and signs out every other browser.
 
@@ -37,7 +76,7 @@ Every input is turned into one stream on the server, and every output is made fr
 
 Raw NDI pictures and everything browsers cannot play (MPEG-2, interlaced, VP8 from WebRTC) are converted to H.264; H.264 that browsers can play is passed through.
 
-**Graphics chips:** Settings › "Video conversion runs on" chooses the processor or a graphics chip: NVIDIA (NVENC), Intel Quick Sync, or Intel/AMD through VA-API (`/dev/dri/renderD128`). With a chip, the whole conversion stays on it: decoding, deinterlacing, scaling and encoding, and only the preview picture every 2 s comes back to the processor. At start the server tries this with a short H.264 and a short MPEG-2 test clip per chip and logs `GPU chains: …`; a format the chip cannot decode is decoded by the processor as before. On an Intel server install the VA-API driver (`intel-media-va-driver-non-free` on Debian/Ubuntu, or `intel-media-va-driver`) and give the server's user access to `/dev/dri` (group `render`). Encoders such as OBS should send H.264 without B-frames (and with a keyframe every 2 s) so that a channel with WebRTC can be passed through instead of converted.
+**Graphics chips:** Settings › "Video conversion runs on" chooses the processor or a graphics chip: NVIDIA (NVENC), Intel Quick Sync, or Intel/AMD through VA-API (`/dev/dri/renderD128`). With a chip, the whole conversion stays on it: decoding, deinterlacing, scaling and encoding, and only the preview picture every 2 s comes back to the processor. At start the server tries this with a short H.264 and a short MPEG-2 test clip per chip and logs `GPU chains: …`; a format the chip cannot decode is decoded by the processor as before. `install.sh` sets this up for Intel and AMD; with Docker use `docker-compose.gpu.yml` (Intel only). By hand: install the VA-API driver (`intel-media-va-driver-non-free` on Debian/Ubuntu, or `intel-media-va-driver`) and give the server's user access to `/dev/dri` (group `render`). Older Intel chips may offer only VA-API and not Quick Sync; the automatic choice then takes VA-API. Encoders such as OBS should send H.264 without B-frames (and with a keyframe every 2 s) so that a channel with WebRTC can be passed through instead of converted.
 
 ### Edge servers
 

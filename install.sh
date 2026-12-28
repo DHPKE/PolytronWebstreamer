@@ -1,0 +1,91 @@
+#!/bin/sh
+# Installs or updates the server without Docker, as a systemd service.
+# For Debian 13 or newer (also DietPi): sudo sh install.sh
+set -eu
+
+MEDIAMTX_VERSION=1.23.0
+NAME=polytron-webstreamer
+DATA=/var/lib/$NAME
+
+fail() { echo "install.sh: $*" >&2; exit 1; }
+step() { echo "== $*"; }
+
+[ "$(id -u)" = 0 ] || fail "run it as root: sudo sh install.sh"
+command -v apt-get >/dev/null || fail "this needs Debian or a system based on it; use Docker instead"
+[ -d /run/systemd/system ] || fail "this needs systemd; use Docker instead"
+cd "$(dirname "$0")"
+
+# SHA-256 of the release files, from checksums.sha256 of the MediaMTX release.
+case "$(dpkg --print-architecture)" in
+amd64) arch=amd64 sum=cd82c51ba450f2a495a54e3a2780c63cfe06fc2686ef453171b71759f1c30bbc ;;
+arm64) arch=arm64 sum=012019f4a4b63f3b6a0fded157ec849b0731e16a650e074ce0111f6769dbb8ef ;;
+armhf) arch=armv7 sum=99cae568e3ea2002e3d08b46d0bba3a055007643ad32eab8d91e4d1c697b4e2b ;;
+*) fail "no MediaMTX for $(dpkg --print-architecture)" ;;
+esac
+
+# Another copy, for example the one in Docker, would hold the ports.
+if ! systemctl is-active --quiet $NAME && ss -Hltn 'sport = :8080' | grep -q .; then
+	fail "port 8080 is in use; if the server runs in Docker, stop it first: docker compose down"
+fi
+
+available() { apt-cache policy "$1" | grep -q 'Candidate: [0-9]'; }
+
+step "Packages"
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+packages="ca-certificates curl ffmpeg golang-go"
+case "$(cat /sys/class/drm/renderD128/device/vendor 2>/dev/null || true)" in
+0x8086)
+	# Many Intel chips can only encode with the driver from Debian's "non-free" section.
+	if available intel-media-va-driver-non-free; then
+		packages="$packages intel-media-va-driver-non-free"
+	else
+		packages="$packages intel-media-va-driver"
+		echo "Intel graphics: add the section non-free to the apt sources and run this again if the server finds no hardware encoder."
+	fi ;;
+0x1002) packages="$packages mesa-va-drivers" ;;
+esac
+# shellcheck disable=SC2086 # one word per package
+apt-get install -y -qq --no-install-recommends $packages >/dev/null
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+if [ "$(/usr/local/bin/mediamtx --version 2>/dev/null || true)" != "v$MEDIAMTX_VERSION" ]; then
+	step "MediaMTX $MEDIAMTX_VERSION"
+	curl -fsSL -o "$tmp/mediamtx.tar.gz" \
+		"https://github.com/bluenviron/mediamtx/releases/download/v$MEDIAMTX_VERSION/mediamtx_v${MEDIAMTX_VERSION}_linux_$arch.tar.gz"
+	echo "$sum  $tmp/mediamtx.tar.gz" | sha256sum -c --quiet || fail "the MediaMTX download is damaged"
+	tar xzf "$tmp/mediamtx.tar.gz" -C "$tmp" mediamtx
+	install -m 755 "$tmp/mediamtx" /usr/local/bin/mediamtx
+fi
+
+step "Building the server"
+CGO_ENABLED=0 go build -buildvcs=false -trimpath -ldflags="-s -w" -o "$tmp/$NAME" . ||
+	fail "the build failed; it needs Go 1.24 or newer, this is $(go version)"
+
+step "Service"
+id polytron >/dev/null 2>&1 ||
+	useradd --system --user-group --home-dir $DATA --shell /usr/sbin/nologin polytron
+for group in render video; do
+	if getent group $group >/dev/null; then usermod -aG $group polytron; fi
+done
+install -d -m 750 $DATA
+chown -R polytron:polytron $DATA
+install -m 755 "$tmp/$NAME" /usr/local/bin/$NAME
+install -m 644 tools/$NAME.service /etc/systemd/system/$NAME.service
+systemctl daemon-reload
+systemctl enable --quiet $NAME
+systemctl restart $NAME
+
+# The start-up test of the graphics chip can take some seconds.
+for _ in $(seq 60); do
+	if curl -s -o /dev/null http://127.0.0.1:8080/; then
+		journalctl -u $NAME -o cat --no-pager _SYSTEMD_INVOCATION_ID="$(systemctl show -P InvocationID $NAME)" |
+			grep -E 'hardware encoders|GPU chain' || true
+		echo "Ready: http://$(hostname -I | cut -d' ' -f1):8080"
+		exit 0
+	fi
+	sleep 1
+done
+fail "the server does not answer; see: journalctl -u $NAME"

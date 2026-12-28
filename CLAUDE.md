@@ -25,7 +25,7 @@ A Linux server that reads UDP multicast video from Polytron modulators (they sen
 1. Master server and simple interface: **built, see below**
 2. Automatic master and edge setup: on first start choose Master or Edge. The edge finds the master on the network or takes a typed address, shows "Connect to master", and the master shows "Accept". Edges fetch each channel once and share it. Viewers are spread over the edges, with failover. **Built, see below**
 3. Website: player, several layouts and designs, visual page editor. **First version built, see below**
-4. One-command Linux installer, logins, monitoring, load test with 100 viewers
+4. One-command Linux installer (**built, see Installation below**), logins, monitoring, load test with 100 viewers
 
 ## How it works
 
@@ -94,6 +94,24 @@ A Linux server that reads UDP multicast video from Polytron modulators (they sen
 - SAP: the `Announcer` (started in `main.go`) announces each running sender every 5 seconds (faster than RFC 2974 suggests, so VLC lists a channel quickly; it stays under 4 kbit/s), announces changes at once, and sends deletions when a sender stops, AES67 is switched off or the server shuts down. The SDP version is a hash of its content, the session ID a hash of the channel ID. `a=x-plgroup` groups the channels by server name in VLC.
 - Edges never send multicast; their channel copies do not contain the multicast settings.
 
+### Installation (`install.sh`, `Dockerfile`, `docker-compose*.yml`)
+
+- **Both ways are kept** (owner, December 2026): a system service and Docker. The owner's server runs the service.
+- `install.sh` installs and updates; it can be run again at any time. It needs Debian 13 or newer because of Go 1.24, and installs the graphics driver by the vendor of `renderD128`. The unit is `tools/polytron-webstreamer.service`: user `polytron` (groups `render`, `video`), data in `/var/lib/polytron-webstreamer`, `KillMode=mixed` so that the server can stop its FFmpeg programs before the engine.
+- **A new MediaMTX version** must be changed in `install.sh` (version and the three checksums, from `checksums.sha256` of the release) and in the `Dockerfile`.
+- Docker: the image contains the Intel driver (x86 only, no AMD driver). `/dev/dri` is in `docker-compose.gpu.yml`, because Docker refuses to start a container whose device does not exist.
+- `ProtectHome=true` in the unit hides `/home`: an NDI runtime must be installed to `/usr/local/lib`, as the README describes, not used from a home folder.
+
+## Tested on a real Intel server (December 2026)
+
+DietPi (Debian 13), Intel i3-7100U with HD Graphics 620 (Kaby Lake), FFmpeg 7.1.6, `intel-media-va-driver-non-free` 25.2.3.
+
+- `install.sh` as a first installation (service, user and programs removed before; the Debian packages were already there) and as an update: the data stays. It refuses to run when port 8080 is in use.
+- The start-up test finds `vaapi` with the whole GPU chain for H.264 and MPEG-2. Quick Sync (`intel`) does not work on this chip, so the automatic choice takes VA-API.
+- 10 s of 1080i test picture, converted with the arguments of `videoArgs`: 0.7 s of processor time on the GPU against 11 s (MPEG-2) and 12 s (H.264) with libx264. SSIM between both results 0.96, colours and picture correct.
+- Docker: the container built and ran without the GPU. In a separate container `h264_vaapi` encoded a test picture with Alpine's `intel-media-driver`. The present `Dockerfile` with the driver and `docker-compose.gpu.yml` have not been built or run.
+- Not tested: a channel from a Polytron, several channels at once on the GPU, Intel chips with Quick Sync, AMD, ARM, starting after a reboot.
+
 ## Tested with simulated channels in a cloud container
 
 - `docker compose --profile test up --build` with five test channels: MPEG-2 SD interlaced, H.264 1080 interlaced, H.264 720p and one stream with two MPEG-2 programs.
@@ -110,6 +128,14 @@ A Linux server that reads UDP multicast video from Polytron modulators (they sen
 - Editor: typing a title, choosing another layout, design and corner, and moving a channel down all showed in the preview before saving, while the video kept playing; Save stored them and the public page showed them.
 - Refused: SVG pictures, a colour that is not #rrggbb. `go test` covers the defaults, the order of channels and the checks of the website.
 - Not tested: Safari and iPhone, Firefox's fullscreen, a real logo, many channels on the website, and the load of still pictures (every visitor loads one per channel every 30 seconds from the master).
+
+## Browsers compared (December 2026)
+
+All screens (administration, dialogs, edge, website, player page; 1280 and 390 pixels wide) with made-up channels in Playwright's WebKit, Firefox and Chromium on Windows: the sizes of all elements were compared and the screenshots looked at.
+
+- Safari's engine needs: `appearance: none` on `select` with an own arrow (`--arrow`), a written-out width for `.preview` (it works out `aspect-ratio` without the negative margins), and `-webkit-` before `backdrop-filter` and `user-select`. Fields have 16 px text on iPhone and iPad, otherwise Safari zooms in.
+- A grid `gap` on `<details>` does not reach its content; use margins.
+- Not tested: Safari itself on a Mac, iPhone or iPad, the blur behind dialogs (only Chromium showed it), playing video.
 
 ## NDI tested in WSL (NDI SDK 6.4.0.2 for Linux)
 
@@ -183,12 +209,11 @@ Measured per role over 30 s (shares of one core; RAM as RSS), before and after t
 ## Not tested or not finished
 
 - Never run against a real Polytron or a real network with several ports.
-- Hardware conversion: NVIDIA worked in WSL (see above and "Load"). The Intel and VA-API GPU chains are built to FFmpeg's documentation and unit-tested, but never run: VA-API through Mesa's D3D12 driver does not start in this WSL ("failed to retrieve device information"), although the laptop has an Intel Arc Pro 140T. Test on a real Intel server; the start-up test logs whether each chain works. The Docker container has no NVIDIA support.
+- Hardware conversion: NVIDIA worked in WSL (see above and "Load"), VA-API on a real Intel server (see above). The Quick Sync chain (`intel`) is built to FFmpeg's documentation and unit-tested, but never run; it needs a newer Intel chip. VA-API through Mesa's D3D12 driver does not start in WSL ("failed to retrieve device information"). The Docker container has no NVIDIA or AMD support.
 - WebRTC across the internet is untested; viewers behind strict firewalls may need a TURN server (`webrtcICEServers2`), for which there is no setting.
 - HTTPS certificates are uploaded by hand; there is no automatic Let's Encrypt (the standard library has none).
 - Pairing is safe only on a trusted network (see Pairing above).
 - If port 8443 is taken, the server runs without HTTPS and logs it; edges then connect over plain HTTP.
-- Tested natively in WSL only; the `docker compose` setup was not run, because Docker is not installed there.
 - Everyone who knows a channel's address can watch it. There are no viewer logins.
 - Edges: never on real machines, only namespaces on one machine. 
 - Edges: a page on HTTPS only uses edges with an `https://` address for viewers and a certificate of their own.
@@ -200,7 +225,7 @@ Measured per role over 30 s (shares of one core; RAM as RSS), before and after t
 ## Next steps
 
 1. Try it with one real Polytron channel and compare the picture, sound and format shown.
-2. Test hardware conversion on the real server.
+2. Build and run the Docker setup with `docker-compose.gpu.yml` once, and measure several channels at once on the GPU.
 3. Test edges with real machines: two or three edges, viewers on the internet with HTTPS and the public address, and an edge behind a router.
 4. Try multicast with a real decoder, and AES67 with a real device on PTP (linuxptp on the server). NMOS IS-04/05 if the receivers need it.
 5. Website: try it with the real logo and channels; maybe more layouts, fonts, a schedule, and the corner bug burned into the stream for RTMP/SRT/multicast if needed.
