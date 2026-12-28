@@ -16,7 +16,7 @@
 html, body { margin: 0; min-height: 100%; background: var(--bg); color: var(--text); }
 body { display: flex; flex-direction: column; min-height: 100dvh; }
 h1, h2, p { margin: 0; }
-button { font: inherit; color: inherit; }
+button { margin: 0; font: inherit; color: inherit; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .wrap { width: 100%; max-width: 1320px; margin: 0 auto; padding: 0 24px; }
 
@@ -27,7 +27,7 @@ button { font: inherit; color: inherit; }
 .heading { display: grid; gap: 2px; min-width: 0; }
 h1 { font-size: 22px; font-weight: 700; letter-spacing: -.015em; }
 #intro { color: var(--muted); font-size: 14px; white-space: pre-line; }
-main { flex: 1; padding-block: 24px 40px; }
+main.wrap { flex: 1; padding-block: 24px 40px; }
 footer p { padding: 20px 0 32px; border-top: 1px solid var(--line); color: var(--muted); font-size: 13px; white-space: pre-line; }
 
 /* the player */
@@ -36,7 +36,7 @@ footer p { padding: 20px 0 32px; border-top: 1px solid var(--line); color: var(-
 .now { display: grid; gap: 4px; }
 .now h2 { display: flex; align-items: center; gap: 10px; font-size: 22px; font-weight: 700; letter-spacing: -.01em; }
 .now p { color: var(--muted); }
-.live { display: inline-flex; align-items: center; gap: 6px; padding: 1px 9px; border-radius: 999px; background: color-mix(in srgb, var(--live) 16%, transparent); color: var(--live); font-size: 12px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; }
+.live { display: inline-flex; align-items: center; gap: 6px; padding: 1px 9px; border-radius: 999px; background: rgba(255, 59, 48, .16); color: var(--live); font-size: 12px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; }
 .live::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; animation: pulse 2s infinite; }
 @keyframes pulse { 50% { opacity: .35; } }
 @media (prefers-reduced-motion: reduce) { .live::before { animation: none; } }
@@ -48,7 +48,7 @@ footer p { padding: 20px 0 32px; border-top: 1px solid var(--line); color: var(-
 .thumb img { display: block; width: 100%; height: 100%; object-fit: cover; }
 .card:hover .thumb { transform: translateY(-2px); }
 .card[aria-current] .thumb { outline-color: var(--accent); }
-.tag { position: absolute; left: 8px; top: 8px; display: inline-flex; align-items: center; gap: 5px; padding: 1px 8px; border-radius: 999px; background: rgba(0, 0, 0, .6); color: #c7ccd1; font-size: 11px; font-weight: 600; backdrop-filter: blur(6px); }
+.tag { position: absolute; left: 8px; top: 8px; display: inline-flex; align-items: center; gap: 5px; padding: 1px 8px; border-radius: 999px; background: rgba(0, 0, 0, .6); color: #c7ccd1; font-size: 11px; font-weight: 600; -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); }
 .tag::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: #8e8e93; }
 .tag.live { color: #fff; } .tag.live::before { background: var(--live); }
 .meta { display: grid; gap: 2px; min-width: 0; }
@@ -78,7 +78,7 @@ footer p { padding: 20px 0 32px; border-top: 1px solid var(--line); color: var(-
 /* TV wall: all channels as a grid, the player opens on top */
 [data-layout=wall] .channels { grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr)); gap: 22px; }
 #viewer { width: min(1200px, calc(100vw - 32px), calc((100dvh - 150px) * 16 / 9)); max-height: calc(100dvh - 32px); overflow: hidden; padding: 0; border: 1px solid var(--line); border-radius: 16px; background: var(--panel); color: var(--text); box-shadow: 0 30px 80px rgba(0, 0, 0, .5); }
-#viewer::backdrop { background: rgba(0, 0, 0, .7); backdrop-filter: blur(4px); }
+#viewer::backdrop { background: rgba(0, 0, 0, .7); -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px); }
 .viewer-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 16px; }
 .viewer-head h2 { font-size: 18px; }
 .close { width: 32px; height: 32px; border: 0; border-radius: 50%; background: var(--line); cursor: pointer; }
