@@ -118,7 +118,7 @@ Edges and master talk over HTTPS and RTSPS with their own certificates, so the c
 
   ```sh
   # Download the NDI SDK for Linux from ndi.video, run Install_NDI_SDK_v6_Linux.sh and accept the license.
-  sudo apt install build-essential
+  sudo apt install build-essential avahi-daemon libavahi-client3   # the NDI library finds sources with Avahi
   make -C tools/ndi-bridge NDI_SDK="$HOME/NDI SDK for Linux"
   sudo install tools/ndi-bridge/ndi-bridge /usr/local/bin/
   sudo install "$HOME/NDI SDK for Linux/lib/x86_64-linux-gnu/libndi.so.6" /usr/local/lib/ && sudo ldconfig
