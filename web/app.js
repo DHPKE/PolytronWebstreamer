@@ -64,6 +64,7 @@ function showApp() {
 
 // ---- channel tiles ----
 const formats = [["hls", "HLS"], ["webrtc", "WebRTC"], ["rtmp", "RTMP"], ["srt", "SRT"], ["rtsp", "RTSP"]];
+const rawFormats = [["ndi", "NDI"], ["omt", "OMT"]];
 const codecNames = {mpeg2video: "MPEG-2", h264: "H.264", hevc: "H.265", rawvideo: "NDI"};
 const tiles = new Map();
 
@@ -125,12 +126,19 @@ function makeTile(id) {
     switches[key] = {box, count};
     row.append(el("label", {className: "switch"}, box, label, count));
   }
-  // NDI works when the ndi-bridge helper and the NDI runtime are installed.
-  const ndi = el("input", {type: "checkbox"});
-  ndi.onchange = () => setOutput(id, "ndi", ndi);
-  const ndiCount = el("span", {className: "count"});
-  const ndiLabel = el("label", {className: "switch"}, ndi, "NDI", ndiCount);
-  row.append(ndiLabel);
+  // NDI and OMT work when their helpers are installed.
+  const raw = {};
+  for (const [key, name] of rawFormats) {
+    const box = el("input", {type: "checkbox"}), count = el("span", {className: "count"});
+    box.onchange = () => setOutput(id, key, box);
+    raw[key] = {box, count, label: el("label", {className: "switch"}, box, name, count)};
+    row.append(raw[key].label);
+  }
+  // TR-10 appears once it is switched on in Settings.
+  const tr10 = el("input", {type: "checkbox"});
+  tr10.onchange = () => setTR10(id, tr10);
+  const tr10Label = el("label", {className: "switch"}, tr10, "TR-10");
+  row.append(tr10Label);
   // Multicast on the local network, for VLC, decoders and (optionally) AES67 audio devices.
   const mcast = {};
   for (const [key, label, title] of [["video", "Multicast", "MPEG-TS on the local network, announced with SAP"],
@@ -146,14 +154,15 @@ function makeTile(id) {
   const error = el("p", {className: "error", role: "alert"});
   const root = el("article", {className: "card tile"}, screen, name, source, info, row, error,
     el("div", {className: "actions"}, links, edit));
-  return {root, img, badge, screen, name, source, info, switches, mcast, ndi, ndiLabel, ndiCount, error, busy: 0, loaded: 0};
+  return {root, img, badge, screen, name, source, info, switches, mcast, raw, tr10, tr10Label, error, busy: 0, loaded: 0};
 }
 
 const stateNames = {live: "Live", starting: "Starting", nosignal: "No signal", off: "Off"};
 
 function inputLabel(c) {
   if (c.url.startsWith("push://")) return "An encoder sends to this channel";
-  if (c.url.startsWith("ndi://")) return "From NDI source " + c.url.slice(6);
+  if (/^(ndi|omt):/.test(c.url)) return `From ${c.url.slice(0, 3).toUpperCase()} source ${c.url.slice(6)}`;
+  if (c.url === "tr10://") return "From a TR-10 sender";
   return "From " + c.url + (c.program ? `, program ${c.program}` : "");
 }
 
@@ -173,8 +182,10 @@ function encoderLinks(c) {
   ];
 }
 
-function linkRow(label, url) {
-  const input = el("input", {value: url, readOnly: true, onfocus: e => e.target.select()});
+const linkRow = (label, url) => copyRow(label, url, el("input", {value: url, readOnly: true, onfocus: e => e.target.select()}));
+const textRow = (label, text) => copyRow(label, text, el("textarea", {value: text, readOnly: true, rows: 3, className: "mono", spellcheck: false, onfocus: e => e.target.select()}));
+
+function copyRow(label, url, input) {
   const copy = el("button", {type: "button", textContent: "Copy", onclick: async () => {
     input.select();
     // The clipboard API only exists on https pages.
@@ -197,6 +208,8 @@ function updateTile(t, c, s) {
     if (Date.now() - t.loaded > 1900) { t.loaded = Date.now(); t.img.src = `/api/channels/${encodeURIComponent(c.id)}/preview.jpg?t=${t.loaded}`; }
   } else t.img.hidden = true;
   let info = describe(s?.input);
+  if (c.url === "tr10://") info = info.replace(/^NDI/, "TR-10");
+  if (c.url.startsWith("omt://")) info = info.replace(/^NDI/, "OMT");
   if (info && s.converted) info += ", converted for browsers";
   if (st === "nosignal" || (st !== "live" && s?.problem)) info = sentence(s.problem);
   t.info.textContent = info || (st === "off" ? "Switched off" : "Reading the stream");
@@ -206,13 +219,23 @@ function updateTile(t, c, s) {
   if (!t.busy) t.error.textContent = failing.length ? `Cannot send to ${failing.map(p => p.name || "a destination").join(", ")}. Open Edit for details.`
     : mcastProblems.length ? `Cannot send ${mcastProblems.join(" ")}` : "";
   t.mcast.audio.label.hidden = !state.settings.aes67;
-  const ndiReady = !!state.machine.ndi;
-  t.ndi.disabled = !ndiReady && !c.outputs.ndi;
-  t.ndiLabel.classList.toggle("off", !ndiReady);
-  t.ndiLabel.title = ndiReady ? `NDI ${state.machine.ndi}` : state.machine.ndiProblem || "NDI is not installed";
-  if (!t.busy) t.ndi.checked = c.outputs.ndi;
-  t.ndiCount.textContent = s?.viewers?.ndi || "";
-  if (!t.busy && !t.error.textContent && s?.ndi && !["running", "waiting"].includes(s.ndi)) t.error.textContent = `Cannot send NDI: ${sentence(s.ndi)}`;
+  for (const [key, name] of rawFormats) {
+    const {box, count, label} = t.raw[key], version = state.machine[key], problem = s?.[key];
+    box.disabled = !version && !c.outputs[key];
+    label.classList.toggle("off", !version);
+    label.title = version ? `${name} ${version.replace(name + " ", "")}` : state.machine[key + "Problem"] || `${name} is not installed`;
+    if (!t.busy) box.checked = c.outputs[key];
+    count.textContent = s?.viewers?.[key] || "";
+    if (!t.busy && !t.error.textContent && problem && !["running", "waiting"].includes(problem)) t.error.textContent = `Cannot send ${name}: ${sentence(problem)}`;
+  }
+  const sends = !!(c.tr10.video && !c.tr10.videoOff || c.tr10.audio && !c.tr10.audioOff), chosen = !!(c.tr10.video || c.tr10.audio);
+  t.tr10Label.hidden = !state.settings.tr10.enabled;
+  t.tr10.disabled = !state.machine.tr10 && !sends;
+  t.tr10Label.classList.toggle("off", !state.machine.tr10);
+  if (!t.busy) t.tr10.checked = sends;
+  t.tr10Label.title = !state.machine.tr10 ? state.machine.tr10Problem : !sends && chosen ? "Switched off by an NMOS controller"
+    : `${{...tr10Kinds, raw: "Uncompressed"}[c.tr10.video] ?? "Sound only"}${s?.tr10Kbit && c.tr10.video ? `, ${Math.round(s.tr10Kbit / 1000)} Mbit/s` : ""}`;
+  if (!t.busy && !t.error.textContent && s?.tr10 && !["running", "waiting"].includes(s.tr10)) t.error.textContent = `Cannot send TR-10: ${sentence(s.tr10)}`;
   if (!t.busy) for (const k of ["video", "audio"]) t.mcast[k].box.checked = c.multicast[k];
   for (const [key] of formats) {
     if (!t.busy) t.switches[key].box.checked = c.outputs[key];
@@ -232,6 +255,23 @@ async function setOutput(id, key, box) {
   } catch (e) {
     c.outputs[key] = !box.checked;
     box.checked = !box.checked;
+    t.error.textContent = sentence(e.message);
+  }
+  t.busy--;
+}
+
+// The switch on the tile sends picture and sound; which kind of picture is chosen in Edit.
+async function setTR10(id, box) {
+  const t = tiles.get(id), c = state.channels.find(c => c.id === id), on = box.checked;
+  const stream = !on ? {video: "", audio: false} : c.tr10.video || c.tr10.audio ? {} // a controller had switched it off
+    : {video: state.machine.tr10JXS ? "jxs" : "raw", audio: true};
+  t.busy++;
+  try {
+    await api("PUT", `/channels/${encodeURIComponent(id)}`, {tr10: {...stream, videoOff: false, audioOff: false}});
+    Object.assign(c.tr10, stream, {videoOff: false, audioOff: false});
+    t.error.textContent = "";
+  } catch (e) {
+    box.checked = !on;
     t.error.textContent = sentence(e.message);
   }
   t.busy--;
@@ -278,6 +318,15 @@ function openLinks(id) {
     [c.multicast.video && c.multicast.group, "Multicast (VLC, decoders)", `${c.multicast.plain ? "udp" : "rtp"}://@${c.multicast.group}`],
     [state.settings.aes67 && c.multicast.audio && c.multicast.audioGroup, "AES67 (L24, 48 kHz, stereo)", c.multicast.audioGroup],
   ].filter(r => r[0]);
+  const tr10 = state.settings.tr10.enabled && (c.tr10.video || c.tr10.audio);
+  if (tr10) {
+    if (c.tr10.video) rows.push([true, `TR-10 picture (${tr10Kinds[c.tr10.video]})`, c.tr10.videoGroup]);
+    if (c.tr10.audio) rows.push([true, "TR-10 sound (L24, 48 kHz, stereo)", c.tr10.audioGroup]);
+    api("GET", `/channels/${encodeURIComponent(id)}/tr10`).then(sdp => {
+      for (const [k, label] of [["video", "TR-10 picture, SDP"], ["audio", "TR-10 sound, SDP"]]) if (sdp[k]) $("#link-list").append(textRow(label, sdp[k]));
+    }).catch(() => {});
+  }
+  $("#links-tr10").hidden = !tr10;
   if (c.url.startsWith("push://")) rows.push(...encoderLinks(c).map(([label, url]) => [true, "Encoder sends to: " + label, url]));
   $("#links-sap").hidden = !c.multicast.video && !(state.settings.aes67 && c.multicast.audio);
   $("#links-edges").hidden = !state.edges?.length;
@@ -305,13 +354,13 @@ function openChannel(id) {
   const c = state.channels.find(c => c.id === id), d = $("#channel"), form = d.querySelector("form"), f = form.elements;
   f.name.value = c.name;
   f.enabled.checked = c.enabled;
-  // The input as type, address and port; NDI as a source name; anything else as a whole address.
+  // The input as type, address and port; NDI and OMT as a source name; anything else as a whole address.
   const m = /^(udp|rtp):\/\/([^:/]+):(\d+)$/.exec(c.url);
   const pushed = c.url.startsWith("push://");
-  f.inType.value = m ? m[1] : c.url.startsWith("ndi://") ? "ndi" : pushed ? "push" : "other";
+  f.inType.value = m ? m[1] : /^(ndi|omt):/.test(c.url) ? c.url.slice(0, 3) : c.url === "tr10://" ? "tr10" : pushed ? "push" : "other";
   f.inHost.value = m ? m[2] : "";
   f.inPort.value = m ? m[3] : "";
-  f.inNDI.value = c.url.startsWith("ndi://") ? c.url.slice(6) : "";
+  f.inSource.value = /^(ndi|omt):/.test(c.url) ? c.url.slice(6) : "";
   f.inURL.value = f.inType.value === "other" ? c.url : "";
   let newKey = false;
   const showPush = () => {
@@ -325,13 +374,18 @@ function openChannel(id) {
     udp: "The multicast address and port the Polytron sends this stream to. UDP is plain MPEG-TS over UDP, as most modulators send it.",
     rtp: "The multicast address and port of an MPEG-TS stream over RTP.",
     ndi: "An NDI source on the local network, written as MACHINE (Name). Find lists the sources this server sees.",
+    omt: "An OMT (Open Media Transport) source on the local network, written as MACHINE (Name), or its address such as 10.1.1.5:6400. Find lists the sources this server sees.",
+    tr10: "JPEG XS, uncompressed, H.264 or H.265 pictures and PCM sound from a device that follows VSF TR-10 or SMPTE ST 2110. NMOS controllers can connect this channel too, once it is saved.",
     push: "Encoders such as OBS, vMix or a hardware encoder send to this server with RTMP, SRT, RTSP or WebRTC (WHIP). The stream key is the password: whoever has it can send to this channel.",
     other: "A stream this server fetches: srt://, rtmp://, rtsp:// or http(s):// (HLS).",
   };
   const showType = () => {
     const type = f.inType.value;
     d.querySelectorAll(".in-ip").forEach(e => e.hidden = type !== "udp" && type !== "rtp");
-    d.querySelectorAll(".in-ndi").forEach(e => e.hidden = type !== "ndi");
+    d.querySelectorAll(".in-source").forEach(e => e.hidden = type !== "ndi" && type !== "omt");
+    $("#in-source-name").textContent = `${type.toUpperCase()} source`;
+    $("#in-sources").replaceChildren();
+    d.querySelector(".in-tr10").hidden = type !== "tr10";
     d.querySelector(".in-push").hidden = type !== "push";
     d.querySelector(".in-other").hidden = type !== "other";
     $("#in-hint").textContent = hints[type];
@@ -339,16 +393,17 @@ function openChannel(id) {
   };
   f.inType.onchange = showType;
   showType();
-  $("#in-ndi-find").onclick = () => run(form, $("#in-ndi-find"), "Searching…", async () => {
-    const {sources} = await api("GET", "/ndi/sources");
-    $("#ndi-sources").replaceChildren(...sources.map(s => option(s, s)));
-    if (!sources.length) throw new Error("No NDI sources were found on the network.");
-    if (!f.inNDI.value) f.inNDI.value = sources[0];
-    f.inNDI.focus();
+  $("#in-source-find").onclick = () => run(form, $("#in-source-find"), "Searching…", async () => {
+    const type = f.inType.value, {sources} = await api("GET", `/${type}/sources`);
+    if (f.inType.value !== type) return;
+    $("#in-sources").replaceChildren(...sources.map(s => option(s, s)));
+    if (!sources.length) throw new Error(`No ${type.toUpperCase()} sources were found on the network.`);
+    if (!f.inSource.value) f.inSource.value = sources[0];
+    f.inSource.focus();
   });
-  const split = g => { const i = g.lastIndexOf(":"); return i < 0 ? ["", ""] : [g.slice(0, i), g.slice(i + 1)]; };
-  [f.mcHost.value, f.mcPort.value] = split(c.multicast.group);
-  [f.acHost.value, f.acPort.value] = split(c.multicast.audioGroup);
+  tr10Form(form, f, c);
+  [f.mcHost.value, f.mcPort.value] = splitGroup(c.multicast.group);
+  [f.acHost.value, f.acPort.value] = splitGroup(c.multicast.audioGroup);
   f.mcVideo.checked = c.multicast.video;
   f.mcFormat.value = c.multicast.plain ? "udp" : "rtp";
   f.mcAudio.checked = c.multicast.audio;
@@ -365,11 +420,12 @@ function openChannel(id) {
     run(form, form.querySelector(".primary"), "", async () => {
       await api("PUT", `/channels/${encodeURIComponent(id)}`, {
         name: f.name.value, enabled: f.enabled.checked, convert: f.convert.value,
-        url: {other: () => f.inURL.value, ndi: () => "ndi://" + f.inNDI.value.trim(), push: () => newKey ? "push://new" : pushed ? c.url : "push"}[f.inType.value]?.()
+        url: {other: () => f.inURL.value, ndi: () => "ndi://" + f.inSource.value.trim(), omt: () => "omt://" + f.inSource.value.trim(), tr10: () => "tr10://", push: () => newKey ? "push://new" : pushed ? c.url : "push"}[f.inType.value]?.()
           ?? `${f.inType.value}://${f.inHost.value.trim()}:${f.inPort.value.trim()}`,
         height: Number(f.height.value), pushes: [...$("#pushes").children].map(r => r.value()),
         multicast: Object.assign({video: f.mcVideo.checked, plain: f.mcFormat.value === "udp", group: group(f.mcHost, f.mcPort)},
           state.settings.aes67 ? {audio: f.mcAudio.checked, audioGroup: group(f.acHost, f.acPort)} : {}),
+        ...tr10Values(f, c),
       });
       d.close();
       refresh();
@@ -380,6 +436,74 @@ function openChannel(id) {
       run(form, $("#delete"), "", async () => { await api("DELETE", `/channels/${encodeURIComponent(id)}`); d.close(); refresh(); });
   };
   open(d);
+}
+
+// ---- TR-10 in the channel dialog ----
+const tr10Sizes = [["3840x2160", "2160p"], ["1920x1080", "1080p"], ["1280x720", "720p"]];
+const tr10Rates = [["60", "60"], ["60000/1001", "59.94"], ["50", "50"], ["30", "30"], ["30000/1001", "29.97"], ["25", "25"], ["24", "24"], ["24000/1001", "23.98"]];
+const tr10Kinds = {jxs: "JPEG XS", raw: "uncompressed", h264: "H.264", h265: "H.265"};
+const decimal = s => Number(s.trim().replace(",", "."));
+const splitGroup = g => { const i = g.lastIndexOf(":"); return i < 0 ? ["", ""] : [g.slice(0, i), g.slice(i + 1)]; };
+
+function tr10Form(form, f, c) {
+  const {settings, machine} = state, o = c.tr10, search = $("#tr10-search"), found = $("#tr10-found");
+  f.inType.querySelector("[value=tr10]").hidden = !settings.tr10.enabled && c.url !== "tr10://";
+  $("#channel-tr10").hidden = !settings.tr10.enabled;
+  f.trFormat.replaceChildren(option("", "Like the channel"), ...tr10Sizes.flatMap(([s, name]) => tr10Rates.map(([r, rate]) => option(`${s}@${r}`, `${name} ${rate}`))));
+  if (o.format && !f.trFormat.querySelector(`[value="${o.format}"]`)) f.trFormat.append(option(o.format, o.format));
+  f.trVideo.querySelector("[value=jxs]").disabled = !machine.tr10JXS;
+  f.trVideo.value = o.video;
+  f.trFormat.value = o.format;
+  if (![...f.trBPP.options].some(x => Number(x.value) === o.bpp)) f.trBPP.append(option(o.bpp, `${o.bpp} bit per pixel`));
+  f.trBPP.value = o.bpp === 4 ? 0 : o.bpp;
+  f.trMbit.value = o.mbit || "";
+  f.trAudio.checked = o.audio;
+  [f.trvHost.value, f.trvPort.value] = splitGroup(o.videoGroup);
+  [f.traHost.value, f.traPort.value] = splitGroup(o.audioGroup);
+  const need = () => {
+    const kind = f.trVideo.value, coded = kind === "h264" || kind === "h265";
+    f.trMbit.closest("label").hidden = !coded;
+    f.trBPP.closest("label").hidden = coded;
+    f.trBPP.disabled = kind !== "jxs";
+    const input = state.status[c.id]?.input;
+    const m = /^(\d+)x(\d+)@(\d+)(?:\/(\d+))?$/.exec(f.trFormat.value);
+    const pixels = m ? m[1] * m[2] * m[3] / (m[4] ?? 1) : input ? (input.height <= 720 ? 1280 * 720 : input.height > 1440 ? 3840 * 2160 : 1920 * 1080) * input.fps : 0;
+    const bits = {jxs: Number(f.trBPP.value) || 4, h264: 0.1, h265: 0.065}[kind] ?? 20;
+    const mbit = Math.ceil((coded && decimal(f.trMbit.value) || pixels * bits / 1e6) * 1.03);
+    $("#tr10-need").textContent = !f.trVideo.value ? "Send the channel to TR-10 receivers. Controllers find it over NMOS; for others the SDP is under Addresses."
+      : mbit ? `This picture needs about ${mbit} Mbit/s on the network.` : "The bit rate is known once the channel has a signal.";
+  };
+  f.trVideo.onchange = f.trFormat.onchange = f.trBPP.onchange = f.trMbit.oninput = need;
+  need();
+  // Input
+  f.trVideoSDP.value = c.tr10In.video.sdp;
+  f.trAudioSDP.value = c.tr10In.audio.sdp;
+  found.replaceChildren(option("", "Search first, or paste the SDP below"));
+  let senders = [];
+  search.onclick = () => run(form, search, "Searching…", async () => {
+    senders = await api("GET", "/tr10/senders");
+    if (!senders.length) throw new Error("No TR-10 or ST 2110 senders with NMOS were found on the network.");
+    found.replaceChildren(option("", "Choose a sender"), ...senders.map(s => option(s.id, `${s.device ? s.device + ": " : ""}${s.label} (${s.format || s.kind})${s.active ? "" : ", off"}`)));
+  });
+  found.onchange = () => {
+    const s = senders.find(s => s.id === found.value);
+    if (s) run(form, search, "Fetching…", async () => {
+      const {sdp} = await api("GET", `/tr10/senders/${encodeURIComponent(s.id)}`);
+      (s.kind === "audio" ? f.trAudioSDP : f.trVideoSDP).value = sdp;
+    });
+  };
+}
+
+function tr10Values(f, c) {
+  const v = {};
+  if (state.settings.tr10.enabled) v.tr10 = {video: f.trVideo.value, format: f.trFormat.value, bpp: Number(f.trBPP.value), mbit: decimal(f.trMbit.value) || 0, audio: f.trAudio.checked,
+    videoGroup: group(f.trvHost, f.trvPort), audioGroup: group(f.traHost, f.traPort),
+    // What a controller switched off stays off, unless it is chosen anew here.
+    videoOff: !!c.tr10.videoOff && f.trVideo.value === c.tr10.video, audioOff: !!c.tr10.audioOff && f.trAudio.checked && c.tr10.audio};
+  // A new description starts afresh; an unchanged one keeps what a controller set.
+  const lines = s => s.replaceAll("\r", "").trim(), take = (box, old) => lines(box.value) === lines(old.sdp) ? old : {sdp: box.value.trim(), group: "", source: "", sender: "", off: false};
+  if (f.inType.value === "tr10") v.tr10In = {video: take(f.trVideoSDP, c.tr10In.video), audio: take(f.trAudioSDP, c.tr10In.audio)};
+  return v;
 }
 
 $("#open-settings").onclick = () => {
@@ -399,8 +523,25 @@ $("#open-settings").onclick = () => {
   f.aes67.checked = settings.aes67;
   f.ptpClock.value = settings.ptpClock;
   f.ndiDiscovery.value = settings.ndiDiscovery ?? "";
+  f.omtDiscovery.value = settings.omtDiscovery ?? "";
   $("#ndi-settings-state").textContent = machine.ndi ? "" : `NDI cannot run on this server: ${machine.ndiProblem || "not installed"}.`;
   $("#ndi-settings-state").hidden = !!machine.ndi;
+  f.tr10.checked = settings.tr10.enabled;
+  f.tr10.disabled = !machine.tr10 && !settings.tr10.enabled;
+  f.tr10.parentElement.classList.toggle("off", !machine.tr10);
+  $("#tr10-settings-state").textContent = machine.tr10 ? machine.tr10JXS ? "" : "The helper on this server was built without JPEG XS: only uncompressed, H.264 and H.265 pictures and sound are possible."
+    : `TR-10 cannot run on this server: ${machine.tr10Problem || "not installed"}.`;
+  $("#tr10-settings-state").hidden = machine.tr10 && machine.tr10JXS;
+  f.tr10Browse.value = settings.tr10.browse;
+  f.tr10Registry.value = settings.tr10.registry;
+  f.tr10Port.value = settings.tr10.port || "";
+  f.tr10PTP.value = settings.tr10.ptpDomain;
+  $("#ptp-state").textContent = machine.ptp ? sentence(machine.ptp) : "";
+  const nmos = machine.nmos ?? {};
+  $("#nmos-state").textContent = !settings.tr10.enabled ? "" : nmos.problem ? `NMOS: ${sentence(nmos.problem)}` : nmos.url ? `NMOS: ${nmos.state || "starting"}. This server for controllers: ${nmos.url}` : "";
+  const showTR10 = () => { $("#tr10-settings").hidden = !f.tr10.checked; };
+  f.tr10.onchange = showTR10;
+  showTR10();
   const showPTP = () => { $("#aes67-settings").hidden = !f.aes67.checked; };
   f.aes67.onchange = showPTP;
   showPTP();
@@ -409,7 +550,8 @@ $("#open-settings").onclick = () => {
     run(form, form.querySelector(".primary"), "", async () => {
       await api("PUT", "/settings", {inputIP: f.inputIP.value, encoder: f.encoder.value, publicHost: f.publicHost.value,
         multicastIP: f.multicastIP.value, multicastTTL: Number(f.multicastTTL.value), aes67: f.aes67.checked, ptpClock: f.ptpClock.value,
-        ndiDiscovery: f.ndiDiscovery.value});
+        ndiDiscovery: f.ndiDiscovery.value, omtDiscovery: f.omtDiscovery.value,
+        tr10: {enabled: f.tr10.checked, port: Number(f.tr10Port.value) || 0, registry: f.tr10Registry.value, browse: f.tr10Browse.value, ptpDomain: f.tr10PTP.value.trim()}});
       d.close();
       refresh();
     });

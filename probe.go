@@ -30,11 +30,13 @@ type Program struct {
 	Interlaced bool    `json:"interlaced"`
 	BFrames    bool    `json:"bFrames"`
 	PixFmt     string  `json:"-"`
+	Colour     string  `json:"-"` // the matrix, as FFmpeg calls it; empty when the stream does not say
 	Audio      string  `json:"audio"`
 	Preview    string  `json:"preview,omitempty"`
 
 	videoIndex, audioIndex int
-	ndi                    bool // picture and sound come as two raw inputs from ndi-bridge
+	ndi                    bool // picture and sound come as two raw inputs from ndi-bridge, omt-bridge or tr10-bridge
+	split                  bool // H.264 or H.265 from tr10-bridge, with the sound in a second input
 }
 
 type probeStream struct {
@@ -44,6 +46,7 @@ type probeStream struct {
 	Width      int    `json:"width"`
 	Height     int    `json:"height"`
 	PixFmt     string `json:"pix_fmt"`
+	ColorSpace string `json:"color_space"`
 	FieldOrder string `json:"field_order"`
 	BFrames    int    `json:"has_b_frames"`
 	FrameRate  string `json:"avg_frame_rate"`
@@ -52,8 +55,14 @@ type probeStream struct {
 
 // inputArgs are the ffmpeg options that open an address reliably.
 func inputArgs(addr, inputIP string) []string {
+	if addr == tr10Scheme {
+		return []string{tr10Input}
+	}
 	if strings.HasPrefix(addr, ndiScheme) {
 		return []string{ndiInput} // ndi-bridge puts its inputs here
+	}
+	if strings.HasPrefix(addr, omtScheme) {
+		return []string{omtInput}
 	}
 	u, err := url.Parse(addr)
 	if err != nil {
@@ -89,6 +98,9 @@ func probe(ctx context.Context, addr, inputIP string) ([]Program, error) {
 	defer cancel()
 	if source, ok := strings.CutPrefix(addr, ndiScheme); ok {
 		return ndiProbe(ctx, source)
+	}
+	if source, ok := strings.CutPrefix(addr, omtScheme); ok {
+		return omtProbe(ctx, source)
 	}
 	args := []string{"-v", "error", "-of", "json", "-show_programs", "-show_streams",
 		"-analyzeduration", "4000000", "-probesize", "10000000"}
@@ -145,6 +157,9 @@ func describe(streams []probeStream) (Program, bool) {
 		case s.CodecType == "video" && g.videoIndex < 0:
 			g.videoIndex, g.Video, g.Width, g.Height, g.PixFmt = s.Index, s.CodecName, s.Width, s.Height, s.PixFmt
 			g.BFrames = s.BFrames > 0
+			if s.ColorSpace != "unknown" && s.ColorSpace != "reserved" {
+				g.Colour = s.ColorSpace
+			}
 			switch s.FieldOrder {
 			case "tt", "bb", "tb", "bt":
 				g.Interlaced = true
@@ -188,7 +203,10 @@ func snapshot(ctx context.Context, addr, inputIP string, p Program) string {
 	args := append([]string{"-v", "error", "-nostdin"}, inputArgs(addr, inputIP)...)
 	args = append(args, "-map", mapVideo(p), "-frames:v", "1", "-vf", "scale=320:180",
 		"-q:v", "6", "-f", "image2pipe", "-c:v", "mjpeg", "pipe:1")
-	path, args := ffmpegCommand(addr, false, args)
+	path, args, err := ffmpegCommand(ctx, addr, false, args)
+	if err != nil {
+		return ""
+	}
 	b, err := exec.CommandContext(ctx, path, args...).Output()
 	if err != nil || len(b) == 0 {
 		return ""
@@ -204,7 +222,7 @@ func mapVideo(p Program) string {
 }
 
 func mapAudio(p Program) string {
-	if p.ndi {
+	if p.ndi || p.split {
 		return "1:a:0"
 	}
 	if p.Number > 0 {
@@ -348,8 +366,8 @@ type Found struct {
 
 func scan(ctx context.Context, addrs []string, inputIP string) ([]Found, error) {
 	var alive []string
-	if len(addrs) == 1 || strings.HasPrefix(addrs[0], ndiScheme) {
-		// NDI sources that were listed are sending.
+	if len(addrs) == 1 || strings.HasPrefix(addrs[0], ndiScheme) || strings.HasPrefix(addrs[0], omtScheme) {
+		// NDI and OMT sources that were listed are sending.
 		alive = addrs
 	} else {
 		ok := make([]bool, len(addrs))

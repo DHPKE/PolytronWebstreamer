@@ -4,7 +4,7 @@ Repository: https://github.com/DHPKE/PolytronWebstreamer. How to run and develop
 
 ## Goal
 
-A Linux server that reads UDP multicast video from Polytron modulators (they send MPEG-2 and H.264) and outputs HLS, RTMP, WebRTC and SRT, with each format switchable, plus multicast with SAP, optional AES67 sound and optional NDI on the local network. It also provides a public website with several layouts and designs, customizable in a web interface, with embedded streams and a player. Edge servers spread the bandwidth over several machines.
+A Linux server that reads UDP multicast video from Polytron modulators (they send MPEG-2 and H.264) and outputs HLS, RTMP, WebRTC and SRT, with each format switchable, plus multicast with SAP, optional AES67 sound, NDI, OMT and TR-10 with NMOS on the local network. It also provides a public website with several layouts and designs, customizable in a web interface, with embedded streams and a player. Edge servers spread the bandwidth over several machines.
 
 - 40 to 100 viewers. Number of channels, and whether viewers are local or on the internet, are still unanswered.
 - The interface must be as simple and intuitive as possible, much easier than OvenMediaEngine.
@@ -17,7 +17,8 @@ A Linux server that reads UDP multicast video from Polytron modulators (they sen
 - **FFmpeg in front** receives multicast, converts MPEG-2 and interlaced video, and makes previews. Browsers cannot play those formats.
 - **Any input to any output** (owner, December 2026: "this application should take all formats and should playout to all formats, i.e. NDI > HLS, UDP > WebRTC"). Every input becomes `live/<id>`, every output reads `live/<id>`, so adding an input or output type makes all combinations work; tests cover each input once and each output once, plus the owner's two examples end to end.
 - **NDI as an optional helper** (owner, December 2026: "build both", after first choosing web only). The NDI SDK is proprietary, royalty-free, and must be downloaded by whoever builds it; FFmpeg no longer includes NDI. So NDI lives in a small C helper (`tools/ndi-bridge`) that loads `libndi.so.6` at run time: the Go server, the repository and the Docker image contain nothing from NDI, and without the helper or the runtime the switch is greyed out with the reason. Dicaffeine (dicaffeine.com) was checked as a ready-made bridge and does not fit: closed GUI, no input from SRT, RTSP, HLS or UDP, no API. License points: SDK kept current, trademark notice, only files the SDK documentation lists may be passed on, and a fixed-purpose appliance or locked/embedded Linux needs a commercial NDI license.
-- **Multicast with SAP, AES67 optional** (owner): channels can go out as MPEG-TS over RTP multicast for VLC and decoders, announced with SAP. AES67 sound is a separate switch that only appears after it is switched on in Settings, because it needs a PTP network. NMOS IS-04/05 would be good to have and is not built; the SAP SDPs could serve as IS-05 transport files.
+- **Multicast with SAP, AES67 optional** (owner): channels can go out as MPEG-TS over RTP multicast for VLC and decoders, announced with SAP. AES67 sound is a separate switch that only appears after it is switched on in Settings, because it needs a PTP network. It is separate from the sound of TR-10, which has NMOS.
+- **TR-10 with NMOS, and OMT** (owner, December 2026: "send receive and mainly cross convert from all formats and protocols … into JPEG-XS and all IPMX standards according to the IPMX Specs. Of Course NMOS must be included"). Built as two more inputs and outputs of the same any-to-any design. **Naming rule:** only certified products may carry the name IPMX, so names, interface, logs and settings say "TR-10"; the token `IPMX` appears only where the SDP requires it.
 - **Go with the standard library only, plain HTML/JS without a build step.** `web/hls.min.js` is hls.js 1.7.5 light.
 
 ## Plan
@@ -124,6 +125,51 @@ The owner wants the server to run for years without reboots or maintenance, with
 - **A new MediaMTX version** must be changed in `install.sh` (version and the three checksums, from `checksums.sha256` of the release) and in the `Dockerfile`.
 - Docker: the image contains the Intel driver (x86 only, no AMD driver). `/dev/dri` is in `docker-compose.gpu.yml`, because Docker refuses to start a container whose device does not exist.
 - `ProtectHome=true` in the unit hides `/home`: an NDI runtime must be installed to `/usr/local/lib`, as the README describes, not used from a home folder.
+
+### TR-10 (`tr10.go`, `tr10_coded.go`, `sdp.go`, `tools/tr10-bridge`)
+
+- **Split:** Go decides what is sent and received, writes and reads the SDPs and runs the helper; the helper (C, one per stream) does packets, clock, RTCP info blocks and JPEG XS (SVT-JPEG-XS). `tr10-bridge check` prints its version, which must be the one `detectTR10` asks for. The specifications are the VSF TR-10 parts; TR-10-7 (H.264/H.265 in general) and 15-2/15-3 were drafts when this was written, so check them again.
+- **Direct path:** a TR-10 sender reads the channel's input itself where a second reader costs the source nothing (`tr10Direct`), because `live/<id>` has been through H.264 with 8 bit 4:2:0. After three early failures it takes the finished stream.
+- **H.264 and H.265:** the first FFmpeg gives raw pictures, the helper paces them to the clock and hands them to a second FFmpeg (`tr10Encoder`), which answers in FLV (IVF cannot carry H.264). VBR with an average of 80 % of the maximum: with a constant rate the encoder stays behind for good after a large key picture. Receiving makes a small MPEG-TS with the RTP times, so H.264 can be passed through.
+- **Colours:** raw pictures do not carry them, so the encoder's filter starts with `setparams`. Without it FFmpeg takes them for SD, converts every picture (brightness 81 became 69) and needs six times the processor time. HD input that says nothing is taken for BT.709 (`in_color_matrix`).
+- **Silence arrives in lumps:** MPEG-TS packs up to 360 ms of nearly silent AAC into one block and holds the pictures back meanwhile. That is why the sender's buffer has 48 pictures.
+- **Pace of the sender:** `send_picture` measures what a packet usually costs on the machine. A fixed 4 µs was too little for the owner's i3: the packets fell behind with every picture and ticks went without one. `arrived()` counts in that `choose()` may take a picture 3/4 of a period early, and the reserve grows faster when it is nearly used up. Before, 123 of 2,100 pictures were repeated and as many left out, without any packet lost; `late`, `repeated` and `dropped` in the helper's `stats` show it.
+- **Activating again:** IS-05 demands that an activation is applied also when nothing changed. `tr10Again` restarts the helper then, unless it started less than 3 s ago (controllers activate picture and sound one after the other).
+- **Description versions:** an SDP gets a new version only when its text changes; receivers reconnect on a new version.
+- **`NMOS` (`nmos*.go`, `tr10_nmos.go`, `mdns.go`):** IS-04 v1.3 registered and peer-to-peer, IS-05 v1.1, IS-11 v1.0, BCP-002-01/02, 004-01/02, 006-01/02/03. No IS-08, IS-10, BCP-008; no sign-in, so port 8060 belongs on the media network only. Requests are read before `n.mu` is taken and answers written afterwards (`heldAnswer`), so a silent client holds up nobody.
+- **Picture and sound with clocks of their own** (two devices without PTP, or sender reports from only one): when the sound belongs more than 2 s away from the arriving picture for 3 s, the helper places it by its arrival, with silence until then. Smaller differences are taken as meant. Tested with 0, ±1, ±5 and ±1000 s. FFmpeg would otherwise wait for sound for ever.
+- **Watched by the helper:** no new picture from the source for 15 s, and an encoder that gives nothing for 15 s; it ends and the server starts it again.
+- **PTP (`ptp.go`, `tools/ptp`):** `ptp4l` needs root, so it is a service of its own. The server writes `data/ptp-port` ("eth0 127"); `ptp.sh` checks that request (a port with a clock, a domain up to 127) and runs `ptp4l` with `clientOnly`. The server asks its read-only socket with `pmc`, and only a port in state SLAVE within 100 µs counts. The server may not write to `/run/polytron-ptp`: root writes there, and a link put there would let a compromised server overwrite any file. `pmc` gets its answers in the server's own runtime directory. Then the helper reads the port's clock (`--phc`), and SDP and NMOS name the grandmaster. Everything else runs on the machine's clock with `localmac`, which TR-10-1 allows.
+- **Not built:** HDCP, PEP (encryption), FEC, ST 2022-7, USB, InfoFrame, AES3. `hevc_vaapi` writes no HRD data.
+
+### OMT (`omt.go`, `tools/omt-bridge`)
+
+- An own implementation of the protocol, with libvmx for the pictures; the server finds and announces sources with mDNS itself. Works like the NDI sender, also on demand. `rawSender` in `ndi.go` is shared by both. `omt_discovery.go` is the client of OMT's discovery server (Settings › OMT); as in the original library it replaces mDNS. Its texts go out without a final NUL. Tested with the original server program: found by a second client, moved to another port, taken back, and gone when the connection ends (`OMT_DISCOVERY=host:port go test -run TestOMTDiscoveryServer`).
+
+### FFmpeg findings that apply to every input and output
+
+- **Scheduler:** FFmpeg 7 holds back an input whose output is more than 100 ms ahead of the slowest one, here the preview with a picture every 2 seconds. Inputs with picture and sound in separate pipes came in bursts of up to 1.9 s. Cure: two outputs to `-f null` with `setpts=PTS-60/TB`, and `-threads 1` for the preview. **Not when the picture is passed through** (H.264 over TR-10): only key pictures are decoded then, so such an output moves once a second and holds up the sound. The engine got a second at once, dropped packets for readers ("reader is too slow") and pictures broke. There the preview is moved a day ahead instead (`setpts=PTS+86400/TB`): longest wait 95 ms instead of 961 ms.
+- **RTMP to the engine** needs `-flush_packets 1`.
+- **`scale_vaapi` hands on the decoder's own picture when nothing changes**, and fetching a damaged one ends FFmpeg (3 of 600 pictures came through). `vaapiCopy` (`out_range=tv`) makes it write a new one (all 600). This fix alone was installed on the owner's server on 29 December 2026.
+
+### Installing the helpers
+
+- `tools/helpers.sh` builds both with their libraries at fixed commits, on Debian and Alpine. `install.sh` runs it only when its `--stamp` changed, and goes on without them when the build fails. For a newer library change the commit there, and run the tests.
+
+## TR-10, NMOS and OMT tested (December 2026)
+
+- **On the owner's Intel server**, two servers in network namespaces connected over NMOS, 1080p50 with sound, next to the live channel: H.264 and H.265 live after 5 s; 75 s with every flash and beep, no packet lost, no picture missing or damaged at the second server, sound 0 to 30 ms before the picture (one value of +18 ms). Uncompressed 720p25 (477 Mbit/s) within 1 ms. JPEG XS (427 Mbit/s) sent to a plain receiver on the same machine: 1.8 million packets, none lost; with numbered pictures, 2 or 3 of about 2,000 were repeated and 1 or 2 left out after the first 5 s (H.264: 0 and 1). **Sending and receiving JPEG XS 1080p50 at once is too much for this i3** (96 % busy, pictures dropped).
+- Processor time per 1080p50 stream there, in shares of one of the four threads: sending JPEG XS about 170 %, H.264 90 %, H.265 100 %; receiving JPEG XS about 120 % with the conversion to H.264, H.264 15 % (passed through), H.265 115 %.
+- **With the rights of the service** (user without capabilities, `LimitRTPRIO=25`), JPEG XS 1080p60 sent and received in WSL: real-time priority works; with the buffers of `tools/sysctl.conf` 0 of 678,000 packets lost, with the system's 208 KB 437.
+- The test source must send evenly: FFmpeg's `-re` sends UDP in bursts that overflow the input's buffer (0 to 30 of 3,700 pictures missing at the first server; none with `bitrate=…&burst_bits=…`).
+- **Colours:** four known colours through all four formats and two servers arrive exactly, with and without colour information in the source.
+- **Other software:** uncompressed pictures received by FFmpeg are exact to the last bit; GStreamer 1.26 receives them too, and the sound. H.264 and H.265 were exchanged with FFmpeg in both directions. OMT was compared with the original library.
+- **Fuzzed** with ASan and UBSan: about 80 million packets through the receiving path; the OMT helper and the SDP reader too.
+- **PTP:** `ptp4l` against a master in a namespace with software time stamps (found, lost, other domain), and the helper reading `/dev/ptp0` of the owner's server. A real lock onto a PTP clock was never tested.
+- `install.sh` twice in a fresh Debian 13 container: 58 s, then 2 s.
+- **Official NMOS tests** (IPMX package of the AMWA tool, `alabou/nmos-testing` `7ce6e8f`, each suite with a server of its own in a namespace; `run_conformance.sh` of the `nmos-framework` skill). Passed / failed: IS-04-01 54/0, IS-05-01 61/0, IS-05-02 54/2, IS-11-01 83/0 (25 not possible without HDMI ports), BCP-004-01 30/0, BCP-004-02 30/0, BCP-006-01 23/0. The two want a sender to accept a unicast target; TR-10-8 section 7.r asks for multicast, so `destination_ip` refuses it. It found faults the own script had missed: the next registry was looked for only after the first had failed, and then got everything anew (now `lookout` knows all registries beforehand and asks with a heartbeat first); "auto" stayed in `/active` when nothing changed; a receiver switched off still named its sender; sender capabilities had no version. Not run: TLS, unicast DNS-SD, IS-04-03, the packet captures of the TR-10-1 test plan.
+- **NMOS:** 165 checks of an own script (all APIs against the AMWA schemas, registry over mDNS, planned and repeated activations). The node was compared with TR-10-8:2026 section 7: IS-08 is only for devices with channel mapping; IS-09, IS-10, IS-12, IS-13 and BCP-008 are not asked for.
+- **Not tested:** any TR-10 or ST 2110 device, a real NMOS controller or registry product, multicast of this size through a real switch, JPEG XS with another maker's receiver, the Docker image, Quick Sync.
 
 ## Tested on a real Intel server (December 2026)
 
@@ -272,5 +318,6 @@ Measured per role over 30 s (shares of one core; RAM as RSS), before and after t
 1. Try it with one real Polytron channel and compare the picture, sound and format shown.
 2. Build and run the Docker setup with `docker-compose.gpu.yml` once, and measure several channels at once on the GPU.
 3. Test edges with real machines: two or three edges, viewers on the internet with HTTPS and the public address, and an edge behind a router.
-4. Try multicast with a real decoder, and AES67 with a real device on PTP (linuxptp on the server). NMOS IS-04/05 if the receivers need it.
-5. Website: try it with the real logo and channels; maybe more layouts, fonts, a schedule, and the corner bug burned into the stream for RTMP/SRT/multicast if needed.
+4. Try TR-10 with a real device and an NMOS controller, on a switch with IGMP snooping, and with a PTP clock.
+5. Try multicast with a real decoder, and AES67 with a real device on PTP (linuxptp on the server).
+6. Website: try it with the real logo and channels; maybe more layouts, fonts, a schedule, and the corner bug burned into the stream for RTMP/SRT/multicast if needed.

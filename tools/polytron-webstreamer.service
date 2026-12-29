@@ -30,6 +30,8 @@ KillMode=mixed
 TimeoutStopSec=30
 LimitNOFILE=65536
 TasksMax=16384
+# The TR-10 helper sends and receives with real-time priority.
+LimitRTPRIO=25
 # The server restarts programs that use too much long before this. If it is
 # reached, only that program ends and not the whole service.
 MemoryMax=80%

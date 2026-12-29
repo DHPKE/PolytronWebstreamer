@@ -1,0 +1,1004 @@
+package main
+
+// Pictures and sound over IP for professional receivers and senders, as the
+// Video Services Forum describes them in TR-10 (built on SMPTE ST 2110):
+// JPEG XS, uncompressed, H.264 or H.265 pictures and PCM sound, each a multicast stream of
+// its own. The helper tools/tr10-bridge does the packets, the clock and JPEG
+// XS; this file decides what is sent and received. NMOS (nmos.go) lets
+// controllers of the network find and connect the streams.
+//
+// Only certified products may carry the name IPMX, so everything a person
+// sees says "TR-10".
+
+import (
+	"bufio"
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"math"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+var tr10BridgePath = flag.String("tr10", "tr10-bridge", "TR-10 helper program (tools/tr10-bridge), for JPEG XS, uncompressed, H.264 and H.265 streams")
+
+// TR10Config are the settings for all channels. The network port and the TTL
+// are those of the other multicast outputs.
+type TR10Config struct {
+	Enabled   bool   `json:"enabled"`
+	Port      int    `json:"port"`      // of the NMOS interface, 0: 8060
+	Registry  string `json:"registry"`  // host:port of an NMOS registry, empty: look for one
+	Browse    string `json:"browse"`    // how: "" both, dns or mdns
+	PTPDomain string `json:"ptpDomain"` // of the network's clock, empty: 127
+	NodeID    string `json:"nodeID"`    // UUID, made once
+}
+
+// TR10Output is what a channel sends.
+type TR10Output struct {
+	Video      string  `json:"video"`  // "", jxs, raw, h264 or h265
+	Format     string  `json:"format"` // "" follows the channel, or such as 1920x1080@50
+	BPP        float64 `json:"bpp"`    // JPEG XS: bits per pixel, 0: 4
+	Mbit       float64 `json:"mbit"`   // H.264 and H.265: the most, 0: fits the picture
+	VideoGroup string  `json:"videoGroup"`
+	Audio      bool    `json:"audio"`
+	AudioGroup string  `json:"audioGroup"`
+	// A controller switched the stream off over NMOS.
+	VideoOff bool `json:"videoOff,omitempty"`
+	AudioOff bool `json:"audioOff,omitempty"`
+}
+
+func (o TR10Output) any() bool { return o.Video != "" || o.Audio }
+
+// TR10Input is what a channel with the input "tr10://" receives.
+type TR10Input struct {
+	Video TR10Receive `json:"video"`
+	Audio TR10Receive `json:"audio"`
+}
+
+// TR10Receive is one received stream: its SDP, typed in or brought by an NMOS
+// controller, and what a controller set besides it.
+type TR10Receive struct {
+	SDP    string `json:"sdp"`
+	Group  string `json:"group,omitempty"`  // instead of the address in the SDP, as "address:port"
+	Source string `json:"source,omitempty"` // then the sender's address, empty: any
+	Sender string `json:"sender,omitempty"` // NMOS ID, for the controller
+	Off    bool   `json:"off,omitempty"`
+}
+
+// stream describes what to receive.
+func (t TR10Receive) stream(kind string) (StreamInfo, error) {
+	s, err := tr10Stream(t.SDP, kind)
+	if err != nil || t.Group == "" {
+		return s, err
+	}
+	host, port, err := splitGroup(t.Group, true)
+	s.Group, s.Port, s.Source = host.String(), port, t.Source
+	return s, err
+}
+
+const (
+	tr10Scheme = "tr10://"
+	tr10Input  = "@TR10_INPUT@"
+
+	firstTR10VideoGroup = "239.255.40.1"
+	firstTR10AudioGroup = "239.255.50.1"
+)
+
+// Set once by detectTR10 before anything runs, then only read.
+var (
+	tr10Ready   bool
+	tr10JXS     bool // the helper has JPEG XS
+	tr10Problem string
+)
+
+func detectTR10(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	path, err := exec.LookPath(*tr10BridgePath)
+	if err != nil {
+		tr10Problem = "TR-10 needs the tr10-bridge helper, see the README"
+		return // nothing is wrong with a server that never uses it
+	}
+	out, err := exec.CommandContext(ctx, path, "check").Output()
+	var q struct {
+		Version int
+		JXS     bool
+	}
+	if err != nil || json.Unmarshal(jsonLine(out), &q) != nil || q.Version != 3 {
+		tr10Problem = "the tr10-bridge helper does not work or is of another version; build it again, see the README"
+		log.Printf("TR-10: %s", tr10Problem)
+		return
+	}
+	*tr10BridgePath, tr10Ready, tr10JXS = path, true, q.JXS
+	log.Printf("TR-10: ready, JPEG XS: %v", q.JXS)
+}
+
+// jsonLine is the first line that holds JSON; the JPEG XS library may print others.
+func jsonLine(out []byte) []byte {
+	for _, l := range bytes.Split(out, []byte("\n")) {
+		if bytes.HasPrefix(l, []byte("{")) {
+			return l
+		}
+	}
+	return nil
+}
+
+// tr10Format is a picture size and rate.
+type tr10Format struct{ W, H, N, D int }
+
+func (f tr10Format) String() string {
+	if f.D == 1 {
+		return fmt.Sprintf("%dx%d@%d", f.W, f.H, f.N)
+	}
+	return fmt.Sprintf("%dx%d@%d/%d", f.W, f.H, f.N, f.D)
+}
+
+func parseTR10Format(s string) (tr10Format, error) {
+	bad := errors.New("unknown picture format, use one such as 1920x1080@50")
+	size, rate, ok := strings.Cut(s, "@")
+	w, h, ok2 := strings.Cut(size, "x")
+	n, d, frac := strings.Cut(rate, "/")
+	if !frac {
+		d = "1"
+	}
+	var f tr10Format
+	for _, x := range []struct {
+		s  string
+		to *int
+	}{{w, &f.W}, {h, &f.H}, {n, &f.N}, {d, &f.D}} {
+		v, err := strconv.Atoi(x.s)
+		if err != nil || v < 1 {
+			return f, bad
+		}
+		*x.to = v
+	}
+	if !ok || !ok2 || f.W < 320 || f.W > 4096 || f.H < 240 || f.H > 2160 || f.W%2 != 0 || f.H%2 != 0 ||
+		(f.D != 1 && f.D != 1001) || f.N < 23*f.D || f.N > 120*f.D {
+		return f, bad
+	}
+	return f, nil
+}
+
+var tr10Rates = [][2]int{{24000, 1001}, {24, 1}, {25, 1}, {30000, 1001}, {30, 1}, {50, 1}, {60000, 1001}, {60, 1}}
+
+// tr10FormatOf is the format a channel is sent with: the one that was chosen,
+// or the usual size and rate nearest to its input. Receivers often know only
+// the usual ones.
+func tr10FormatOf(o TR10Output, p Program) tr10Format {
+	if f, err := parseTR10Format(o.Format); err == nil {
+		return f
+	}
+	f := tr10Format{1920, 1080, 25, 1}
+	switch {
+	case p.Height > 1440:
+		f.W, f.H = 3840, 2160
+	case p.Height <= 720:
+		f.W, f.H = 1280, 720
+	}
+	best := math.Inf(1)
+	for _, r := range tr10Rates {
+		if d := math.Abs(float64(r[0])/float64(r[1]) - p.FPS); d < best {
+			best, f.N, f.D = d, r[0], r[1]
+		}
+	}
+	return f
+}
+
+func (o TR10Output) bpp() float64 {
+	if o.BPP == 0 {
+		return 4
+	}
+	return o.BPP
+}
+
+// tr10Kbit is about what a picture stream needs on the network.
+func tr10Kbit(o TR10Output, f tr10Format) int {
+	if isCoded(o.Video) {
+		return tr10WireKbit(tr10CodedKbit(o, f))
+	}
+	bits := 20.0 // 4:2:2 with 10 bit
+	if o.Video == "jxs" {
+		bits = o.bpp()
+	}
+	return int(float64(f.W*f.H) * bits * float64(f.N) / float64(f.D) * 1.04 / 1000)
+}
+
+// checkTR10 checks what one channel sends and receives over TR-10.
+func checkTR10(c *Channel) error {
+	o := &c.TR10
+	if o.Video != "" && o.Video != "jxs" && o.Video != "raw" && !isCoded(o.Video) {
+		return errors.New("unknown TR-10 picture format")
+	}
+	if o.BPP != 0 && (o.BPP < 1.5 || o.BPP > 8) {
+		return errors.New("JPEG XS needs between 1.5 and 8 bits per pixel")
+	}
+	if o.Mbit != 0 && (o.Mbit < 1 || o.Mbit > 300) {
+		return errors.New("H.264 and H.265 can have between 1 and 300 Mbit/s")
+	}
+	if o.Format != "" {
+		f, err := parseTR10Format(o.Format)
+		if err != nil {
+			return err
+		}
+		o.Format = f.String()
+	}
+	for kind, x := range map[string]TR10Receive{"video": c.TR10In.Video, "audio": c.TR10In.Audio} {
+		if x.SDP == "" {
+			if _, _, err := splitGroup(x.Group, true); x.Group != "" && err != nil {
+				return err
+			}
+			continue
+		}
+		if _, err := x.stream(kind); err != nil {
+			return fmt.Errorf("%s SDP: %v", kind, err)
+		}
+	}
+	return nil
+}
+
+// tr10Stream reads the first stream of a kind from an SDP and refuses what
+// the helper cannot receive.
+func tr10Stream(sdp, kind string) (StreamInfo, error) {
+	list, err := parseSDP(sdp)
+	if err != nil {
+		return StreamInfo{}, err
+	}
+	for _, s := range list {
+		if s.Kind != kind {
+			continue
+		}
+		// What the helper can take.
+		sample := map[string]int{"L16": 2, "L24": 3}[s.Codec]
+		switch {
+		case s.Port < 1024 || s.Port > 65534 || s.Payload < 96 || s.Payload > 127:
+			return s, fmt.Errorf("port %d with payload type %d cannot be received", s.Port, s.Payload)
+		case kind == "audio" && s.Channels*sample*48*s.PtimeUS/1000 > 1440:
+			return s, fmt.Errorf("%d sound channels do not fit into one packet", s.Channels)
+		case kind == "video" && s.RateN != 0 && (s.RateD >= 1024 || s.RateN/s.RateD > 240):
+			return s, fmt.Errorf("a rate of %d/%d pictures per second cannot be received", s.RateN, s.RateD)
+		case kind == "video" && !isCoded(s.Codec) && (s.Width < 64 || s.Height < 64 || s.Width%2 != 0 || s.Height%2 != 0):
+			return s, fmt.Errorf("pictures of %dx%d cannot be received", s.Width, s.Height)
+		}
+		switch {
+		case kind == "audio":
+			if s.Codec != "L24" && s.Codec != "L16" || s.Rate != 48000 {
+				return s, fmt.Errorf("sound must be L24 or L16 with 48 kHz, not %s with %d Hz", s.Codec, s.Rate)
+			}
+			if s.PtimeUS != 1000 && s.PtimeUS != 125 {
+				return s, errors.New("sound packets must hold 1 ms or 0.125 ms")
+			}
+		case isCoded(s.Codec): // FFmpeg reads every kind
+			_, err := tr10Params(s)
+			return s, err
+		case s.Sampling == "YCbCr-4:2:2" && s.Depth != 10, s.Sampling == "RGB" && s.Depth != 8, s.Sampling != "YCbCr-4:2:2" && s.Sampling != "RGB":
+			return s, fmt.Errorf("pictures must be YCbCr-4:2:2 with 10 bit or RGB with 8 bit, not %s with %d", s.Sampling, s.Depth)
+		}
+		return s, nil
+	}
+	return StreamInfo{}, fmt.Errorf("it describes no %s stream", kind)
+}
+
+// tr10Groups lists the groups a channel receives over TR-10, as "address:port".
+func tr10Groups(c Channel) []string {
+	if c.URL != tr10Scheme {
+		return nil
+	}
+	var list []string
+	for kind, x := range map[string]TR10Receive{"video": c.TR10In.Video, "audio": c.TR10In.Audio} {
+		if s, err := x.stream(kind); err == nil {
+			list = append(list, net.JoinHostPort(s.Group, strconv.Itoa(s.Port)))
+		}
+	}
+	return list
+}
+
+// ---- the network port ----
+
+// portOf finds the network port with an address, and its speed in Mbit/s (0: unknown).
+func portOf(ip string) (name, mac string, speed int) {
+	ports.Lock()
+	defer ports.Unlock()
+	if ports.ip != ip || time.Since(ports.at) > 3*time.Second { // asking the system is slow
+		ports.name, ports.mac, ports.speed = findPort(ip)
+		ports.ip, ports.at = ip, time.Now()
+	}
+	return ports.name, ports.mac, ports.speed
+}
+
+var ports struct {
+	sync.Mutex
+	ip, name, mac string
+	speed         int
+	at            time.Time
+}
+
+func findPort(ip string) (name, mac string, speed int) {
+	all, _ := net.Interfaces()
+	for _, i := range all {
+		addrs, _ := i.Addrs()
+		for _, a := range addrs {
+			n, ok := a.(*net.IPNet)
+			if !ok || n.IP.String() != ip {
+				continue
+			}
+			mac = strings.ToUpper(strings.ReplaceAll(i.HardwareAddr.String(), ":", "-"))
+			if b, err := os.ReadFile("/sys/class/net/" + i.Name + "/speed"); err == nil {
+				speed, _ = strconv.Atoi(strings.TrimSpace(string(b)))
+			}
+			return i.Name, cmp.Or(mac, "00-00-00-00-00-00"), max(speed, 0)
+		}
+	}
+	return "", "00-00-00-00-00-00", 0
+}
+
+func tr10IP(cfg Config) string { return originIP(cfg.MulticastIP, net.IPv4(239, 255, 40, 1)) }
+
+// ---- sending ----
+
+// tr10Senders remembers what the channels send. The descriptions stay when a
+// channel stops, so controllers do not lose their senders.
+type tr10Senders struct {
+	mu   sync.Mutex
+	list map[string]*tr10Sender
+}
+
+type tr10Sender struct {
+	input        *Program // the channel's last input: size and rate follow it
+	live         bool
+	video, audio *StreamInfo
+	// An NMOS controller wants another format until it takes that back or the
+	// server starts again (IS-11): the kind of picture and the format.
+	kind, format string
+	instead      string // of these settings; a person who changes them has the last word
+
+	of    string // the format these reported values belong to
+	facts tr10Facts
+}
+
+// tr10Facts is what only the encoder decides about a picture stream.
+type tr10Facts struct {
+	ppih, plev          uint16 // JPEG XS: profile and level
+	profileLevelID      string // H.264
+	profileID, tier     int    // H.265
+	levelID             int
+	compat, constraints string
+	kbit                int // on the network
+}
+
+func (t *tr10Senders) get(id string) *tr10Sender {
+	if t.list == nil {
+		t.list = map[string]*tr10Sender{}
+	}
+	s := t.list[id]
+	if s == nil {
+		s = &tr10Sender{}
+		t.list[id] = s
+	}
+	return s
+}
+
+// output is what a channel sends: its settings, or what a controller asked for.
+func (t *tr10Senders) output(c Channel) TR10Output {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.get(c.ID).output(c)
+}
+
+func tr10Choice(o TR10Output) string { return fmt.Sprint(o.Video, o.Format, o.BPP, " ", o.Mbit) }
+
+func (s *tr10Sender) output(c Channel) TR10Output {
+	o := c.TR10
+	if o.Video != "" && s.kind != "" && s.instead == tr10Choice(o) {
+		o.Video, o.Format = s.kind, s.format
+	}
+	return o
+}
+
+// describe brings the descriptions of a channel up to date. An SDP gets a new
+// version only when it changed.
+func (t *tr10Senders) describe(cfg Config, c Channel) (video, audio *StreamInfo) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	s := t.get(c.ID)
+	if s.input == nil {
+		return s.video, s.audio // nothing arrived since the server started
+	}
+	c.TR10 = s.output(c)
+	f := tr10FormatOf(c.TR10, *s.input)
+	facts := s.facts
+	if s.of != tr10Of(c.TR10, f) {
+		facts = tr10Expect(c.TR10, f)
+	}
+	keep := func(old, now *StreamInfo) *StreamInfo {
+		if now == nil {
+			return nil
+		}
+		if old != nil {
+			if now.SessionVersion = old.SessionVersion; buildSDP(*now) == buildSDP(*old) {
+				return now // the measured rate may differ, it is not always in the text
+			}
+		}
+		now.SessionVersion = uint64(time.Now().UnixNano())
+		return now
+	}
+	v, a := tr10Describe(cfg, c, f, facts)
+	s.video, s.audio = keep(s.video, v), keep(s.audio, a)
+	return s.video, s.audio
+}
+
+func (t *tr10Senders) kbit(id string) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.get(id).facts.kbit
+}
+
+func tr10Of(o TR10Output, f tr10Format) string { return fmt.Sprint(o.Video, f, o.bpp(), " ", o.Mbit) }
+
+// tr10Expect works out what the helper will report for a picture.
+func tr10Expect(o TR10Output, f tr10Format) tr10Facts {
+	if isCoded(o.Video) {
+		kbit := tr10CodedKbit(o, f)
+		x := tr10Facts{kbit: tr10WireKbit(kbit)}
+		if level := tr10Level(o.Video, f, kbit); o.Video == "h264" {
+			x.profileLevelID = fmt.Sprintf("6400%02X", level)
+		} else {
+			x.profileID, x.levelID, x.compat, x.constraints = 1, level, "60000000", "900000000000"
+		}
+		return x
+	}
+	if o.Video != "jxs" {
+		return tr10Facts{}
+	}
+	perSecond := float64(f.W*f.H) * float64(f.N) / float64(f.D)
+	level := uint16(0x28)
+	for _, l := range []struct { // ISO/IEC 21122-2, table of levels
+		code    uint16
+		w, h    int
+		size, s float64
+	}{{0x04, 1280, 5120, 2621440, 83558400}, {0x10, 2048, 8192, 4194304, 133693440}, {0x20, 4096, 16384, 8912896, 267386880}, {0x24, 4096, 16384, 8912896, 534773760}} {
+		if f.W <= l.w && f.H <= l.h && float64(f.W*f.H) <= l.size && perSecond <= l.s {
+			level = l.code
+			break
+		}
+	}
+	sub := uint16(0x10)
+	for _, l := range []struct {
+		code uint16
+		bpp  float64
+	}{{0x03, 2}, {0x04, 3}, {0x06, 4}, {0x08, 6}, {0x0c, 9}} {
+		if o.bpp() <= l.bpp {
+			sub = l.code
+			break
+		}
+	}
+	bytes := int64(math.Ceil(float64(f.W*f.H)*o.bpp()/8)) + 60 // with the boxes
+	bytes += (bytes + 1431) / 1432 * 44                        // IP, UDP, RTP and payload header
+	return tr10Facts{ppih: 0x4a40, plev: level<<8 | sub, kbit: int(bytes*8*int64(f.N)/(int64(f.D)*1000)) + 1}
+}
+
+// tr10Source notes what a channel receives now.
+func (m *Manager) tr10Source(id string, p Program) {
+	m.tr10.mu.Lock()
+	t := m.tr10.get(id)
+	t.input, t.live = &p, true
+	m.tr10.mu.Unlock()
+	m.tr10Tell()
+}
+
+func (m *Manager) tr10Lost(id string) {
+	m.tr10.mu.Lock()
+	m.tr10.get(id).live = false
+	m.tr10.mu.Unlock()
+	m.tr10Tell()
+}
+
+func (t *tr10Senders) live(id string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.get(id).live
+}
+
+// tr10Tell tells NMOS that something may have changed.
+func (m *Manager) tr10Tell() {
+	if m.tr10Notify != nil {
+		m.tr10Notify()
+	}
+}
+
+var jxsProfiles = map[uint16]string{0x4a40: "High444.12", 0x3a40: "Main444.12", 0x3540: "Main422.10", 0x1500: "Light422.10"}
+var jxsLevels = map[uint16]string{0x04: "1k-1", 0x10: "2k-1", 0x20: "4k-1", 0x24: "4k-2", 0x28: "4k-3", 0x30: "8k-1", 0x34: "8k-2", 0x38: "8k-3", 0x40: "10k-1"}
+var jxsSublevels = map[uint16]string{0x80: "Full", 0x10: "Sublev12bpp", 0x0c: "Sublev9bpp", 0x08: "Sublev6bpp", 0x06: "Sublev4bpp", 0x04: "Sublev3bpp", 0x03: "Sublev2bpp"}
+
+// tr10Describe makes the descriptions of a channel's streams.
+func tr10Describe(cfg Config, c Channel, f tr10Format, x tr10Facts) (video, audio *StreamInfo) {
+	ip := tr10IP(cfg)
+	_, mac, _ := portOf(ip)
+	base := StreamInfo{Name: c.Name, Origin: ip, Source: ip, TTL: multicastTTL(cfg), RefClk: tr10RefClock(mac), MediaClk: "direct=0", TR10: true}
+	if o := c.TR10; o.Video != "" {
+		s := base
+		g, port, _ := splitGroup(o.VideoGroup, true)
+		s.Kind, s.Codec, s.Group, s.Port, s.Payload = "video", o.Video, g.String(), port, videoPayload
+		s.SessionID = uint64(sessionID(c.ID + "/tr10/video"))
+		s.Width, s.Height, s.RateN, s.RateD = f.W, f.H, f.N, f.D
+		s.Sampling, s.Depth, s.Colorimetry, s.TCS, s.Range = "YCbCr-4:2:2", 10, "BT709", "SDR", "NARROW"
+		s.BitrateKbit = x.kbit
+		if o.Video == "jxs" {
+			s.Profile, s.Level, s.Sublevel = jxsProfiles[x.ppih], jxsLevels[x.plev>>8], jxsSublevels[x.plev&0xff]
+		} else if isCoded(o.Video) {
+			s.Sampling, s.Depth = "YCbCr-4:2:0", 8
+			s.ProfileLevelID, s.ProfileID, s.Tier, s.LevelID, s.Compat, s.Constraints = x.profileLevelID, x.profileID, x.tier, x.levelID, x.compat, x.constraints
+			nameCoded(&s)
+		}
+		video = &s
+	}
+	if c.TR10.Audio {
+		s := base
+		g, port, _ := splitGroup(c.TR10.AudioGroup, true)
+		s.Kind, s.Codec, s.Group, s.Port, s.Payload = "audio", "L24", g.String(), port, audioPayload
+		s.SessionID = uint64(sessionID(c.ID + "/tr10/audio"))
+		s.Channels, s.Rate, s.PtimeUS = 2, 48000, 1000
+		audio = &s
+	}
+	return video, audio
+}
+
+func (m *Manager) applyTR10(cfg Config, c Channel, r *running) {
+	c.TR10 = m.tr10.output(c)
+	key := ""
+	if o := c.TR10; cfg.TR10.Enabled && tr10Ready && (o.Video != "" && !o.VideoOff || o.Audio && !o.AudioOff) {
+		key = fmt.Sprintf("tr10|%v|%s|%+v|%s|%d|%s|%s|%d|%+v|%s|%s", ptp.now(), cfg.Encoder, o, tr10IP(cfg), multicastTTL(cfg), c.Name,
+			c.URL, c.Program, c.TR10In, cfg.InputIP, cfg.NDIDiscovery)
+	}
+	if r.tr10 != nil && r.tr10.key != key {
+		r.tr10.stop()
+		r.tr10 = nil
+	}
+	if r.tr10 == nil && key != "" {
+		r.tr10 = startProc(m.ctx, m.tr10Spec(key, cfg, c, r))
+	}
+}
+
+// tr10Direct tells whether the sender can read the channel's input itself
+// instead of the finished stream, which has been through H.264 with 8 bit and
+// few colours. It can where a second reader costs the source nothing: not
+// with an address the server calls, and not with unicast, where only one
+// program gets the packets.
+func tr10Direct(c Channel) bool {
+	scheme, rest, _ := strings.Cut(c.URL, "://")
+	switch scheme {
+	case "tr10", "push", "omt":
+		return true
+	case "ndi":
+		return ndiNested
+	case "udp", "rtp":
+		host, _, _ := net.SplitHostPort(rest)
+		return net.ParseIP(host).IsMulticast()
+	}
+	return false
+}
+
+// tr10Picture gives the FFmpeg options before the input, the filter that
+// makes the picture for a sender, and its pixel format: always complete,
+// progressive and at a steady rate from time 0, which is how the helper finds
+// the sound's place. The filter always ends with that format.
+func tr10Picture(hw string, info *Program, converted bool, f tr10Format) (before []string, filter, pix string) {
+	before, _ = ndiPictureArgs(hw, info, converted)
+	steady := fmt.Sprintf("fps=%d/%d:start_time=0", f.N, f.D)
+	// The graphics chip scales only what fills the whole picture.
+	if before[0] == "-hwaccel" && info.Width*f.H == info.Height*f.W {
+		scale := fmt.Sprintf("scale_vaapi=w=%d:h=%d:%s", f.W, f.H, vaapiCopy)
+		if hw == "nvidia" {
+			scale = fmt.Sprintf("scale_cuda=w=%d:h=%d:format=nv12", f.W, f.H)
+		}
+		return before, scale + ",hwdownload,format=nv12," + steady + ",format=yuv420p", "yuv420p"
+	}
+	pix, colour := "yuv420p", ""
+	rgb := strings.Contains(info.PixFmt, "bgr") || strings.Contains(info.PixFmt, "gbr")
+	if !converted {
+		// Keep what a better source has: 10 bit, or all colour lines.
+		switch in := info.PixFmt; {
+		case strings.Contains(in, "p10") || strings.Contains(in, "p12") || in == "p216le":
+			pix = "yuv422p10le"
+		case in == "uyvy422" || rgb || strings.Contains(in, "422p") || strings.Contains(in, "444p"):
+			pix = "yuv422p"
+		}
+	}
+	if raw := map[string]string{"bt470bg": "bt601", "bt709": "bt709", "bt2020nc": "bt2020"}[info.Colour]; info.ndi && raw != "" && !rgb {
+		colour = ":in_color_matrix=" + raw // raw pictures do not carry it either
+	} else if info.Colour == "" && !rgb {
+		// FFmpeg takes everything that does not say its colours for SD, and
+		// HD pictures would come out darker and with other colours.
+		colour = map[bool]string{true: "bt709", false: "bt601"}[info.Height > 576]
+		colour = ":in_color_matrix=" + colour
+	}
+	if info.Interlaced && !converted {
+		if info.ndi {
+			filter = "setfield=tff," // raw pictures carry no field order
+		}
+		filter += "bwdif=mode=send_frame:deint=interlaced,"
+	}
+	threads := "2"
+	if !converted && (info.Video == "hevc" || info.Height > 1440) {
+		threads = "4"
+	}
+	return []string{"-threads", threads}, filter + fmt.Sprintf("%s,scale=w='min(%d,trunc(%d*dar/2)*2)':h='min(%d,trunc(%d/dar/2)*2)'%s:out_color_matrix=bt709:out_range=tv,"+
+		"pad=%d:%d:-1:-1,setsar=1,format=%s", steady, f.W, f.H, f.H, f.W, colour, f.W, f.H, pix), pix
+}
+
+func (m *Manager) tr10Spec(key string, cfg Config, c Channel, r *running) procSpec {
+	var format tr10Format
+	var began time.Time // of a run that reads the input itself
+	early := 0          // such runs that ended soon, in a row
+	var chip time.Time  // of a run whose encoder is the graphics chip
+	return procSpec{
+		key:   key,
+		label: c.ID + " TR-10",
+		floor: 512 * mb,
+		command: func(ctx context.Context) (string, []string, error) {
+			if err := m.waitLive(ctx, c.ID, r); err != nil {
+				return "", nil, err
+			}
+			info, converted := r.input()
+			if info == nil {
+				return "", nil, errors.New("the channel has no picture yet")
+			}
+			o := c.TR10
+			format = tr10FormatOf(o, *info)
+			ip := tr10IP(cfg)
+			_, mac, speed := portOf(ip)
+			args := []string{"send", "--if", ip, "--ttl", strconv.Itoa(multicastTTL(cfg)), "--refclk", tr10RefClock(mac)}
+			if clock := ptp.now(); clock.Device != "" {
+				args = append(args, "--phc", clock.Device)
+			}
+			picture, sound := o.Video != "" && !o.VideoOff, o.Audio && !o.AudioOff
+			if sound && !r.hasAudio() && !picture {
+				return "", nil, errors.New("the channel has no sound")
+			}
+			ff := []string{"-v", "error", "-nostdin"}
+			began, chip = time.Time{}, time.Time{}
+			direct := early < 3 && tr10Direct(c)
+			source, mapV, mapA := []string{"-rtsp_transport", "tcp", "-timeout", "8000000", "-i", m.engine.internalURL(mainPath(c.ID))}, "0:v:0", "0:a:0"
+			if direct {
+				began, converted = time.Now(), false
+				source, mapV, mapA = inputArgs(m.inputURL(c), cfg.InputIP), mapVideo(*info), mapAudio(*info)
+				ff = append(ff, "-analyzeduration", "3000000", "-probesize", "10000000", "-fflags", "+genpts+discardcorrupt")
+			} else {
+				ff = append(ff, "-fflags", "nobuffer", "-analyzeduration", "1000000")
+			}
+			if picture {
+				if o.Video == "jxs" && !tr10JXS {
+					return "", nil, errors.New("the tr10-bridge helper was built without JPEG XS, see the README")
+				}
+				if need := tr10Kbit(o, format) / 1000; speed > 0 && need > speed*95/100 {
+					return "", nil, fmt.Errorf("this picture needs about %d Mbit/s, the network port has %d", need, speed)
+				}
+				args = append(args, "--video", o.Video, "--size", fmt.Sprintf("%dx%d", format.W, format.H),
+					"--rate", fmt.Sprintf("%d/%d", format.N, format.D), "--bpp", fmt.Sprint(o.bpp()), "--video-group", o.VideoGroup)
+				hw := m.pickEncoder(m.store.get().Encoder)
+				encoder := hw
+				if !hwChains[hw+"|h264"] || r.gpu.paused() {
+					hw = ""
+				}
+				before, filter, pix := tr10Picture(hw, info, converted, format)
+				if isCoded(o.Video) {
+					filter, pix = strings.TrimSuffix(filter, pix)+"yuv420p", "yuv420p"
+					can, paused := tr10Coders[encoder+"|"+o.Video], r.gpu.paused() || r.tr10GPU.paused()
+					r.tr10GPU.setCPU(can && paused)
+					if !can || paused {
+						encoder = "cpu"
+					} else {
+						chip = time.Now()
+					}
+					kbit := tr10CodedKbit(o, format)
+					if most := tr10MaxKbit(o.Video); kbit > most {
+						return "", nil, fmt.Errorf("this format allows at most %d Mbit/s", most/1000)
+					}
+					enc := append([]string{*ffmpegPath}, tr10Encoder(encoder, o.Video, format, kbit)...)
+					args = append(append(args, "--sampling", "YCbCr-4:2:0", "--kbit", strconv.Itoa(kbit), "--encoder", strconv.Itoa(len(enc))), enc...)
+				}
+				args = append(args, "--in", pix)
+				ff = append(append(append(ff, before...), source...), "-map", mapV, "-vf", filter, "-f", "rawvideo", "pipe:3")
+			} else {
+				ff = append(ff, source...)
+			}
+			if sound {
+				args = append(args, "--audio", "L24", "--channels", "2", "--audio-group", o.AudioGroup)
+				// Without sound in the channel the helper sends silence.
+				if r.hasAudio() {
+					ff = append(ff, "-map", mapA, "-af", "aresample=async=1000:first_pts=0", "-ac", "2", "-ar", "48000",
+						"-c:a", "pcm_s32le", "-f", "s32le", "pipe:4")
+				}
+			}
+			args = append(args, "--")
+			path := *ffmpegPath
+			if direct && c.URL == tr10Scheme {
+				_, in, err := tr10ReceiveArgs(cfg, c, sound)
+				if err != nil {
+					return "", nil, err
+				}
+				path = *tr10BridgePath
+				ff = append(append(append([]string{"receive"}, in...), "--", *ffmpegPath), ff...)
+			} else if direct {
+				var err error
+				if path, ff, err = ffmpegCommand(ctx, c.URL, sound && r.hasAudio(), ff); err != nil {
+					return "", nil, err
+				}
+			}
+			return *tr10BridgePath, append(append(args, path), ff...), nil
+		},
+		onStdout: func(rd io.Reader) string {
+			return watchTR10(rd, r.isLive, func(e tr10Event) {
+				if e.Event == "started" {
+					ppih, _ := strconv.ParseUint(e.Ppih, 16, 16)
+					plev, _ := strconv.ParseUint(e.Plev, 16, 16)
+					m.tr10.mu.Lock()
+					t := m.tr10.get(c.ID)
+					t.of = tr10Of(c.TR10, format)
+					t.facts = tr10Facts{ppih: uint16(ppih), plev: uint16(plev), kbit: e.Kbit}
+					if c.TR10.Video == "h264" {
+						t.facts.profileLevelID = e.ProfileLevelID
+					} else if c.TR10.Video == "h265" {
+						t.facts.profileID, t.facts.tier, t.facts.levelID, t.facts.compat, t.facts.constraints = e.ProfileID, e.Tier, e.LevelID, e.Compatibility, e.Constraints
+					}
+					m.tr10.mu.Unlock()
+					m.tr10Tell()
+				}
+			})
+		},
+		onExit: func(detail string) {
+			r.tr10GPU.setCPU(false)
+			if !chip.IsZero() {
+				r.tr10GPU.result(time.Since(chip), detail, c.ID+" TR-10")
+			}
+			if began.IsZero() || time.Since(began) > healthyRun || !r.isLive() {
+				early = 0
+			} else if early++; early == 3 {
+				log.Printf("%s TR-10: the input cannot be read a second time, the finished stream is sent", c.ID)
+			}
+		},
+		redact: m.engine.redact,
+	}
+}
+
+type tr10Event struct {
+	Event      string
+	Ppih, Plev string
+	Kbit       int `json:"bitrate_kbit"`
+	// H.264 and H.265
+	ProfileLevelID string `json:"profile_level_id"`
+	ProfileID      int    `json:"profile_id"`
+	LevelID        int    `json:"level_id"`
+	Tier           int
+	Compatibility  string
+	Constraints    string
+
+	Late   int64
+	Errors int64
+	Lost   int64
+	Broken int64
+	Frames int64
+}
+
+// watchTR10 reads the helper's reports. It returns when the helper ended
+// (""), hangs, or the channel stopped: the next start then fits the new input.
+func watchTR10(rd io.Reader, live func() bool, on func(tr10Event)) string {
+	lines, stop := readLines(rd)
+	defer stop()
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	heard, lost := time.Now(), 0
+	for {
+		select {
+		case l, ok := <-lines:
+			if !ok {
+				return ""
+			}
+			var e tr10Event
+			if json.Unmarshal([]byte(l), &e) == nil && e.Event != "" {
+				heard = time.Now()
+				on(e)
+			}
+		case <-tick.C:
+			if time.Since(heard) > 30*time.Second {
+				return "the TR-10 helper does not answer"
+			}
+			if live() {
+				lost = 0
+			} else if lost++; lost >= 3 {
+				return "the channel stopped"
+			}
+		}
+	}
+}
+
+// ---- receiving ----
+
+// tr10StreamArgs are the helper's options for one received stream.
+func tr10StreamArgs(s StreamInfo) []string {
+	group := net.JoinHostPort(s.Group, strconv.Itoa(s.Port))
+	args := []string{"--" + s.Kind, s.Codec, "--" + s.Kind + "-group", group, "--" + s.Kind + "-pt", strconv.Itoa(s.Payload)}
+	if s.Source != "" {
+		args = append(args, "--"+s.Kind+"-source", s.Source)
+	}
+	if s.Kind == "audio" {
+		return append(args, "--channels", strconv.Itoa(s.Channels), "--ptime", strconv.Itoa(s.PtimeUS))
+	}
+	if isCoded(s.Codec) {
+		// The stream itself tells its format; the rate is for gaps in the sound only.
+		if params, _ := tr10Params(s); params != "" {
+			args = append(args, "--params", params)
+		}
+		if s.RateN == 0 {
+			s.RateN, s.RateD = 25, 1
+		}
+		return append(args, "--size", "1920x1080", "--rate", fmt.Sprintf("%d/%d", s.RateN, s.RateD), "--sampling", "YCbCr-4:2:0")
+	}
+	args = append(args, "--size", fmt.Sprintf("%dx%d", s.Width, s.Height), "--rate", fmt.Sprintf("%d/%d", s.RateN, s.RateD), "--sampling", s.Sampling)
+	if s.Interlaced {
+		args = append(args, "--interlaced")
+	}
+	return args
+}
+
+// FFmpeg's names for the colours an SDP names.
+var tr10Colours = map[string]string{"BT601": "bt470bg", "BT709": "bt709", "BT2020": "bt2020nc", "BT2100": "bt2020nc"}
+
+// tr10ReceiveArgs are the helper's options for what a channel receives.
+func tr10ReceiveArgs(cfg Config, c Channel, sound bool) (v StreamInfo, args []string, err error) {
+	switch {
+	case !cfg.TR10.Enabled:
+		return v, nil, errors.New("TR-10 is switched off in the settings")
+	case !tr10Ready:
+		return v, nil, errors.New(tr10Problem)
+	case c.TR10In.Video.SDP == "" || c.TR10In.Video.Off:
+		return v, nil, errors.New("waiting for a connection: paste the sender's SDP or connect it with an NMOS controller")
+	}
+	if v, err = c.TR10In.Video.stream("video"); err != nil {
+		return v, nil, err
+	}
+	if v.Codec == "jxs" && !tr10JXS {
+		return v, nil, errors.New("the tr10-bridge helper was built without JPEG XS, see the README")
+	}
+	args = tr10VideoArgs(cfg, v)
+	if sound && c.TR10In.Audio.SDP != "" && !c.TR10In.Audio.Off {
+		a, err := c.TR10In.Audio.stream("audio")
+		if err != nil {
+			return v, nil, err
+		}
+		args = append(args, tr10StreamArgs(a)...)
+	}
+	return v, args, nil
+}
+
+// tr10Receive looks whether the streams of a channel arrive, and returns
+// their description and the helper's options.
+func tr10Receive(ctx context.Context, cfg Config, c Channel) (p Program, args []string, err error) {
+	v, args, err := tr10ReceiveArgs(cfg, c, true)
+	if err != nil {
+		return p, nil, err
+	}
+	if isCoded(v.Codec) {
+		ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+		defer cancel()
+		if p, err = tr10CodedProgram(ctx, tr10VideoArgs(cfg, v)); err != nil {
+			return p, nil, err
+		}
+		p.Name, p.audioIndex, p.split = v.Name, -1, true
+		if v.RateN > 0 {
+			p.FPS = float64(v.RateN) / float64(v.RateD)
+		}
+		tr10Sound(c, &p)
+		return p, args, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	var out, errOut bytes.Buffer
+	cmd := exec.CommandContext(ctx, *tr10BridgePath, append([]string{"probe"}, args...)...)
+	cmd.Stdout, cmd.Stderr, cmd.WaitDelay = &out, &errOut, 3*time.Second
+	runErr := cmd.Run()
+	var q struct{ Video, Audio bool }
+	if runErr != nil || json.Unmarshal(jsonLine(out.Bytes()), &q) != nil || !q.Video {
+		msg := "no signal"
+		for sc := bufio.NewScanner(&errOut); sc.Scan(); {
+			if l, ok := strings.CutPrefix(sc.Text(), "tr10-bridge: "); ok && l != "no signal" {
+				msg = l
+			}
+		}
+		return p, nil, errors.New(msg)
+	}
+	p = Program{Name: v.Name, Video: "rawvideo", Width: v.Width, Height: v.Height, FPS: float64(v.RateN) / float64(v.RateD),
+		Interlaced: v.Interlaced, PixFmt: "yuv422p10le", Colour: tr10Colours[v.Colorimetry], audioIndex: -1, ndi: true}
+	if v.Sampling == "RGB" {
+		p.PixFmt = "gbrp"
+	}
+	tr10Sound(c, &p)
+	return p, args, nil
+}
+
+func tr10VideoArgs(cfg Config, v StreamInfo) []string {
+	return append([]string{"--if", tr10IP(cfg)}, tr10StreamArgs(v)...)
+}
+
+// tr10Sound: a channel has sound also when it is silent now, because the helper fills in silence.
+func tr10Sound(c Channel, p *Program) {
+	if c.TR10In.Audio.SDP != "" && !c.TR10In.Audio.Off {
+		p.Audio, p.audioIndex = "pcm_s32le", 1
+	}
+}
+
+// tr10Loop refuses a channel that would receive what this server sends.
+func tr10Loop(list []Channel) error {
+	sent := map[string]string{}
+	for _, c := range list {
+		if c.TR10.Video != "" {
+			sent[c.TR10.VideoGroup] = c.Name
+		}
+		if c.TR10.Audio {
+			sent[c.TR10.AudioGroup] = c.Name
+		}
+	}
+	for _, c := range list {
+		for _, g := range tr10Groups(c) {
+			if from, ok := sent[g]; ok && from == c.Name {
+				return fmt.Errorf("%s cannot receive its own TR-10 output", c.Name)
+			}
+		}
+	}
+	return nil
+}
+
+func (t *TR10Config) check() error {
+	t.Registry = strings.TrimSpace(t.Registry)
+	if t.Port != 0 && (t.Port < 1024 || t.Port > 65535) {
+		return errors.New("the NMOS port must be between 1024 and 65535")
+	}
+	if n, err := strconv.Atoi(t.PTPDomain); t.PTPDomain != "" && (err != nil || n < 0 || n > 127) {
+		return errors.New("the PTP domain must be between 0 and 127")
+	}
+	if t.Browse != "" && t.Browse != "dns" && t.Browse != "mdns" {
+		return errors.New("unknown way to look for the NMOS registry")
+	}
+	if t.Registry != "" {
+		host, port, err := net.SplitHostPort(t.Registry)
+		n, perr := strconv.Atoi(port)
+		if err != nil || perr != nil || n < 1 || n > 65535 || !hostPattern.MatchString(host) {
+			return errors.New("enter the NMOS registry as name or address with its port, such as 192.168.1.20:8010")
+		}
+	}
+	return nil
+}
+
+// tr10Descriptions gives the SDP texts of what a channel sends, to copy them
+// into a receiver without NMOS.
+func (s *Server) tr10Descriptions(w http.ResponseWriter, r *http.Request) {
+	video, audio := s.manager.tr10Sent(r.PathValue("id"))
+	text := func(i *StreamInfo) string {
+		if i == nil {
+			return ""
+		}
+		return buildSDP(*i)
+	}
+	reply(w, map[string]string{"video": text(video), "audio": text(audio)})
+}
+
+func (m *Manager) tr10Sent(id string) (video, audio *StreamInfo) {
+	cfg := m.store.get()
+	for _, c := range cfg.Channels {
+		if c.ID == id && c.TR10.any() {
+			return m.tr10.describe(cfg, c)
+		}
+	}
+	return nil, nil
+}

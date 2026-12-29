@@ -16,10 +16,12 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -39,6 +41,10 @@ var ndiVersion, ndiProblem string
 // somebody receives, and reports its receivers. Helpers built before
 // December 2026 do neither.
 var ndiOnDemand bool
+
+// ndiNested: the helper can receive for an FFmpeg that hands its pictures to
+// tr10-bridge (version 3).
+var ndiNested bool
 
 // ndiConfigDir holds the ndi-config.v1.json this server writes for the NDI
 // library; NDI_CONFIG_DIR points every helper to it, so the server's own
@@ -120,6 +126,8 @@ func detectNDI(ctx context.Context) {
 	}
 	version, bridge, _ := strings.Cut(strings.TrimSpace(out), "\n")
 	ndiVersion, ndiOnDemand = strings.TrimSpace(version), strings.HasPrefix(bridge, "ndi-bridge ")
+	number, _ := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(bridge, "ndi-bridge ")))
+	ndiNested = number >= 3
 	log.Printf("NDI: %s", ndiVersion)
 	if !ndiOnDemand {
 		log.Print("NDI: the ndi-bridge helper is old and converts even when nobody receives; build it again, see the README")
@@ -139,9 +147,13 @@ func ndiReady() error {
 // runBridge runs a short helper command and returns what it printed, or its
 // last line of errors.
 func runBridge(ctx context.Context, args ...string) (string, error) {
-	path, err := exec.LookPath(*ndiBridgePath)
+	return runHelper(ctx, *ndiBridgePath, "NDI needs the ndi-bridge helper and the NDI runtime, see the README", args...)
+}
+
+func runHelper(ctx context.Context, program, missing string, args ...string) (string, error) {
+	path, err := exec.LookPath(program)
 	if err != nil {
-		return "", errors.New("NDI needs the ndi-bridge helper and the NDI runtime, see the README")
+		return "", errors.New(missing)
 	}
 	var out, errOut bytes.Buffer
 	cmd := exec.CommandContext(ctx, path, args...)
@@ -214,18 +226,25 @@ func ndiShortName(source string) string {
 	return source
 }
 
-// ffmpegCommand runs FFmpeg for an input: an NDI source through the helper,
-// which puts its picture and sound where the arguments say ndiInput.
-func ffmpegCommand(src string, audio bool, args []string) (string, []string) {
+// ffmpegCommand runs FFmpeg for an input: an NDI or OMT source through its
+// helper, which puts picture and sound where the arguments say ndiInput or omtInput.
+func ffmpegCommand(ctx context.Context, src string, audio bool, args []string) (string, []string, error) {
+	path := *ndiBridgePath
 	source, ok := strings.CutPrefix(src, ndiScheme)
-	if !ok {
-		return *ffmpegPath, args
+	if omt, is := strings.CutPrefix(src, omtScheme); is {
+		addr, err := omtNet.resolve(ctx, omt)
+		if err != nil {
+			return "", nil, err
+		}
+		path, source = *omtBridgePath, addr
+	} else if !ok {
+		return *ffmpegPath, args, nil
 	}
 	b := []string{"receive", "--source", source}
 	if audio {
 		b = append(b, "--audio")
 	}
-	return *ndiBridgePath, append(append(b, "--", *ffmpegPath), args...)
+	return path, append(append(b, "--", *ffmpegPath), args...), nil
 }
 
 // ndiName is how the channel appears in NDI receivers; NDI puts the machine name in front.
@@ -256,7 +275,12 @@ func (m *Manager) applyNDI(cfg Config, c Channel, r *running) {
 		r.ndi = nil
 	}
 	if r.ndi == nil && key != "" {
-		r.ndi = startProc(m.ctx, m.ndiSpec(key, c, r))
+		s := rawSender{kind: "NDI", path: *ndiBridgePath, args: []string{"send", "--name", ndiName(c)}, onDemand: ndiOnDemand,
+			gpu: &r.ndiGPU, receivers: &r.receivers}
+		if ndiOnDemand {
+			s.args = append(s.args, "--on-demand")
+		}
+		r.ndi = startProc(m.ctx, m.rawSpec(key, c, r, s))
 	}
 }
 
@@ -279,30 +303,54 @@ func ndiPictureArgs(hw string, info *Program, converted bool) ([]string, string)
 	case hw == "nvidia" && plain && heavy:
 		return hwInputArgs(hw), "scale_cuda=format=yuv420p,hwdownload,format=yuv420p"
 	case hw != "" && plain && heavy:
-		// The copy scale_vaapi makes can always be fetched, see gpuPreview. It
-		// only makes one when it has something to change, here the range.
-		return hwInputArgs(hw), "scale_vaapi=format=nv12:out_range=tv,hwdownload,format=nv12,format=yuv420p"
+		return hwInputArgs(hw), "scale_vaapi=" + vaapiCopy + ",hwdownload,format=nv12,format=yuv420p"
 	}
 	return []string{"-threads", "2"}, "format=yuv420p"
 }
 
-// ndiSpec: the helper starts FFmpeg, which decodes the channel into raw
+// vaapiCopy makes scale_vaapi write new pictures even when size and format stay
+// the same: otherwise it hands on the decoder's own, and fetching a damaged one
+// of those ends FFmpeg (see gpuPreview).
+const vaapiCopy = "format=nv12:out_range=tv"
+
+// rawSender is a helper that sends raw pictures and sound: NDI or OMT.
+type rawSender struct {
+	kind      string
+	path      string
+	args      []string
+	onDemand  bool // FFmpeg runs only while somebody receives
+	steady    bool // the helper takes the time from the number of pictures and samples
+	gpu       *gpuGuard
+	receivers *int      // under running.mu
+	port      func(int) // told where the helper offers the channel, 0 when it ended
+}
+
+// frameRate is a picture rate as a fraction: a usual one, or the exact one.
+func frameRate(fps float64) (n, d int) {
+	for _, r := range tr10Rates {
+		if math.Abs(float64(r[0])/float64(r[1])-fps) < 0.004*fps/10 {
+			return r[0], r[1]
+		}
+	}
+	if fps < 1 || fps > 240 {
+		return 25, 1
+	}
+	return int(math.Round(fps * 1000)), 1000
+}
+
+// rawSpec: the helper starts FFmpeg, which decodes the channel into raw
 // picture (4:2:0, progressive) and sound for it.
-func (m *Manager) ndiSpec(key string, c Channel, r *running) procSpec {
+func (m *Manager) rawSpec(key string, c Channel, r *running, s rawSender) procSpec {
 	gpu := false        // FFmpeg decodes on the graphics chip
 	var began time.Time // set while it does
 	var alone time.Time // since when nobody receives
 	return procSpec{
 		key:   key,
-		label: c.ID + " NDI",
+		label: c.ID + " " + s.kind,
 		floor: 1024 * mb, // FFmpeg comes and goes with the receivers
 		command: func(ctx context.Context) (string, []string, error) {
-			for !r.isLive() {
-				select {
-				case <-ctx.Done():
-					return "", nil, ctx.Err()
-				case <-time.After(300 * time.Millisecond):
-				}
+			if err := m.waitLive(ctx, c.ID, r); err != nil {
+				return "", nil, err
 			}
 			if *ffmpegPath == "" {
 				return "", nil, errors.New("no FFmpeg")
@@ -314,21 +362,27 @@ func (m *Manager) ndiSpec(key string, c Channel, r *running) procSpec {
 			}
 			before, filter := ndiPictureArgs(hw, info, converted)
 			gpu = before[0] == "-hwaccel"
-			paused := r.gpu.paused() || r.ndiGPU.paused()
-			r.ndiGPU.setCPU(gpu && paused)
+			paused := r.gpu.paused() || s.gpu.paused()
+			s.gpu.setCPU(gpu && paused)
 			if gpu && paused {
 				gpu = false
 				before, filter = ndiPictureArgs("", info, converted)
 			}
 			began, alone = time.Time{}, time.Time{}
-			if gpu && !ndiOnDemand {
+			if gpu && !s.onDemand {
 				began = time.Now()
 			}
-			args := []string{"send", "--name", ndiName(c)}
-			if ndiOnDemand {
-				args = append(args, "--on-demand")
+			resample := "aresample=async=1000"
+			if s.steady {
+				fps := 0.0
+				if info != nil {
+					fps = info.FPS
+				}
+				n, d := frameRate(fps)
+				filter += fmt.Sprintf(",fps=%d/%d:start_time=0", n, d)
+				resample += ":first_pts=0"
 			}
-			args = append(args, "--", *ffmpegPath, "-v", "error", "-nostdin", "-fflags", "nobuffer", "-analyzeduration", "1000000")
+			args := append(slices.Clone(s.args), "--", *ffmpegPath, "-v", "error", "-nostdin", "-fflags", "nobuffer", "-analyzeduration", "1000000")
 			args = append(args, before...)
 			args = append(args, "-rtsp_transport", "tcp", "-timeout", "8000000", "-i", m.engine.internalURL(mainPath(c.ID)),
 				"-map", "0:v:0", "-vf", filter, "-f", "yuv4mpegpipe", "pipe:3")
@@ -336,12 +390,12 @@ func (m *Manager) ndiSpec(key string, c Channel, r *running) procSpec {
 			// waits on the sound pipe until FFmpeg ends.
 			if r.hasAudio() {
 				// Without aresample a repeated timestamp ends FFmpeg.
-				args = append(args, "-map", "0:a:0", "-af", "aresample=async=1000", "-ac", "2", "-ar", "48000", "-c:a", "pcm_f32le", "-f", "f32le", "pipe:4")
+				args = append(args, "-map", "0:a:0", "-af", resample, "-ac", "2", "-ar", "48000", "-c:a", "pcm_f32le", "-f", "f32le", "pipe:4")
 			}
-			return *ndiBridgePath, args, nil
+			return s.path, args, nil
 		},
 		onStdout: func(rd io.Reader) string {
-			return watchNDI(rd, ndiOnDemand, r.isLive, func(n int) {
+			return watchRaw(rd, s, r.isLive, func(n int) {
 				switch {
 				case n > 0:
 					if alone = (time.Time{}); gpu && began.IsZero() {
@@ -351,17 +405,20 @@ func (m *Manager) ndiSpec(key string, c Channel, r *running) procSpec {
 					alone = time.Now()
 				case !began.IsZero() && time.Since(alone) > 35*time.Second:
 					// The helper has ended FFmpeg and waits for the next receiver.
-					r.ndiGPU.result(alone.Sub(began), "", c.ID+" NDI")
+					s.gpu.result(alone.Sub(began), "", c.ID+" "+s.kind)
 					began = time.Time{}
 				}
-				r.setReceivers(n)
+				r.setReceivers(s.receivers, n)
 			})
 		},
 		onExit: func(detail string) {
-			r.setReceivers(0)
-			r.ndiGPU.setCPU(false)
+			r.setReceivers(s.receivers, 0)
+			if s.port != nil {
+				s.port(0)
+			}
+			s.gpu.setCPU(false)
 			if !began.IsZero() {
-				r.ndiGPU.result(time.Since(began), detail, c.ID+" NDI")
+				s.gpu.result(time.Since(began), detail, c.ID+" "+s.kind)
 				began = time.Time{}
 			}
 		},
@@ -369,9 +426,9 @@ func (m *Manager) ndiSpec(key string, c Channel, r *running) procSpec {
 	}
 }
 
-// watchNDI reads the helper's "receivers N" lines. It returns when the helper
+// watchRaw reads the helper's "receivers N" and "port N" lines. It returns when the helper
 // ended (""), hangs, or the channel stopped: the next start then fits the new input.
-func watchNDI(rd io.Reader, reports bool, live func() bool, receivers func(int)) string {
+func watchRaw(rd io.Reader, s rawSender, live func() bool, receivers func(int)) string {
 	lines, stop := readLines(rd)
 	defer stop()
 	tick := time.NewTicker(time.Second)
@@ -386,10 +443,12 @@ func watchNDI(rd io.Reader, reports bool, live func() bool, receivers func(int))
 			if n, err := strconv.Atoi(strings.TrimPrefix(l, "receivers ")); err == nil {
 				heard = time.Now()
 				receivers(n)
+			} else if n, err := strconv.Atoi(strings.TrimPrefix(l, "port ")); err == nil && s.port != nil {
+				s.port(n)
 			}
 		case <-tick.C:
-			if reports && time.Since(heard) > 30*time.Second {
-				return "the NDI helper does not answer"
+			if s.onDemand && time.Since(heard) > 30*time.Second {
+				return "the " + s.kind + " helper does not answer"
 			}
 			if live() {
 				lost = 0
@@ -400,8 +459,8 @@ func watchNDI(rd io.Reader, reports bool, live func() bool, receivers func(int))
 	}
 }
 
-func (r *running) setReceivers(n int) {
+func (r *running) setReceivers(which *int, n int) {
 	r.mu.Lock()
-	r.receivers = n
+	*which = n
 	r.mu.Unlock()
 }

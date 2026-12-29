@@ -12,12 +12,12 @@ func TestSplitGroup(t *testing.T) {
 	good := []string{"239.255.20.1:5004", " 239.1.2.3:6000 ", "224.2.0.1:1024"}
 	bad := []string{"239.255.20.1", "10.0.0.1:5004", "224.0.0.5:5004", "239.255.255.255:5004", "239.255.20.1:5005", "239.255.20.1:80", "x:5004"}
 	for _, g := range good {
-		if _, _, err := splitGroup(g); err != nil {
+		if _, _, err := splitGroup(g, false); err != nil {
 			t.Errorf("%q refused: %v", g, err)
 		}
 	}
 	for _, g := range bad {
-		if _, _, err := splitGroup(g); err == nil {
+		if _, _, err := splitGroup(g, false); err == nil {
 			t.Errorf("%q accepted", g)
 		}
 	}

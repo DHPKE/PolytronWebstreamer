@@ -1,6 +1,6 @@
 # Polytron Webstreamer
 
-Receives TV channels from a Polytron headend over UDP multicast and offers them as HLS, WebRTC, RTMP, SRT and RTSP, on a website of its own, as multicast with SAP and as NDI on the local network. Besides the Polytron it takes NDI sources, streams it fetches (SRT, RTMP, RTSP, HLS) and streams that encoders send to it (RTMP, SRT, RTSP, WebRTC); every input can go out in every format. Everything is set up in a web interface.
+Receives TV channels from a Polytron headend over UDP multicast and offers them as HLS, WebRTC, RTMP, SRT and RTSP, on a website of its own, as multicast with SAP, and as NDI, OMT and TR-10 (JPEG XS, uncompressed, H.264, H.265, with NMOS) on the local network. Besides the Polytron it takes NDI, OMT and TR-10 sources, streams it fetches (SRT, RTMP, RTSP, HLS) and streams that encoders send to it (RTMP, SRT, RTSP, WebRTC); every input can go out in every format. Everything is set up in a web interface.
 
 ## Run it
 
@@ -15,7 +15,7 @@ cd PolytronWebstreamer
 sudo sh install.sh
 ```
 
-This installs FFmpeg, Go, MediaMTX and, for Intel or AMD graphics, the driver; then it builds the server and starts it, also after every reboot.
+This installs FFmpeg, Go, MediaMTX and, for Intel or AMD graphics, the driver; then it builds the server with its helpers for TR-10 and OMT (some minutes the first time) and starts it, also after every reboot.
 
 - Update: `git pull && sudo sh install.sh`. The settings stay.
 - Log: `journalctl -u polytron-webstreamer -f`
@@ -63,6 +63,8 @@ Every input is turned into one stream on the server, and every output is made fr
 | --- | --- |
 | UDP, RTP | Multicast or unicast MPEG-TS, address and port, as the Polytron sends |
 | NDI | An NDI source, written `MACHINE (Name)`; **Find** lists them, or type `ndi` in **Add channels** to add several with still pictures. Needs the NDI helper (see NDI below) |
+| OMT | An Open Media Transport source, chosen from the list or typed as `host:port`; see OMT below |
+| TR-10 | JPEG XS, uncompressed, H.264 or H.265 with PCM sound; choose a sender, paste its SDP, or connect it with an NMOS controller; see TR-10 below |
 | Encoder sends here | The server receives: **Add channels → Channel for an encoder**. Its Edit dialog (and **Addresses**) shows where to send: RTMP server `rtmp://SERVER:1935/in` with the stream key (for OBS: Server and Stream Key), `srt://SERVER:8890?streamid=publish:in/KEY`, `rtsp://SERVER:8554/in/KEY`, or WebRTC/WHIP `http://SERVER:8080/in/KEY/whip`. The stream key is the password; **New stream key** replaces it and disconnects the old sender. Devices with only one address field take `rtmp://SERVER:1935/in/KEY`. RTMP, SRT and RTSP sending is not encrypted, so use it on your own network or a VPN |
 | Other address | Streams the server fetches: `srt://`, `rtmp://`, `rtsp://`, `http(s)://` (HLS) |
 
@@ -71,10 +73,10 @@ Every input is turned into one stream on the server, and every output is made fr
 | HLS, WebRTC, RTMP, SRT, RTSP | Switches on each channel; addresses under **Addresses** |
 | Website and player page | See Website below |
 | Multicast | RTP or plain UDP (MPEG-TS), announced with SAP; see Multicast below |
-| AES67, NDI | See below |
+| AES67, NDI, OMT, TR-10 | See below |
 | Send to another server | Edit → Add destination: `rtmp://`, `rtmps://`, `srt://`, `rtsp://`, or a decoder at `udp://address:port` (MPEG-TS) or `rtp://address:port` |
 
-Raw NDI pictures and everything browsers cannot play (MPEG-2, interlaced, VP8 from WebRTC) are converted to H.264; H.264 that browsers can play is passed through.
+Raw pictures (NDI, OMT, JPEG XS, uncompressed) and everything browsers cannot play (MPEG-2, interlaced, VP8 from WebRTC) are converted to H.264; H.264 that browsers can play is passed through.
 
 **Graphics chips:** Settings › "Video conversion runs on" chooses the processor or a graphics chip: NVIDIA (NVENC), Intel Quick Sync, or Intel/AMD through VA-API (`/dev/dri/renderD128`). With a chip, the whole conversion stays on it: decoding, deinterlacing, scaling and encoding, and only the preview picture every 2 s comes back to the processor. At start the server tries this with a short H.264 and a short MPEG-2 test clip per chip and logs `GPU chains: …`; a format the chip cannot decode is decoded by the processor as before. `install.sh` sets this up for Intel and AMD; with Docker use `docker-compose.gpu.yml` (Intel only). By hand: install the VA-API driver (`intel-media-va-driver-non-free` on Debian/Ubuntu, or `intel-media-va-driver`) and give the server's user access to `/dev/dri` (group `render`). Older Intel chips may offer only VA-API and not Quick Sync; the automatic choice then takes VA-API. Encoders such as OBS should send H.264 without B-frames (and with a keyframe every 2 s) so that a channel with WebRTC can be passed through instead of converted.
 
@@ -130,6 +132,24 @@ Edges and master talk over HTTPS and RTSPS with their own certificates, so the c
 - For 1080p50/60 over NDI, give UDP a larger send buffer, otherwise Linux drops packets that NDI has to send again: `sudo sysctl -w net.core.wmem_default=1048576 net.core.wmem_max=8388608` (and the same two lines in `/etc/sysctl.d/90-ndi.conf` to keep them).
 - NDI HX (compressed H.264/H.265 NDI) needs NDI's Advanced SDK and is not built.
 
+### OMT
+
+- The **OMT** switch on a channel offers it as an [Open Media Transport](https://openmediatransport.org) source on the local network, named `SERVER (Channel name)`, for vMix, OBS with the OMT plugin and others. Like NDI, it is converted only while somebody receives it. An OMT source can also be a channel's input, with 10 bit pictures when it has them.
+- Sources are found with mDNS, or through OMT's discovery server when its address is entered in Settings › OMT; then only there. A source on another network can also be entered as `host:port`. The server's sources listen on TCP ports 6400 to 6600.
+- The helper `omt-bridge` is this project's own program and contains `libvmx` (MIT license). `install.sh` and Docker build it; nothing has to be downloaded or accepted.
+
+### TR-10: JPEG XS, uncompressed, H.264 and H.265, with NMOS
+
+For professional AV-over-IP devices that follow the technical recommendations TR-10 of the [Video Services Forum](https://videoservicesforum.org/), which build on SMPTE ST 2110. Switch it on under **Settings → TR-10**. This software is not certified by anybody and claims no compatibility mark.
+
+- **Sending:** under **Edit → TR-10 output** choose the picture (JPEG XS, Uncompressed, H.264 or H.265), its size and rate, and the sound. Each goes to a multicast group of its own, from `239.255.40.1:5004` (picture) and `239.255.50.1:5004` (sound). **Addresses** shows the description (SDP) for receivers without NMOS.
+- **Receiving:** add a channel with the input type **TR-10**, then choose a sender from the list, paste an SDP, or connect it from an NMOS controller. The stream then goes out in every other format like any input.
+- **NMOS:** the server is an NMOS node (IS-04 v1.3, IS-05 v1.1, IS-11 v1.0) on port 8060. It registers with a registry it finds by DNS or mDNS, or at the address you enter; without a registry controllers find it directly. **NMOS has no password here** (IS-10 is not built): everyone who reaches port 8060 can see and connect the streams. Keep that port on the media network.
+- **Bandwidth of a 1080p60 picture:** JPEG XS at 4 bit per pixel about 510 Mbit/s, H.264 about 13 Mbit/s, uncompressed about 2.7 Gbit/s. A network port with 1 Gbit/s carries one JPEG XS picture, or 720p30 uncompressed. The interface refuses what does not fit. Use a wired network and switches with IGMP snooping and a querier.
+- **PTP:** when the network has a PTP clock and the server's network port has a hardware clock, the streams follow it. `install.sh` sets up `ptp4l` for this as the service `polytron-ptp`; it only follows a clock and never offers one. Set the domain under **Settings → PTP domain** (127 as SMPTE ST 2059-2, AES67 devices often use 0). Without a clock on the network the streams follow this machine, which the recommendations allow. In Docker the streams always follow this machine. AES67 sound uses the system clock and has its own setting, see above.
+- **JPEG XS is covered by patents** (pool: Vectis IP); H.264 and H.265 have patent pools too. Whoever sells or operates a product with them has to clear that. `JXS=no sh install.sh` builds everything without JPEG XS. The library (SVT-JPEG-XS) is under the BSD-2-Clause-Patent license. JPEG XS needs an x86 processor.
+- **Not supported:** content protection (HDCP, so protected streams cannot be received), encryption (PEP), forward error correction, redundant streams (ST 2022-7), USB and serial data, InfoFrames, compressed or AES3 sound, more than one picture and one sound stream per channel. H.265 encoded by an Intel or AMD chip carries no buffer timing data (HRD), because the driver does not write any.
+
 ### Without a Polytron
 
 ```sh
@@ -156,11 +176,15 @@ Use Docker inside WSL 2 for development with the test channels. Real multicast f
 | 8554 TCP | RTSP, viewing (channels with RTSP on) and encoders sending |
 | 9875 UDP out | SAP announcements to `239.255.255.255` |
 | 5353 UDP, 5960 and up TCP | NDI: sources are announced with mDNS, each channel is sent from its own port |
+| 8060 TCP | NMOS (only with TR-10 switched on) |
+| 6400 to 6600 TCP | OMT sources |
+| 319 and 320 UDP | PTP, multicast (only with TR-10 switched on and a network port with a clock) |
+| 5004 and 5005 UDP | TR-10 pictures and sound, multicast in and out (`239.255.40.x`, `239.255.50.x`, or the groups set per channel) |
 | 5004 UDP out | Multicast channels and AES67 (`239.255.20.x`, `239.255.30.x`, or the groups set per channel) |
 
 ## Develop
 
-Go 1.24 or newer, no other Go packages. `ffmpeg`, `ffprobe` and `mediamtx` 1.23.0 must be installed.
+Go 1.24 or newer, no other Go packages. `ffmpeg`, `ffprobe` and `mediamtx` 1.23.0 must be installed. `sh tools/helpers.sh /usr/local/bin` builds the helpers for TR-10 and OMT (needs git, make, cmake, nasm, gcc and g++).
 
 ```sh
 go test ./...

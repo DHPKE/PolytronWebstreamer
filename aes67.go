@@ -155,7 +155,7 @@ func (b *pcmBuffer) take(out []byte) bool {
 // sendAES67 reads raw PCM (s24be, 48 kHz, stereo) and sends it as AES67 until
 // the input ends or stays silent. Returning makes the caller restart FFmpeg.
 func sendAES67(r io.Reader, group string, ifaceIP string, ttl int, onSend func()) error {
-	ip, port, err := splitGroup(group)
+	ip, port, err := splitGroup(group, false)
 	if err != nil {
 		return err
 	}

@@ -6,6 +6,7 @@ set -eu
 MEDIAMTX_VERSION=1.23.0
 NAME=polytron-webstreamer
 DATA=/var/lib/$NAME
+LIB=/usr/local/lib/$NAME
 
 fail() { echo "install.sh: $*" >&2; exit 1; }
 step() { echo "== $*"; }
@@ -35,7 +36,7 @@ available() { apt-cache policy "$1" | grep -q 'Candidate: [0-9]'; }
 step "Packages"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-packages="ca-certificates curl ffmpeg golang-go"
+packages="ca-certificates curl ffmpeg golang-go git make gcc g++ cmake nasm linuxptp"
 case "$(cat /sys/class/drm/renderD128/device/vendor 2>/dev/null || true)" in
 0x8086)
 	# Many Intel chips can only encode with the driver from Debian's "non-free" section.
@@ -81,6 +82,20 @@ if [ -x /usr/local/bin/ndi-bridge ]; then
 	fi
 fi
 
+# The helpers for TR-10 and OMT, with their libraries: a few minutes, so only when something changed.
+stamp=$(sh tools/helpers.sh --stamp)
+if [ "$(cat $LIB/helpers 2>/dev/null || true)" != "$stamp" ] || [ ! -x /usr/local/bin/tr10-bridge ] || [ ! -x /usr/local/bin/omt-bridge ]; then
+	step "Helpers for TR-10 and OMT (this can take some minutes)"
+	if sh tools/helpers.sh "$tmp/helpers"; then
+		put 755 "$tmp/helpers/tr10-bridge" /usr/local/bin/tr10-bridge
+		put 755 "$tmp/helpers/omt-bridge" /usr/local/bin/omt-bridge
+		install -d -m 755 $LIB
+		echo "$stamp" >$LIB/helpers
+	else
+		echo "TR-10 and OMT: the helpers could not be built, the server runs without the new ones."
+	fi
+fi
+
 step "Service"
 id polytron >/dev/null 2>&1 ||
 	useradd --system --user-group --home-dir $DATA --shell /usr/sbin/nologin polytron
@@ -97,7 +112,20 @@ if ! cmp -s tools/journald.conf $log; then
 	install -D -m 644 tools/journald.conf $log
 	systemctl restart systemd-journald
 fi
+if ! cmp -s tools/sysctl.conf /etc/sysctl.d/80-$NAME.conf; then
+	install -m 644 tools/sysctl.conf /etc/sysctl.d/80-$NAME.conf
+	sysctl -q -p /etc/sysctl.d/80-$NAME.conf || true # not allowed in some containers
+fi
+# The clock of the network for TR-10: a service of its own, which only listens until there is one.
+install -D -m 755 tools/ptp/ptp.sh $LIB/ptp.sh
+install -m 644 tools/ptp/polytron-ptp.service /etc/systemd/system/polytron-ptp.service
+if ! cmp -s tools/ptp/60-polytron-ptp.rules /etc/udev/rules.d/60-polytron-ptp.rules; then
+	install -D -m 644 tools/ptp/60-polytron-ptp.rules /etc/udev/rules.d/60-polytron-ptp.rules
+	udevadm control --reload 2>/dev/null && udevadm trigger --subsystem-match=ptp 2>/dev/null || true
+fi
 systemctl daemon-reload
+systemctl enable --quiet polytron-ptp
+systemctl restart polytron-ptp || echo "PTP: the service polytron-ptp does not start; TR-10 then uses this machine's own clock."
 systemctl enable --quiet $NAME
 # This waits until the server says that it is ready, after the start-up test of the graphics chip.
 systemctl restart $NAME || fail "the server does not start; see: journalctl -u $NAME"

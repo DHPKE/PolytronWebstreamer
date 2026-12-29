@@ -91,7 +91,7 @@
     <label>Address or range
       <input id="scan-address" placeholder="224.2.2.1:1234-1250" required autocomplete="off" spellcheck="false">
     </label>
-    <p class="hint">One address such as 224.2.2.1:1234. Several ports of one address: 224.2.2.1:1234-1250 or 224.2.2.1:1234,1236,1240. Several addresses: 239.1.1.1-20:1234. Plain UDP is assumed; addresses starting with rtp, srt, rtmp, rtsp or http also work. Type <b>ndi</b> to find the NDI sources on the network.</p>
+    <p class="hint">One address such as 224.2.2.1:1234. Several ports of one address: 224.2.2.1:1234-1250 or 224.2.2.1:1234,1236,1240. Several addresses: 239.1.1.1-20:1234. Plain UDP is assumed; addresses starting with rtp, srt, rtmp, rtsp or http also work. Type <b>ndi</b> or <b>omt</b> to find the NDI or OMT sources on the network.</p>
     <p class="error" role="alert"></p>
     <div class="actions"><button type="button" id="add-encoder" title="A channel that OBS, vMix or a hardware encoder sends to, with RTMP, SRT, RTSP or WebRTC">Channel for an encoder</button><span class="grow"></span><button type="button" data-close>Cancel</button><button class="primary" id="scan-button">Find channels</button></div>
   </form>
@@ -202,10 +202,28 @@
       <label>PTP clock <input name="ptpClock" placeholder="00-1D-C1-FF-FE-12-34-56:0" autocomplete="off" spellcheck="false"></label>
       <p class="hint">The grandmaster ID and domain, as the audio devices show them. Empty: announced as traceable time.</p>
     </div>
+    <h3>TR-10: JPEG XS, uncompressed, H.264 and H.265</h3>
+    <p class="hint" id="tr10-settings-state" hidden></p>
+    <label class="switch"><input type="checkbox" name="tr10"> Send and receive over TR-10, with NMOS</label>
+    <div id="tr10-settings" class="stack">
+      <p class="hint">For professional AV-over-IP devices that follow VSF TR-10 or SMPTE ST 2110. Uses the network port for multicast above. One 1080p60 picture needs about 510 Mbit/s as JPEG XS (13 as H.264): use a wired network whose switches handle multicast (IGMP snooping).</p>
+      <p class="hint">NMOS lets controllers on the network find, switch and connect the TR-10 streams of this server. It has no password: everyone who reaches its port can do that.</p>
+      <div class="addr">
+        <label>NMOS registry is found by <select name="tr10Browse"><option value="">DNS, then mDNS</option><option value="dns">DNS only</option><option value="mdns">mDNS only</option></select></label>
+        <label>or is at <input name="tr10Registry" placeholder="192.168.1.20:8010" autocomplete="off" spellcheck="false"></label>
+        <label>NMOS port <input name="tr10Port" inputmode="numeric" placeholder="8060" autocomplete="off"></label>
+      </div>
+      <p class="hint" id="nmos-state"></p>
+      <label>PTP domain <input name="tr10PTP" inputmode="numeric" placeholder="127" autocomplete="off"></label>
+      <p class="hint">When the network has a PTP clock in this domain, the streams follow it. AES67 devices often use domain 0. <span id="ptp-state"></span></p>
+    </div>
     <h3>NDI</h3>
     <p class="hint" id="ndi-settings-state"></p>
     <label>NDI Discovery Server <input name="ndiDiscovery" placeholder="10.1.1.10 or 10.1.1.10:5959" autocomplete="off" spellcheck="false"></label>
     <p class="hint">The address from NDI Access Manager › Advanced › Discovery Server; several separated by commas. NDI inputs then also find sources registered there, and this server's NDI outputs are announced only there, not on the local network. Empty: sources on the local network only. Saving restarts the NDI inputs and outputs.</p>
+    <h3>OMT</h3>
+    <label>OMT discovery server <input name="omtDiscovery" placeholder="10.1.1.10 or 10.1.1.10:6399" autocomplete="off" spellcheck="false"></label>
+    <p class="hint">Only when your OMT programs use a discovery server (their setting <b>DiscoveryServer</b>). OMT sources are then found and announced only there. Empty: on the local network.</p>
     <p class="error" role="alert"></p>
     <div class="actions"><button type="button" id="sign-out" class="left">Sign out</button><button type="button" data-close>Cancel</button><button class="primary">Save</button></div>
   </form>
@@ -219,17 +237,22 @@
     <h3>Input</h3>
     <div class="addr">
       <label>Type
-        <select name="inType"><option value="udp">UDP</option><option value="rtp">RTP</option><option value="ndi">NDI</option><option value="push">Encoder sends here</option><option value="other">Other address</option></select></label>
+        <select name="inType"><option value="udp">UDP</option><option value="rtp">RTP</option><option value="ndi">NDI</option><option value="omt">OMT</option><option value="tr10">TR-10</option><option value="push">Encoder sends here</option><option value="other">Other address</option></select></label>
       <label class="in-ip">Multicast address <input name="inHost" placeholder="224.2.2.1" autocomplete="off" spellcheck="false"></label>
       <label class="in-ip">Port <input name="inPort" inputmode="numeric" placeholder="1234" autocomplete="off"></label>
-      <label class="in-ndi">NDI source <input name="inNDI" list="ndi-sources" placeholder="STUDIO (Camera 1)" autocomplete="off" spellcheck="false"></label>
-      <button type="button" class="in-ndi" id="in-ndi-find">Find</button>
+      <label class="in-source"><span id="in-source-name">NDI source</span> <input name="inSource" list="in-sources" placeholder="STUDIO (Camera 1)" autocomplete="off" spellcheck="false"></label>
+      <button type="button" class="in-source" id="in-source-find">Find</button>
       <label class="in-other">Address <input name="inURL" placeholder="srt://server:9000" autocomplete="off" spellcheck="false"></label>
     </div>
-    <datalist id="ndi-sources"></datalist>
+    <datalist id="in-sources"></datalist>
     <div class="in-push">
       <div id="in-push-links" class="links"></div>
       <button type="button" id="in-push-key">New stream key</button>
+    </div>
+    <div class="in-tr10 stack">
+      <div class="row"><label class="grow">Senders on the network <select id="tr10-found"><option value="">Search first, or paste the SDP below</option></select></label><button type="button" id="tr10-search">Search</button></div>
+      <label>Description of the picture (SDP) <textarea name="trVideoSDP" rows="4" spellcheck="false" class="mono"></textarea></label>
+      <label>Description of the sound (SDP), empty: no sound <textarea name="trAudioSDP" rows="3" spellcheck="false" class="mono"></textarea></label>
     </div>
     <p class="hint" id="in-hint"></p>
     <h3>Multicast output</h3>
@@ -245,6 +268,26 @@
       <label>Port <input name="acPort" inputmode="numeric" placeholder="5004" autocomplete="off"></label>
     </div>
     <p class="hint">For VLC and decoders on the local network, announced with SAP. RTP suits most decoders; UDP is plain MPEG-TS over UDP, as the Polytron sends it. Several channels can share an address with different ports (two apart, such as 5004 and 5006). Empty: a free address is chosen.</p>
+    <div id="channel-tr10" class="stack">
+      <h3>TR-10 output</h3>
+      <div class="addr three">
+        <label>Picture <select name="trVideo"><option value="">Off</option><option value="jxs">JPEG XS</option><option value="raw">Uncompressed</option><option value="h264">H.264</option><option value="h265">H.265</option></select></label>
+        <label>Size and rate <select name="trFormat"></select></label>
+        <label>Quality <select name="trBPP"><option value="2">2 bit per pixel</option><option value="3">3 bit per pixel</option><option value="0">4 bit per pixel</option><option value="6">6 bit per pixel</option><option value="8">8 bit per pixel</option></select></label>
+        <label>Mbit/s <input name="trMbit" inputmode="decimal" placeholder="Automatic" autocomplete="off"></label>
+      </div>
+      <div class="addr">
+        <span class="label">Picture goes to</span>
+        <label>Multicast address <input name="trvHost" placeholder="Automatic" autocomplete="off" spellcheck="false"></label>
+        <label>Port <input name="trvPort" inputmode="numeric" placeholder="5004" autocomplete="off"></label>
+      </div>
+      <div class="addr">
+        <label class="switch"><input type="checkbox" name="trAudio"> Sound (PCM)</label>
+        <label>Multicast address <input name="traHost" placeholder="Automatic" autocomplete="off" spellcheck="false"></label>
+        <label>Port <input name="traPort" inputmode="numeric" placeholder="5004" autocomplete="off"></label>
+      </div>
+      <p class="hint" id="tr10-need"></p>
+    </div>
     <h3>Send to another server</h3>
     <p class="hint">For example YouTube, another RTMP, SRT or RTSP server, or a decoder at udp://address:port (MPEG-TS) or rtp://address:port.</p>
     <div id="pushes"></div>
@@ -303,6 +346,7 @@
   <h2>Addresses</h2>
   <div id="link-list"></div>
   <p id="links-sap" class="hint" hidden>Multicast is announced with SAP: in VLC open View › Playlist › Local Network › Network streams (SAP). It only reaches devices on the same network, or behind routers set up for multicast.</p>
+  <p id="links-tr10" class="hint" hidden>TR-10 receivers without NMOS need the description (SDP) of each stream: paste it there, or give them its address on this server.</p>
   <p id="links-edges" class="hint" hidden>The player page and the HLS address send each viewer to the least busy edge. RTMP and SRT devices stay on the server they connect to: give them an edge's address instead of this one to take load off the master.</p>
   <div class="actions"><button type="button" data-close>Close</button></div>
 </dialog>

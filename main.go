@@ -68,6 +68,16 @@ func main() {
 		log.Printf("NDI settings: %v", err)
 	}
 	detectNDI(work)
+	detectOMT(work)
+	omtNet.useServer(store.get().OMTDiscovery)
+	go omtNet.run(work)
+	detectTR10(work)
+	manager.detectTR10Coders()
+	nmos := newNMOSService(manager)
+	nmosCtx, stopNMOS := context.WithCancel(work)
+	nmosDone := make(chan struct{})
+	go func() { nmos.run(nmosCtx); close(nmosDone) }()
+	go ptp.run(work, manager, *dataDir)
 	manager.apply()
 
 	_, port, err := net.SplitHostPort(*listen)
@@ -92,7 +102,7 @@ func main() {
 	announcing := make(chan struct{})
 	go func() { announcer.run(announceCtx); close(announcing) }()
 
-	web := &Server{store: store, manager: manager, cluster: cluster, certs: certs, announcer: announcer, sessions: map[string]time.Time{}}
+	web := &Server{store: store, manager: manager, cluster: cluster, certs: certs, announcer: announcer, nmos: nmos, sessions: map[string]time.Time{}}
 	handler := web.handler()
 	newServer := func(addr string) *http.Server {
 		return &http.Server{Addr: addr, Handler: handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute,
@@ -135,7 +145,9 @@ func main() {
 	for _, srv := range servers {
 		srv.Close()
 	}
+	stopNMOS()
 	manager.stopAll()
+	<-nmosDone // the registry has taken us off its list
 	stopAnnouncing()
 	<-announcing
 	announcer.close() // receivers drop the channels from their lists

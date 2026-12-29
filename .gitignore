@@ -2,3 +2,7 @@ data/
 dist/
 /streamserver
 /tools/ndi-bridge/ndi-bridge
+/tools/tr10-bridge/tr10-bridge
+/tools/tr10-bridge/tr10-test
+/tools/omt-bridge/omt-bridge
+/tools/omt-bridge/build/

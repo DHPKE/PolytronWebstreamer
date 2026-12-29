@@ -30,9 +30,12 @@ type Outputs struct {
 	SRT    bool `json:"srt"`
 	RTSP   bool `json:"rtsp"`
 	NDI    bool `json:"ndi"` // master only, needs the ndi-bridge helper
+	OMT    bool `json:"omt"` // master only, needs the omt-bridge helper
 }
 
-func (o Outputs) any() bool { return o.HLS || o.WebRTC || o.RTMP || o.SRT || o.RTSP || o.NDI }
+func (o Outputs) any() bool {
+	return o.HLS || o.WebRTC || o.RTMP || o.SRT || o.RTSP || o.NDI || o.OMT
+}
 
 // Push sends a channel to another server, such as YouTube.
 type Push struct {
@@ -54,6 +57,9 @@ type Channel struct {
 	Pushes  []Push  `json:"pushes"`
 	// Multicast is sent only by a master, on the local network.
 	Multicast Multicast `json:"multicast"`
+	// TR-10 streams, only on a master, see tr10.go.
+	TR10   TR10Output `json:"tr10"`
+	TR10In TR10Input  `json:"tr10In"`
 }
 
 func (c Channel) clone() Channel {
@@ -74,12 +80,14 @@ type Config struct {
 	InputPort     string `json:"inputPort,omitempty"`
 	MulticastPort string `json:"multicastPort,omitempty"`
 
-	MulticastTTL int       `json:"multicastTTL"` // how many routers multicast may cross
-	AES67        bool      `json:"aes67"`        // AES67 sound is offered; off by default, it needs a PTP network
-	PTPClock     string    `json:"ptpClock"`     // PTP grandmaster for AES67, empty: traceable
-	NDIDiscovery string    `json:"ndiDiscovery"` // NDI Discovery Servers, "host[:port],…"; empty: mDNS only
-	Channels     []Channel `json:"channels"`     // on an edge: a copy of the master's channels
-	Site         Site      `json:"site"`         // the public website (master only)
+	MulticastTTL int        `json:"multicastTTL"` // how many routers multicast may cross
+	AES67        bool       `json:"aes67"`        // AES67 sound is offered; off by default, it needs a PTP network
+	PTPClock     string     `json:"ptpClock"`     // PTP grandmaster for AES67, empty: traceable
+	NDIDiscovery string     `json:"ndiDiscovery"` // NDI Discovery Servers, "host[:port],…"; empty: mDNS only
+	OMTDiscovery string     `json:"omtDiscovery"` // OMT's discovery server, "host:port"; empty: mDNS
+	TR10         TR10Config `json:"tr10"`
+	Channels     []Channel  `json:"channels"` // on an edge: a copy of the master's channels
+	Site         Site       `json:"site"`     // the public website (master only)
 
 	Edges  []Edge      `json:"edges,omitempty"`  // master: edges it accepted
 	EdgeID string      `json:"edgeID,omitempty"` // edge: its name for the master
@@ -280,7 +288,7 @@ func hasControl(s string) bool {
 }
 
 // normalizeInput accepts "239.1.1.1:1234" as well as full addresses,
-// "ndi://MACHINE (Source)" for an NDI source, and "push" for a channel that
+// "ndi://MACHINE (Source)" for an NDI source, "omt://…" for an OMT source, and "push" for a channel that
 // encoders send to (see settlePush).
 func normalizeInput(s string) (string, error) {
 	s = strings.TrimSpace(s)
@@ -297,6 +305,12 @@ func normalizeInput(s string) (string, error) {
 			return "", errors.New("enter the name of the NDI source, for example STUDIO (Camera 1)")
 		}
 		return ndiScheme + name, nil
+	}
+	if name, ok := cutPrefixFold(s, omtScheme); ok {
+		return normalizeOMT(name)
+	}
+	if strings.EqualFold(s, "tr10") || strings.EqualFold(s, tr10Scheme) {
+		return tr10Scheme, nil // what it receives is in Channel.TR10In
 	}
 	if strings.EqualFold(s, "push") {
 		return pushScheme, nil

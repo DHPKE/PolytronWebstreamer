@@ -1,0 +1,782 @@
+package main
+
+// NMOS of the Advanced Media Workflow Association: how controllers on the
+// network find the TR-10 streams of this server and connect them (VSF
+// TR-10-8). This file holds the state and the resources of IS-04 (discovery),
+// nmos_http.go the interface with IS-05 (connections) and IS-11 (stream
+// compatibility), nmos_registry.go the registration and the search.
+//
+// Everything here is made from what the backend (tr10_nmos.go) tells: the
+// senders and receivers with their switches and descriptions.
+
+import (
+	"context"
+	"crypto/sha1"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// NMOSSender is a stream this server sends or could send.
+type NMOSSender struct {
+	ID    string
+	Key   string // of flow and source, stays the same like the ID
+	Label string // the channel's name
+	Role  string // Video or Audio
+	Info  StreamInfo
+	On    bool
+	Input bool // the channel has a signal
+}
+
+// NMOSReceiver is an input that waits for a stream or receives one.
+type NMOSReceiver struct {
+	ID     string
+	Label  string
+	Kind   string // video or audio
+	Role   string
+	On     bool
+	SDP    string
+	Sender string // NMOS ID
+	Group  string // what is received, empty: nothing yet
+	Port   int
+	Source string
+	Info   *StreamInfo // what the SDP says
+}
+
+// NMOSBackend carries out what controllers want.
+type NMOSBackend interface {
+	Senders() []NMOSSender
+	Receivers() []NMOSReceiver
+	// SetSender switches a stream and moves it. An empty group asks for an automatic one.
+	SetSender(id, group string, port int, on bool) error
+	SetReceiver(id string, r TR10Receive) error
+	// Adapt changes the format of a sender until the next start; an empty kind goes back to the settings.
+	Adapt(id, kind, format string) error
+	Formats(id string) []StreamInfo // what Adapt could give, the present one first
+	Adapted(id string) bool
+}
+
+type NMOSConfig struct {
+	NodeID, Label, IP string
+	Port              int
+	Registry          string // host:port, empty: look for one
+	Browse            string // "", dns or mdns
+	MAC, PortName     string
+	Clock             ptpState
+}
+
+type obj = map[string]any
+
+const (
+	nmosNode    = "/x-nmos/node/v1.3"
+	nmosConnect = "/x-nmos/connection/v1.1"
+	nmosCompat  = "/x-nmos/streamcompatibility/v1.0"
+	nmosPort    = 8060
+)
+
+// resource is one IS-04 resource as it was last published.
+type resource struct {
+	kind    string // node, device, source, flow, sender, receiver
+	id      string
+	body    obj
+	content string // without the version, to notice changes
+	version string
+}
+
+// activation is the state of IS-05's "activation" object.
+type activation struct {
+	Mode      *string `json:"mode"`
+	Requested *string `json:"requested_time"`
+	Time      *string `json:"activation_time"`
+}
+
+// endpoint is what IS-05 keeps for a sender or a receiver.
+type endpoint struct {
+	kind           string // sender or receiver
+	staged, active connection
+	stagedAct      activation
+	activeAct      activation
+	timer          *time.Timer
+	seen           string // the backend's settings the active ones came from
+	touched        bool   // an activation needs a new version, also when nothing changed
+
+	constraints []obj // IS-11, of senders
+}
+
+type connection struct {
+	Peer   *string // receiver_id or sender_id
+	Enable bool
+	Params obj
+	SDP    *string // transport file of a receiver
+	Type   *string
+}
+
+func (c connection) clone() connection {
+	p := obj{}
+	for k, v := range c.Params {
+		p[k] = v
+	}
+	c.Params = p
+	return c
+}
+
+type NMOS struct {
+	cfg     NMOSConfig
+	backend NMOSBackend
+	changed chan struct{}
+
+	mu        sync.Mutex
+	senders   map[string]NMOSSender
+	receivers map[string]NMOSReceiver
+	ends      map[string]*endpoint
+	resources map[string]*resource
+	order     []string // of resources, parents first
+	last      time.Time
+	started   string               // version of the receivers' abilities
+	caps      map[string][2]string // of the senders: content and version
+
+	reg  registration
+	dns  *mdns
+	look *lookout
+}
+
+func newNMOS(cfg NMOSConfig, b NMOSBackend) *NMOS {
+	n := &NMOS{cfg: cfg, backend: b, changed: make(chan struct{}, 1),
+		ends: map[string]*endpoint{}, resources: map[string]*resource{}, caps: map[string][2]string{}}
+	n.started = n.stamp()
+	n.refresh()
+	return n
+}
+
+// Changed says that something about the streams may be different.
+func (n *NMOS) Changed() {
+	select {
+	case n.changed <- struct{}{}:
+	default:
+	}
+}
+
+// stamp is a new version: the time in TAI, later than all before.
+func (n *NMOS) stamp() string {
+	t := taiNow()
+	if !t.After(n.last) {
+		t = n.last.Add(time.Nanosecond)
+	}
+	n.last = t
+	return taiText(t)
+}
+
+func taiText(t time.Time) string { return fmt.Sprintf("%d:%09d", t.Unix(), t.Nanosecond()) }
+
+// nmosID makes a UUID (version 5) that is always the same for a server and a name.
+func nmosID(node, name string) string {
+	space, _ := hex.DecodeString(strings.ReplaceAll(node, "-", ""))
+	h := sha1.Sum(append(space, name...))
+	b := h[:16]
+	b[6], b[8] = b[6]&0x0f|0x50, b[8]&0x3f|0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:])
+}
+
+func (n *NMOS) deviceID() string { return nmosID(n.cfg.NodeID, "device") }
+func (n *NMOS) base() string {
+	return "http://" + net.JoinHostPort(n.cfg.IP, strconv.Itoa(n.cfg.Port))
+}
+
+// refresh takes over what the backend has now. Resources that changed get a
+// new version, and the registry learns about them.
+func (n *NMOS) refresh() {
+	n.mu.Lock() // also while asking: an older state must not come after a newer one
+	defer n.mu.Unlock()
+	senders, receivers := n.backend.Senders(), n.backend.Receivers()
+	n.senders, n.receivers = map[string]NMOSSender{}, map[string]NMOSReceiver{}
+	have := map[string]bool{}
+	for _, s := range senders {
+		n.senders[s.ID], have[s.ID] = s, true
+		n.followSender(s)
+	}
+	for _, r := range receivers {
+		n.receivers[r.ID], have[r.ID] = r, true
+		n.followReceiver(r)
+	}
+	for id, e := range n.ends {
+		if !have[id] {
+			if e.timer != nil {
+				e.timer.Stop()
+			}
+			delete(n.ends, id)
+		}
+	}
+	n.publish()
+	n.reg.wake()
+}
+
+func (n *NMOS) followSender(s NMOSSender) {
+	n.follow(s.ID, "sender", s.On, obj{"source_ip": n.cfg.IP, "destination_ip": s.Info.Group, "source_port": tr10SourcePort,
+		"destination_port": s.Info.Port, "rtp_enabled": true}, nil, "")
+}
+
+func (n *NMOS) followReceiver(r NMOSReceiver) {
+	p := obj{"source_ip": nil, "multicast_ip": nil, "interface_ip": n.cfg.IP, "destination_port": 5004, "rtp_enabled": true, "ext_link_offset_delay": 0}
+	if r.Group != "" {
+		p["multicast_ip"], p["destination_port"] = r.Group, r.Port
+	}
+	if r.Source != "" {
+		p["source_ip"] = r.Source
+	}
+	var sdp *string
+	if r.SDP != "" {
+		sdp = &r.SDP
+	}
+	n.follow(r.ID, "receiver", r.On, p, sdp, r.Sender)
+}
+
+// follow brings an endpoint in line with the backend, unless it is already:
+// what a controller activated comes back from the backend unchanged.
+func (n *NMOS) follow(id, kind string, on bool, params obj, sdp *string, peer string) {
+	e := n.ends[id]
+	text, _ := json.Marshal([]any{on, params, sdp, peer})
+	if e != nil && e.seen == string(text) {
+		return
+	}
+	c := connection{Enable: on, Params: params, SDP: sdp}
+	if sdp != nil {
+		c.Type = ptr("application/sdp")
+	}
+	if peer != "" {
+		c.Peer = &peer
+	}
+	if e == nil {
+		e = &endpoint{kind: kind}
+		n.ends[id] = e
+	} else {
+		if kind == "sender" {
+			c.Peer = e.active.Peer
+		}
+		if !on && !e.active.Enable { // switched off in other words
+			c.Params["rtp_enabled"] = e.active.Params["rtp_enabled"]
+		}
+	}
+	e.seen, e.active = string(text), c
+	n.delay(id, e)
+	if e.timer == nil && !e.touched { // an activation keeps what was staged
+		e.staged = e.active.clone()
+	}
+}
+
+func ptr[T any](v T) *T { return &v }
+
+// linkOffset is the delay of a receiver in microseconds: until a picture or a
+// packet of sound is complete, with the time it waits for late packets. It
+// cannot be changed, so it is both the smallest and the largest value.
+func linkOffset(r NMOSReceiver) int {
+	if r.Info == nil {
+		return 0
+	}
+	if r.Kind == "audio" {
+		return 10_000
+	}
+	return int(int64(r.Info.RateD)*1_000_000/int64(max(r.Info.RateN, 1))) + 2000
+}
+
+func (n *NMOS) receiving(id string, e *endpoint) bool {
+	return e.active.Enable && e.active.Params["rtp_enabled"] == true && n.receivers[id].Info != nil
+}
+
+func (n *NMOS) delay(id string, e *endpoint) {
+	if e.kind != "receiver" {
+		return
+	}
+	e.active.Params["ext_link_offset_delay"] = 0
+	if n.receiving(id, e) {
+		e.active.Params["ext_link_offset_delay"] = linkOffset(n.receivers[id])
+	}
+}
+
+// publish builds the IS-04 resources and gives those that changed a new version.
+func (n *NMOS) publish() {
+	seen := map[string]bool{}
+	n.order = n.order[:0]
+	add := func(kind string, body obj) {
+		id := body["id"].(string)
+		text, _ := json.Marshal(body)
+		old := n.resources[id]
+		e := n.ends[id]
+		if old == nil || old.content != string(text) || e != nil && e.touched {
+			old = &resource{kind: kind, id: id, content: string(text), version: n.stamp()}
+			n.resources[id] = old
+		}
+		if e != nil {
+			e.touched = false
+		}
+		body["version"] = old.version
+		old.body = body
+		seen[id] = true
+		n.order = append(n.order, id)
+	}
+	c := n.cfg
+	device := n.deviceID()
+	mac := strings.ToLower(c.MAC)
+	tags := func(more obj) obj {
+		t := obj{"urn:x-nmos:tag:asset:manufacturer/v1.0": []string{"DHPKE"}, "urn:x-nmos:tag:asset:product/v1.0": []string{"Polytron Webstreamer"},
+			"urn:x-nmos:tag:asset:instance-id/v1.0": []string{c.NodeID}}
+		for k, v := range more {
+			t[k] = v
+		}
+		return t
+	}
+	add("node", obj{"id": c.NodeID, "label": c.Label, "description": "Polytron Webstreamer", "tags": tags(nil),
+		"href": n.base() + "/", "hostname": hostLabel(c.Label), "caps": obj{}, "services": []obj{},
+		"api":        obj{"versions": []string{"v1.3"}, "endpoints": []obj{{"host": c.IP, "port": c.Port, "protocol": "http", "authorization": false}}},
+		"clocks":     []obj{nmosClock(c.Clock)},
+		"interfaces": []obj{{"chassis_id": mac, "port_id": mac, "name": c.PortName}}})
+
+	var ids [2][]string
+	for id := range n.senders {
+		ids[0] = append(ids[0], id)
+	}
+	for id := range n.receivers {
+		ids[1] = append(ids[1], id)
+	}
+	for i := range ids {
+		sort.Strings(ids[i])
+		if ids[i] == nil {
+			ids[i] = []string{}
+		}
+	}
+	add("device", obj{"id": device, "label": c.Label, "description": "Polytron Webstreamer", "type": "urn:x-nmos:device:generic", "node_id": c.NodeID,
+		"tags": tags(obj{"urn:x-nmos:tag:asset:function/v1.0": []string{"Gateway"}}), "senders": ids[0], "receivers": ids[1],
+		"controls": []obj{{"type": "urn:x-nmos:control:sr-ctrl/v1.1", "href": n.base() + nmosConnect + "/", "authorization": false},
+			{"type": "urn:x-nmos:control:stream-compat/v1.0", "href": n.base() + nmosCompat + "/", "authorization": false}}})
+
+	group := func(label, role string) obj {
+		return obj{"urn:x-nmos:tag:grouphint/v1.0": []string{strings.ReplaceAll(label, ":", " ") + ":" + role}}
+	}
+	for _, id := range ids[0] {
+		s, i := n.senders[id], n.senders[id].Info
+		label := s.Label + " " + s.Role
+		source := obj{"id": nmosID(c.NodeID, "source/"+s.Key), "label": label, "description": "", "tags": obj{}, "caps": obj{},
+			"device_id": device, "parents": []string{}, "clock_name": "clk0", "format": "urn:x-nmos:format:" + i.Kind}
+		if i.Kind == "audio" {
+			source["channels"] = audioChannels(i.Channels)
+		} else {
+			source["grain_rate"] = obj{"numerator": i.RateN, "denominator": i.RateD}
+		}
+		add("source", source)
+	}
+	for _, id := range ids[0] {
+		s := n.senders[id]
+		add("flow", n.flow(s))
+	}
+	for _, id := range ids[0] {
+		s, e := n.senders[id], n.ends[id]
+		body := obj{"id": id, "label": s.Label + " " + s.Role, "description": "", "tags": group(s.Label, s.Role), "device_id": device,
+			"flow_id": nmosID(c.NodeID, "flow/"+s.Key), "transport": "urn:x-nmos:transport:rtp.mcast", "interface_bindings": []string{c.PortName},
+			"manifest_href": n.base() + nmosConnect + "/single/senders/" + id + "/transportfile",
+			"caps":          n.versioned(id, n.senderCaps(s)), "subscription": obj{"receiver_id": nil, "active": e.active.Enable}} // the ID is for unicast only
+		if s.Info.Kind == "video" {
+			body["st2110_21_sender_type"] = "2110TPW"
+			if s.Info.Codec == "h264" {
+				body["packet_transmission_mode"] = "non_interleaved_nal_units" // H.265 has this without saying
+			}
+			if s.Info.BitrateKbit > 0 {
+				body["bit_rate"] = s.Info.BitrateKbit
+			}
+		}
+		add("sender", body)
+	}
+	for _, id := range ids[1] {
+		r, e := n.receivers[id], n.ends[id]
+		caps := receiverCaps(r.Kind)
+		caps["version"] = n.started
+		peer := e.active.Peer
+		if !e.active.Enable {
+			peer = nil
+		}
+		add("receiver", obj{"id": id, "label": r.Label + " " + r.Role, "description": "", "tags": group(r.Label, r.Role), "device_id": device,
+			"format": "urn:x-nmos:format:" + r.Kind, "transport": "urn:x-nmos:transport:rtp.mcast", "interface_bindings": []string{c.PortName},
+			"caps": caps, "subscription": obj{"sender_id": peer, "active": e.active.Enable}})
+	}
+	for id := range n.resources {
+		if !seen[id] {
+			delete(n.resources, id)
+			delete(n.caps, id)
+		}
+	}
+}
+
+// nmosClock is the clock of the streams, the same as "ts-refclk" in the SDP.
+func nmosClock(p ptpState) obj {
+	if p.GM == "" {
+		return obj{"name": "clk0", "ref_type": "internal"}
+	}
+	return obj{"name": "clk0", "ref_type": "ptp", "traceable": p.Traceable, "version": "IEEE1588-2008", "gmid": strings.ToLower(p.GM), "locked": true}
+}
+
+func audioChannels(count int) []obj {
+	if count == 2 {
+		return []obj{{"label": "Left", "symbol": "L"}, {"label": "Right", "symbol": "R"}}
+	}
+	list := []obj{}
+	for i := 1; i <= count; i++ {
+		list = append(list, obj{"label": fmt.Sprintf("Channel %d", i), "symbol": fmt.Sprintf("U%02d", i)})
+	}
+	return list
+}
+
+func mediaType(i StreamInfo) string {
+	switch i.Codec {
+	case "jxs":
+		return "video/jxsv"
+	case "h264":
+		return "video/H264"
+	case "h265":
+		return "video/H265"
+	case "raw":
+		return "video/raw"
+	}
+	return "audio/" + i.Codec
+}
+
+func components(i StreamInfo) []obj {
+	c := func(name string, w, h int) obj {
+		return obj{"name": name, "width": w, "height": h, "bit_depth": i.Depth}
+	}
+	w, h := i.Width, i.Height
+	switch i.Sampling {
+	case "RGB":
+		return []obj{c("R", w, h), c("G", w, h), c("B", w, h)}
+	case "YCbCr-4:2:0":
+		return []obj{c("Y", w, h), c("Cb", w/2, h/2), c("Cr", w/2, h/2)}
+	case "YCbCr-4:4:4":
+		return []obj{c("Y", w, h), c("Cb", w, h), c("Cr", w, h)}
+	}
+	return []obj{c("Y", w, h), c("Cb", w/2, h), c("Cr", w/2, h)}
+}
+
+func (n *NMOS) flow(s NMOSSender) obj {
+	i := s.Info
+	f := obj{"id": nmosID(n.cfg.NodeID, "flow/"+s.Key), "label": s.Label + " " + s.Role, "description": "", "tags": obj{},
+		"source_id": nmosID(n.cfg.NodeID, "source/"+s.Key), "device_id": n.deviceID(), "parents": []string{},
+		"format": "urn:x-nmos:format:" + i.Kind, "media_type": mediaType(i)}
+	if i.Kind == "audio" {
+		f["sample_rate"] = obj{"numerator": i.Rate, "denominator": 1}
+		f["bit_depth"] = sampleDepth(i)
+		return f
+	}
+	f["grain_rate"] = obj{"numerator": i.RateN, "denominator": i.RateD}
+	f["frame_width"], f["frame_height"] = i.Width, i.Height
+	f["interlace_mode"], f["colorspace"], f["transfer_characteristic"] = "progressive", i.Colorimetry, i.TCS
+	f["components"] = components(i)
+	if i.Codec == "jxs" {
+		f["profile"], f["level"], f["sublevel"], f["bit_rate"] = i.Profile, i.Level, i.Sublevel, codestreamKbit(i)
+	} else if isCoded(i.Codec) { // BCP-006-02 and -03; parameter sets are in the stream, which is the default
+		f["profile"], f["level"], f["bit_rate"] = i.Profile, i.Level, codestreamKbit(i)
+	}
+	return f
+}
+
+// codestreamKbit is the bit rate of the pictures alone, without the packets around them.
+func codestreamKbit(i StreamInfo) int {
+	if isCoded(i.Codec) {
+		return (max(i.BitrateKbit-100, 0)*100 + 103) / 104 // see tr10WireKbit
+	}
+	perSecond := float64(i.RateN) / float64(max(i.RateD, 1))
+	packet := 1432.0 + 44
+	return int(float64(i.BitrateKbit)*1432/packet - 60*8*perSecond/1000)
+}
+
+func sampleDepth(i StreamInfo) int {
+	if i.Codec == "L16" {
+		return 16
+	}
+	return 24
+}
+
+// ---- abilities (BCP-004-01, BCP-004-02) and constraints (IS-11) ----
+
+const (
+	capFormat    = "urn:x-nmos:cap:format:"
+	capTransport = "urn:x-nmos:cap:transport:"
+	capMeta      = "urn:x-nmos:cap:meta:"
+)
+
+func enum(v ...any) obj         { return obj{"enum": v} }
+func rational(num, den int) obj { return obj{"numerator": num, "denominator": den} }
+
+// receiverCaps says what the helper can receive.
+func receiverCaps(kind string) obj {
+	if kind == "audio" {
+		return obj{"media_types": []string{"audio/L24", "audio/L16"}, "constraint_sets": []obj{{
+			capFormat + "media_type": enum("audio/L24", "audio/L16"), capFormat + "channel_count": obj{"minimum": 1, "maximum": 64},
+			capFormat + "sample_rate": enum(rational(48000, 1)), capFormat + "sample_depth": enum(16, 24), capTransport + "packet_time": enum(1, 0.125)}}}
+	}
+	picture := func(media, sampling string, depth int) obj {
+		return obj{capFormat + "media_type": enum(media), capFormat + "color_sampling": enum(sampling), capFormat + "component_depth": enum(depth),
+			capFormat + "frame_width": obj{"minimum": 320, "maximum": 4096}, capFormat + "frame_height": obj{"minimum": 240, "maximum": 2160},
+			capFormat + "grain_rate":     obj{"minimum": rational(24000, 1001), "maximum": rational(120, 1)},
+			capFormat + "interlace_mode": enum("progressive", "interlaced_tff")}
+	}
+	var sets []obj
+	var types []string
+	if tr10JXS {
+		types = append(types, "video/jxsv")
+		for _, s := range []obj{picture("video/jxsv", "YCbCr-4:2:2", 10), picture("video/jxsv", "RGB", 8)} {
+			s[capFormat+"profile"] = enum("High444.12", "Main444.12", "Main422.10", "Light422.10")
+			s[capFormat+"level"] = enum("1k-1", "2k-1", "4k-1", "4k-2", "4k-3")
+			s[capFormat+"sublevel"] = enum("Sublev2bpp", "Sublev3bpp", "Sublev4bpp", "Sublev6bpp", "Sublev9bpp", "Sublev12bpp")
+			s[capTransport+"packet_transmission_mode"] = enum("codestream", "slice_sequential")
+			sets = append(sets, s)
+		}
+	}
+	// FFmpeg reads these; profiles and levels include the lower ones.
+	for _, x := range []struct {
+		media, modes  string
+		profiles, lvl []any
+	}{
+		{"video/H264", "single_nal_unit non_interleaved_nal_units", []any{"BaselineConstrained", "Main", "High", "HighProgressive", "HighConstrained"},
+			[]any{"1", "1b", "1.1", "1.2", "1.3", "2", "2.1", "2.2", "3", "3.1", "3.2", "4", "4.1", "4.2", "5", "5.1", "5.2"}},
+		{"video/H265", "single_nal_unit non_interleaved_nal_units", []any{"Main", "Main10"},
+			[]any{"Main-1", "Main-2", "Main-2.1", "Main-3", "Main-3.1", "Main-4", "Main-4.1", "Main-5", "Main-5.1"}},
+	} {
+		types = append(types, x.media)
+		s := picture(x.media, "YCbCr-4:2:0", 8)
+		if x.media == "video/H265" {
+			s[capFormat+"component_depth"] = enum(8, 10)
+		}
+		s[capFormat+"interlace_mode"] = enum("progressive")
+		s[capFormat+"profile"], s[capFormat+"level"] = obj{"enum": x.profiles}, obj{"enum": x.lvl}
+		first, second, _ := strings.Cut(x.modes, " ")
+		s[capTransport+"packet_transmission_mode"] = enum(first, second)
+		sets = append(sets, s)
+	}
+	return obj{"media_types": append(types, "video/raw"), "constraint_sets": append(sets, picture("video/raw", "YCbCr-4:2:2", 10), picture("video/raw", "RGB", 8))}
+}
+
+// versioned adds to the abilities of a sender when they changed last.
+func (n *NMOS) versioned(id string, caps obj) obj {
+	text, _ := json.Marshal(caps)
+	if n.caps[id][0] != string(text) {
+		n.caps[id] = [2]string{string(text), n.stamp()}
+	}
+	caps["version"] = n.caps[id][1]
+	return caps
+}
+
+// senderCaps says which formats IS-11 can ask for.
+func (n *NMOS) senderCaps(s NMOSSender) obj {
+	i := s.Info
+	if i.Kind == "audio" {
+		return obj{"constraint_sets": []obj{{capFormat + "media_type": enum(mediaType(i)), capFormat + "channel_count": enum(i.Channels),
+			capFormat + "sample_rate": enum(rational(i.Rate, 1)), capFormat + "sample_depth": enum(sampleDepth(i)), capTransport + "packet_time": enum(float64(i.PtimeUS) / 1000)}}}
+	}
+	sets := []obj{}
+	at := map[string]int{}
+	for _, f := range n.backend.Formats(s.ID) {
+		key := fmt.Sprint(f.Codec, f.Width, "x", f.Height, f.Level, f.Sublevel)
+		if k, ok := at[key]; ok {
+			g := sets[k][capFormat+"grain_rate"].(obj)
+			g["enum"] = append(g["enum"].([]any), rational(f.RateN, f.RateD))
+			continue
+		}
+		at[key] = len(sets)
+		m := mediaType(f)
+		set := obj{capFormat + "media_type": enum(m), capFormat + "frame_width": enum(f.Width), capFormat + "frame_height": enum(f.Height),
+			capFormat + "grain_rate": enum(rational(f.RateN, f.RateD)), capFormat + "interlace_mode": enum("progressive"),
+			capFormat + "color_sampling": enum(f.Sampling), capFormat + "component_depth": enum(f.Depth), capFormat + "colorspace": enum(f.Colorimetry),
+			capFormat + "transfer_characteristic": enum(f.TCS)}
+		if f.Codec == "jxs" {
+			set[capFormat+"profile"], set[capFormat+"level"], set[capFormat+"sublevel"] = enum(f.Profile), enum(f.Level), enum(f.Sublevel)
+		} else if isCoded(f.Codec) {
+			set[capFormat+"profile"], set[capFormat+"level"] = enum(f.Profile), enum(f.Level)
+		}
+		sets = append(sets, set)
+	}
+	return obj{"constraint_sets": sets}
+}
+
+// parameters gives the values a stream has for the constraints this server knows.
+func parameters(i StreamInfo) map[string]any {
+	p := map[string]any{capFormat + "media_type": mediaType(i)}
+	if i.Kind == "audio" {
+		p[capFormat+"channel_count"], p[capFormat+"sample_rate"] = float64(i.Channels), float64(i.Rate)
+		p[capFormat+"sample_depth"], p[capTransport+"packet_time"] = float64(sampleDepth(i)), float64(i.PtimeUS)/1000
+		return p
+	}
+	set := func(name string, v any, known bool) {
+		if known {
+			p[name] = v
+		}
+	}
+	set(capFormat+"grain_rate", float64(i.RateN)/float64(max(i.RateD, 1)), i.RateN > 0)
+	set(capFormat+"frame_width", float64(i.Width), i.Width > 0)
+	set(capFormat+"frame_height", float64(i.Height), i.Height > 0)
+	set(capFormat+"component_depth", float64(i.Depth), i.Depth > 0)
+	set(capFormat+"color_sampling", i.Sampling, i.Sampling != "")
+	set(capFormat+"colorspace", i.Colorimetry, i.Colorimetry != "")
+	set(capFormat+"transfer_characteristic", i.TCS, i.TCS != "")
+	p[capFormat+"interlace_mode"] = map[bool]string{true: "interlaced_tff", false: "progressive"}[i.Interlaced]
+	if i.Codec != "raw" {
+		set(capFormat+"profile", i.Profile, i.Profile != "")
+		set(capFormat+"level", i.Level, i.Level != "")
+		set(capFormat+"sublevel", i.Sublevel, i.Sublevel != "")
+		set(capFormat+"bit_rate", float64(codestreamKbit(i)), i.BitrateKbit > 0)
+	}
+	if i.Codec != "raw" {
+		set(capTransport+"bit_rate", float64(i.BitrateKbit), i.BitrateKbit > 0)
+	}
+	return p
+}
+
+// constraintNames lists what a sender's constraints may be about.
+func constraintNames(kind string) []string {
+	list := []string{capMeta + "label", capMeta + "preference", capMeta + "enabled", capFormat + "media_type"}
+	if kind == "audio" {
+		return append(list, capFormat+"channel_count", capFormat+"sample_rate", capFormat+"sample_depth", capTransport+"packet_time")
+	}
+	return append(list, capFormat+"grain_rate", capFormat+"frame_width", capFormat+"frame_height", capFormat+"interlace_mode", capFormat+"color_sampling",
+		capFormat+"component_depth", capFormat+"colorspace", capFormat+"transfer_characteristic", capFormat+"profile", capFormat+"level", capFormat+"sublevel",
+		capFormat+"bit_rate", capTransport+"bit_rate")
+}
+
+func number(v any) (float64, bool) {
+	switch v := v.(type) {
+	case float64:
+		return v, true
+	case int:
+		return float64(v), true
+	case obj:
+		num, ok := number(v["numerator"])
+		den, has := number(v["denominator"])
+		if !has {
+			den = 1
+		}
+		if ok && den != 0 {
+			return num / den, true
+		}
+	}
+	return 0, false
+}
+
+// satisfies tells whether a value keeps a constraint. Fractions such as
+// 30000/1001 are compared as numbers.
+func satisfies(have any, c obj) bool {
+	same := func(want any) bool {
+		if a, ok := number(want); ok {
+			b, ok := number(have)
+			return ok && a-b < 1e-6 && b-a < 1e-6
+		}
+		return want == have
+	}
+	if list, ok := c["enum"].([]any); ok {
+		found := false
+		for _, v := range list {
+			found = found || same(v)
+		}
+		if !found {
+			return false
+		}
+	}
+	x, ok := number(have)
+	if low, has := number(c["minimum"]); has && (!ok || x < low-1e-6) {
+		return false
+	}
+	if high, has := number(c["maximum"]); has && (!ok || x > high+1e-6) {
+		return false
+	}
+	return true
+}
+
+// keeps tells whether a stream keeps at least one of the sets; no set at all
+// allows everything. what names the first thing that did not fit.
+func keeps(i StreamInfo, sets []obj) (ok bool, preference float64, what string) {
+	if len(sets) == 0 {
+		return true, 0, ""
+	}
+	p := parameters(i)
+	for _, s := range sets {
+		if s[capMeta+"enabled"] == false {
+			continue
+		}
+		fits := true
+		for name, c := range s {
+			constraint, isObj := c.(obj)
+			v, known := p[name]
+			if strings.HasPrefix(name, capMeta) || !isObj || !known {
+				continue // a parameter the stream does not have or does not tell
+			}
+			if !satisfies(v, constraint) {
+				fits = false
+				if what == "" {
+					what = name[strings.LastIndex(name, ":")+1:]
+				}
+			}
+		}
+		if pref, _ := number(s[capMeta+"preference"]); fits && (!ok || pref > preference) {
+			ok, preference = true, pref
+		}
+	}
+	return ok, preference, what
+}
+
+func hostLabel(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' {
+			return r
+		}
+		return '-'
+	}, s)
+	if s = strings.Trim(s, "-"); s == "" || len(s) > 63 {
+		return "server"
+	}
+	return s
+}
+
+// Run serves the interface and keeps the registration until ctx ends.
+func (n *NMOS) Run(ctx context.Context) error {
+	l, err := net.Listen("tcp", net.JoinHostPort(n.cfg.IP, strconv.Itoa(n.cfg.Port)))
+	if err != nil {
+		return err
+	}
+	srv := &http.Server{Handler: n.Handler(), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second,
+		WriteTimeout: 60 * time.Second, IdleTimeout: 2 * time.Minute, ErrorLog: log.New(calmLog, "", 0)}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan struct{})
+	go func() { n.discover(ctx); close(done) }()
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-n.changed:
+				n.refresh()
+			case <-time.After(30 * time.Second): // in case a change was not told
+				n.refresh()
+			}
+		}
+	}()
+	go func() { <-ctx.Done(); <-done; srv.Close() }() // the registry may still ask while we leave
+	err = srv.Serve(l)
+	cancel()
+	<-done
+	n.mu.Lock()
+	for _, e := range n.ends {
+		if e.timer != nil {
+			e.timer.Stop()
+		}
+	}
+	n.mu.Unlock()
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}

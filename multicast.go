@@ -41,7 +41,7 @@ const (
 )
 
 // splitGroup checks a multicast group such as "239.255.20.1:5004".
-func splitGroup(s string) (net.IP, int, error) {
+func splitGroup(s string, odd bool) (net.IP, int, error) {
 	host, port, err := net.SplitHostPort(strings.TrimSpace(s))
 	if err != nil {
 		return nil, 0, fmt.Errorf("%q is not an address with a port, such as 239.255.20.1:5004", s)
@@ -55,7 +55,7 @@ func splitGroup(s string) (net.IP, int, error) {
 		return nil, 0, fmt.Errorf("%s is reserved for the network itself", host)
 	case ip.Equal(net.IPv4(239, 255, 255, 255)) || ip.Equal(net.IPv4(224, 2, 127, 254)):
 		return nil, 0, fmt.Errorf("%s is used for announcements", host)
-	case perr != nil || p < 1024 || p > 65534 || p%2 != 0:
+	case perr != nil || p < 1024 || p > 65534 || p%2 != 0 && !odd:
 		return nil, 0, errors.New("use an even port between 1024 and 65534, such as 5004 (RTP needs the next port for RTCP)")
 	}
 	return ip, p, nil
@@ -97,8 +97,19 @@ func checkChannels(list []Channel) error {
 		if err := ndiLoop(c); err != nil {
 			return err
 		}
+		if err := omtLoop(c); err != nil {
+			return err
+		}
 	}
-	return checkMulticast(list)
+	for i := range list {
+		if err := checkTR10(&list[i]); err != nil {
+			return fmt.Errorf("%s: %v", list[i].Name, err)
+		}
+	}
+	if err := checkMulticast(list); err != nil {
+		return err
+	}
+	return tr10Loop(list)
 }
 
 func checkMulticast(channels []Channel) error {
@@ -110,9 +121,17 @@ func checkMulticast(channels []Channel) error {
 		if ip, key := inputAddr(c); key != "" {
 			inputs[key], inputIPs[ip.String()] = c.Name, true
 		}
+		// One channel may receive what another sends over TR-10, so these
+		// groups are only kept from being given out (see also tr10Loop).
+		for _, g := range tr10Groups(c) {
+			if ip, _, err := splitGroup(g, true); err == nil {
+				inputIPs[ip.String()] = true
+			}
+		}
 	}
 	claim := func(c Channel, g string) error {
-		ip, port, err := splitGroup(g)
+		// NMOS controllers may choose odd ports for TR-10 streams.
+		ip, port, err := splitGroup(g, g == c.TR10.VideoGroup || g == c.TR10.AudioGroup)
 		if err != nil {
 			return fmt.Errorf("%s: %v", c.Name, err)
 		}
@@ -132,7 +151,7 @@ func checkMulticast(channels []Channel) error {
 		return nil
 	}
 	for _, c := range channels {
-		for _, g := range []string{c.Multicast.Group, c.Multicast.AudioGroup} {
+		for _, g := range []string{c.Multicast.Group, c.Multicast.AudioGroup, c.TR10.VideoGroup, c.TR10.AudioGroup} {
 			if g != "" {
 				if err := claim(c, g); err != nil {
 					return err
@@ -158,6 +177,15 @@ func checkMulticast(channels []Channel) error {
 		if m.Audio && m.AudioGroup == "" {
 			m.AudioGroup = next(firstAudioGroup)
 			claim(channels[i], m.AudioGroup)
+		}
+		o := &channels[i].TR10
+		if o.Video != "" && o.VideoGroup == "" {
+			o.VideoGroup = next(firstTR10VideoGroup)
+			claim(channels[i], o.VideoGroup)
+		}
+		if o.Audio && o.AudioGroup == "" {
+			o.AudioGroup = next(firstTR10AudioGroup)
+			claim(channels[i], o.AudioGroup)
 		}
 	}
 	return nil
@@ -217,7 +245,7 @@ func sessionID(key string) uint32 { return crc32.ChecksumIEEE([]byte(key)) }
 
 // sdpVideo describes a channel as MPEG-TS over RTP, or straight over UDP.
 func sdpVideo(c Channel, server, origin string, ttl int) (session, error) {
-	ip, port, err := splitGroup(c.Multicast.Group)
+	ip, port, err := splitGroup(c.Multicast.Group, false)
 	if err != nil {
 		return session{}, err
 	}
@@ -234,7 +262,7 @@ func sdpVideo(c Channel, server, origin string, ttl int) (session, error) {
 
 // sdpAudio describes the AES67 sound of a channel.
 func sdpAudio(c Channel, server, origin string, ttl int, ptp string) (session, error) {
-	ip, port, err := splitGroup(c.Multicast.AudioGroup)
+	ip, port, err := splitGroup(c.Multicast.AudioGroup, false)
 	if err != nil {
 		return session{}, err
 	}
@@ -307,13 +335,13 @@ func (a *Announcer) wanted(cfg Config) map[string]session {
 			continue
 		}
 		if c.Multicast.Video && running[c.ID+"/video"] {
-			ip, _, _ := splitGroup(c.Multicast.Group)
+			ip, _, _ := splitGroup(c.Multicast.Group, false)
 			if s, err := sdpVideo(c, server, originIP(cfg.MulticastIP, ip), ttl); err == nil {
 				res[s.key] = s
 			}
 		}
 		if cfg.AES67 && c.Multicast.Audio && running[c.ID+"/audio"] {
-			ip, _, _ := splitGroup(c.Multicast.AudioGroup)
+			ip, _, _ := splitGroup(c.Multicast.AudioGroup, false)
 			if s, err := sdpAudio(c, server, originIP(cfg.MulticastIP, ip), ttl, cfg.PTPClock); err == nil {
 				res[s.key] = s
 			}

@@ -26,6 +26,9 @@ type Manager struct {
 
 	encoders []string // hardware encoders that work on this machine
 
+	tr10       tr10Senders
+	tr10Notify func() // tells NMOS that something about the streams may have changed
+
 	statusMu   sync.Mutex
 	lastStatus map[string]Status // shared by everyone who asks within a second
 	statusAt   time.Time
@@ -41,6 +44,8 @@ type running struct {
 	mcast  *proc // MPEG-TS over RTP multicast
 	aes67  *proc
 	ndi    *proc
+	omt    *proc
+	tr10   *proc
 
 	mu        sync.Mutex
 	live      bool
@@ -48,10 +53,10 @@ type running struct {
 	converted bool
 	problem   string
 	watched   time.Time // when somebody last watched, see care.go
-	// NDI receivers that are connected.
-	receivers int
+	// NDI and OMT receivers that are connected.
+	receivers, omtReceivers int
 
-	gpu, ndiGPU gpuGuard // of the input and of the NDI sender
+	gpu, ndiGPU, omtGPU, tr10GPU gpuGuard // of the input and of the NDI, OMT and TR-10 senders
 }
 
 // gpuGuard keeps a graphics chip that stopped working from keeping a channel
@@ -132,6 +137,19 @@ func (r *running) isLive() bool {
 	return r.live
 }
 
+// waitLive waits until the engine has the finished stream of a channel. It
+// gets it a moment after FFmpeg has written the first pictures.
+func (m *Manager) waitLive(ctx context.Context, id string, r *running) error {
+	for !r.isLive() || !m.engine.pathReady(ctx, mainPath(id)) {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+	return nil
+}
+
 // input returns what is known about the channel's input and whether it is converted.
 func (r *running) input() (*Program, bool) {
 	r.mu.Lock()
@@ -155,6 +173,7 @@ func (m *Manager) previewFile(id string) string { return filepath.Join(m.dir, id
 // apply starts, restarts and stops only what a change affects.
 func (m *Manager) apply() {
 	m.applyAll()
+	m.tr10Tell()
 	m.statusMu.Lock()
 	m.lastStatus = nil
 	m.statusMu.Unlock()
@@ -194,7 +213,7 @@ func (r *running) procs() []*proc {
 	for _, p := range r.pushes {
 		list = append(list, p)
 	}
-	for _, p := range []*proc{r.mcast, r.aes67, r.ndi, r.rtc, r.ingest} {
+	for _, p := range []*proc{r.mcast, r.aes67, r.ndi, r.omt, r.tr10, r.rtc, r.ingest} {
 		if p != nil {
 			list = append(list, p)
 		}
@@ -251,7 +270,7 @@ func (m *Manager) stopAll() {
 
 // needsStream tells whether a channel is streamed at all, or only previewed.
 func needsStream(cfg Config, c Channel) bool {
-	if c.Outputs.any() || c.Multicast.Video || c.Multicast.Audio && cfg.AES67 {
+	if c.Outputs.any() || c.Multicast.Video || c.Multicast.Audio && cfg.AES67 || c.TR10.any() && cfg.TR10.Enabled {
 		return true
 	}
 	for _, p := range c.Pushes {
@@ -276,6 +295,9 @@ func (m *Manager) applyChannel(cfg Config, c Channel) {
 	key := fmt.Sprint(c.URL, "|", c.Program, "|", c.Convert, "|", c.Height, "|", needsStream(cfg, c), "|", avoidB, "|", cfg.InputIP, "|", cfg.Encoder)
 	if strings.HasPrefix(c.URL, ndiScheme) {
 		key += "|" + cfg.NDIDiscovery // the receiver finds its source through the Discovery Server
+	}
+	if c.URL == tr10Scheme {
+		key += fmt.Sprintf("|%v|%+v|%s", cfg.TR10.Enabled, c.TR10In, tr10IP(cfg))
 	}
 	if r.ingest == nil || r.ingest.key != key {
 		if r.ingest != nil {
@@ -317,6 +339,8 @@ func (m *Manager) applyChannel(cfg Config, c Channel) {
 	}
 	m.applyMulticast(cfg, c, r)
 	m.applyNDI(cfg, c, r)
+	m.applyOMT(c, r)
+	m.applyTR10(cfg, c, r)
 }
 
 // applyMulticast starts or stops the multicast senders of a channel.
@@ -365,12 +389,8 @@ func (m *Manager) aes67Spec(key string, c Channel, cfg Config, r *running) procS
 		key:   key,
 		label: c.ID + " AES67",
 		command: func(ctx context.Context) (string, []string, error) {
-			for !r.isLive() {
-				select {
-				case <-ctx.Done():
-					return "", nil, ctx.Err()
-				case <-time.After(300 * time.Millisecond):
-				}
+			if err := m.waitLive(ctx, c.ID, r); err != nil {
+				return "", nil, err
 			}
 			if !r.hasAudio() {
 				return "", nil, errors.New("the channel has no sound")
@@ -412,12 +432,8 @@ func (m *Manager) followSpec(id, key string, r *running, output func() []string)
 		key:   key,
 		label: id + " output",
 		command: func(ctx context.Context) (string, []string, error) {
-			for !r.isLive() {
-				select {
-				case <-ctx.Done():
-					return "", nil, ctx.Err()
-				case <-time.After(300 * time.Millisecond):
-				}
+			if err := m.waitLive(ctx, id, r); err != nil {
+				return "", nil, err
 			}
 			args := []string{"-v", "error", "-nostdin", "-progress", "pipe:1", "-fflags", "nobuffer",
 				"-analyzeduration", "1000000", "-rtsp_transport", "tcp", "-timeout", "8000000",
@@ -457,7 +473,16 @@ func (m *Manager) ingestSpec(key string, cfg Config, c Channel, r *running) proc
 					}
 				}
 			}
-			list, err := probe(ctx, src, cfg.InputIP)
+			var list []Program
+			var err error
+			var receive []string // the helper's options for a TR-10 input
+			if c.URL == tr10Scheme {
+				var p Program
+				p, receive, err = tr10Receive(ctx, cfg, c)
+				list = []Program{p}
+			} else {
+				list, err = probe(ctx, src, cfg.InputIP)
+			}
 			if err != nil && strings.HasPrefix(c.URL, pushScheme) {
 				err = errors.New("waiting for an encoder to send to this channel")
 			}
@@ -487,6 +512,7 @@ func (m *Manager) ingestSpec(key string, cfg Config, c Channel, r *running) proc
 			convert := needsConvert(c, p)
 			r.converted = convert && needsStream(cfg, c)
 			r.mu.Unlock()
+			m.tr10Source(c.ID, p)
 			if newB && c.Outputs.WebRTC {
 				// The key depends on B-frames, so bring it up to date without a second restart.
 				go m.apply()
@@ -501,8 +527,12 @@ func (m *Manager) ingestSpec(key string, cfg Config, c Channel, r *running) proc
 			} else if gpu {
 				began = time.Now()
 			}
-			path, args := ffmpegCommand(src, p.audioIndex >= 0, m.ingestArgs(cfg, c, src, p, convert))
-			return path, args, nil
+			args := m.ingestArgs(cfg, c, src, p, convert)
+			if receive != nil {
+				receive = append(append([]string{"receive"}, receive...), "--", *ffmpegPath)
+				return *tr10BridgePath, append(receive, args...), nil
+			}
+			return ffmpegCommand(ctx, src, p.audioIndex >= 0, args)
 		},
 		onStdout: func(rd io.Reader) string {
 			return watchProgress(rd, stallTime, func() {
@@ -515,6 +545,7 @@ func (m *Manager) ingestSpec(key string, cfg Config, c Channel, r *running) proc
 			r.mu.Lock()
 			r.live = false
 			r.mu.Unlock()
+			m.tr10Lost(c.ID)
 			r.gpu.setCPU(false) // the next run may wait for its input for days
 			if !began.IsZero() {
 				r.gpu.result(time.Since(began), detail, c.ID+" input")
@@ -528,7 +559,7 @@ func (m *Manager) ingestSpec(key string, cfg Config, c Channel, r *running) proc
 // needsConvert decides whether browsers can play the input as it is.
 func needsConvert(c Channel, p Program) bool {
 	if p.Video == "rawvideo" {
-		return true // NDI arrives as raw pictures, which must be encoded whatever the setting
+		return true // NDI, OMT and TR-10 arrive as raw pictures, which must be encoded whatever the setting
 	}
 	switch c.Convert {
 	case "always":
@@ -576,20 +607,38 @@ func (m *Manager) ingestArgs(cfg Config, c Channel, src string, p Program, conve
 			args = append(args, "-map", mapAudio(p), "-c:a", "aac", "-b:a", "160k", "-ac", "2", "-ar", "48000",
 				"-af", "aresample=async=1000")
 		}
+		video := p.Video
 		if convert {
+			video = "h264"
 			args = append(args, videoArgs(encoder, p, c.Height)...)
 		} else {
 			args = append(args, "-c:v", "copy")
 		}
-		args = append(args, "-f", "rtsp", "-rtsp_transport", "tcp", m.engine.internalURL(mainPath(c.ID)))
+		args = append(args, m.engine.publishMain(c.ID, video)...)
 	}
 	preview := "select='isnan(prev_selected_t)+gte(t-prev_selected_t,2)',scale=480:270"
 	if gpu {
 		preview = "select='isnan(prev_selected_t)+gte(t-prev_selected_t,2)'," + gpuPreview(encoder)
 	}
+	if stream && (p.ndi || p.split) && p.audioIndex >= 0 {
+		// FFmpeg stops reading an input whose output is ahead of the slowest
+		// one, which is the preview. With picture and sound in separate inputs
+		// the sound, and with it the finished stream, then came in bursts of
+		// two seconds (measured). Two empty outputs that are always a minute
+		// behind, further than the preview can be, keep both inputs going.
+		// Without conversion only key pictures are decoded, so such an output
+		// would hold up the sound until the next one. The preview then claims
+		// to be a day ahead, and nothing waits for it.
+		if !convert {
+			preview += ",setpts=PTS+86400/TB"
+		} else {
+			args = append(args, "-map", mapVideo(p), "-vf", "setpts=PTS-60/TB", "-fps_mode", "passthrough", "-f", "null", "-",
+				"-map", mapAudio(p), "-af", "asetpts=PTS-60/TB", "-f", "null", "-")
+		}
+	}
 	return append(args, "-map", mapVideo(p), "-an",
 		"-vf", preview,
-		"-fps_mode", "vfr", "-c:v", "mjpeg", "-pix_fmt", "yuvj420p", "-q:v", "5",
+		"-fps_mode", "vfr", "-c:v", "mjpeg", "-threads", "1", "-pix_fmt", "yuvj420p", "-q:v", "5",
 		"-f", "image2", "-update", "1", "-atomic_writing", "1", m.previewFile(c.ID))
 }
 
@@ -601,7 +650,7 @@ func gpuPreview(encoder string) string {
 	if encoder == "nvidia" {
 		return "scale_cuda=w=480:h=270:format=nv12,hwdownload,format=nv12"
 	}
-	return "scale_vaapi=w=480:h=270:format=nv12,hwdownload,format=nv12"
+	return "scale_vaapi=w=480:h=270:" + vaapiCopy + ",hwdownload,format=nv12"
 }
 
 const vaapiDevice = "/dev/dri/renderD128"
@@ -663,7 +712,7 @@ func videoArgs(encoder string, p Program, maxHeight int) []string {
 	if p.Interlaced {
 		filter = "yadif=mode=send_frame:deint=interlaced," + filter
 		if p.ndi {
-			// Raw pictures carry no field order; NDI sends the upper field first.
+			// Raw pictures carry no field order; NDI and OMT send the upper field first.
 			filter = "setfield=tff," + filter
 		}
 	}
@@ -801,6 +850,9 @@ type Status struct {
 	Pushes    map[string]string `json:"pushes"`    // running, or the problem
 	Multicast map[string]string `json:"multicast"` // video, audio: running, waiting or the problem
 	NDI       string            `json:"ndi,omitempty"`
+	OMT       string            `json:"omt,omitempty"`
+	TR10      string            `json:"tr10,omitempty"`
+	TR10Kbit  int               `json:"tr10Kbit,omitempty"`
 }
 
 // status is asked for by every open administration and website, so the
@@ -843,11 +895,13 @@ func (m *Manager) newStatus() map[string]Status {
 		r.mu.Lock()
 		s := Status{State: "starting", Problem: r.problem, Input: r.info, Converted: r.converted, Viewers: viewers[id],
 			Pushes: map[string]string{}, Multicast: map[string]string{}}
-		if r.receivers > 0 {
-			if s.Viewers == nil {
-				s.Viewers = map[string]int{}
+		for kind, n := range map[string]int{"ndi": r.receivers, "omt": r.omtReceivers} {
+			if n > 0 {
+				if s.Viewers == nil {
+					s.Viewers = map[string]int{}
+				}
+				s.Viewers[kind] = n
 			}
-			s.Viewers["ndi"] = r.receivers
 		}
 		if r.live {
 			s.State = "live"
@@ -868,6 +922,13 @@ func (m *Manager) newStatus() map[string]Status {
 		}
 		if r.ndi != nil {
 			s.NDI = outputState(r.ndi, live)
+		}
+		if r.omt != nil {
+			s.OMT = outputState(r.omt, live)
+		}
+		if r.tr10 != nil {
+			s.TR10 = outputState(r.tr10, live)
+			s.TR10Kbit = m.tr10.kbit(id)
 		}
 		res[id] = s
 	}

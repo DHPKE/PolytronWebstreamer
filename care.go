@@ -327,17 +327,17 @@ func (c *Caretaker) refresh(a audience, now time.Time) {
 	var gpu *proc
 	for id, r := range m.channels {
 		r.mu.Lock()
-		if a.busy[id] || r.receivers > 0 || len(r.pushes) > 0 || r.watched.IsZero() {
+		if a.busy[id] || r.receivers+r.omtReceivers > 0 || len(r.pushes) > 0 || r.watched.IsZero() {
 			r.watched = now
 		}
-		idle, receivers := now.Sub(r.watched), r.receivers
+		idle, receivers, omtReceivers := now.Sub(r.watched), r.receivers, r.omtReceivers
 		r.mu.Unlock()
 		allIdle = allIdle && idle >= freshAfter
 		if idle < careEvery {
 			c.watched = now
 		}
 		// The same goes for NDI when the helper is too old to tell who receives.
-		cast := r.mcast != nil || r.aes67 != nil || r.ndi != nil && !ndiOnDemand
+		cast := r.mcast != nil || r.aes67 != nil || r.tr10 != nil || r.ndi != nil && !ndiOnDemand
 		multicast = multicast || cast
 		if r.ingest != nil && next == nil && mayRefresh(idle, r.ingest.age(), cast, now) {
 			next = r
@@ -347,6 +347,10 @@ func (c *Caretaker) refresh(a audience, now time.Time) {
 			gpu = r.ingest
 		case r.ndi != nil && r.ndiGPU.over() && !r.gpu.paused() && receivers == 0 && (ndiOnDemand || isNight(now)):
 			gpu = r.ndi
+		case r.omt != nil && r.omtGPU.over() && !r.gpu.paused() && omtReceivers == 0:
+			gpu = r.omt
+		case r.tr10 != nil && r.tr10GPU.over() && !r.gpu.paused() && isNight(now): // nobody knows who receives
+			gpu = r.tr10
 		}
 	}
 	if gpu != nil { // also with viewers: the processor may be too slow for all channels
@@ -363,6 +367,9 @@ func (c *Caretaker) refresh(a audience, now time.Time) {
 		next.ingest.restart(why) // the programs that send the channel out end and start with it
 		if next.ndi != nil {
 			next.ndi.restart(why)
+		}
+		if next.omt != nil {
+			next.omt.restart(why)
 		}
 	}
 }

@@ -1,0 +1,2 @@
+# The Polytron Webstreamer reads the clock of the network port for TR-10.
+SUBSYSTEM=="ptp", GROUP="polytron", MODE="0640"

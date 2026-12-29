@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -29,6 +30,9 @@ type Server struct {
 	cluster   *Cluster
 	certs     *Certs
 	announcer *Announcer
+	nmos      *nmosService
+
+	foundSenders map[string]string // descriptions of the last NMOS search by ID, under nmos.mu
 
 	mu       sync.Mutex
 	sessions map[string]time.Time
@@ -123,8 +127,12 @@ func (s *Server) handler() http.Handler {
 	admin("PUT /api/certificate", s.uploadCertificate)
 	admin("DELETE /api/certificate", s.removeCertificate)
 	only("master", "POST /api/scan", s.scan)
-	only("master", "GET /api/ndi/sources", s.listNDI)
+	only("master", "GET /api/ndi/sources", s.listSources(ndiSources))
+	only("master", "GET /api/omt/sources", s.listSources(omtSources))
 	only("master", "POST /api/channels", s.addChannels)
+	only("master", "GET /api/channels/{id}/tr10", s.tr10Descriptions)
+	only("master", "GET /api/tr10/senders", s.foundTR10)
+	only("master", "GET /api/tr10/senders/{id}", s.foundTR10SDP)
 	only("master", "PUT /api/channels/{id}", s.changeChannel)
 	only("master", "DELETE /api/channels/{id}", s.deleteChannel)
 	only("master", "PUT /api/settings", s.settings)
@@ -441,12 +449,13 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 		"requests": requests,
 		"settings": map[string]any{"inputIP": cfg.InputIP, "encoder": cfg.Encoder, "publicHost": cfg.PublicHost,
 			"multicastIP": cfg.MulticastIP, "multicastTTL": multicastTTL(cfg), "aes67": cfg.AES67, "ptpClock": cfg.PTPClock,
-			"ndiDiscovery": cfg.NDIDiscovery},
+			"ndiDiscovery": cfg.NDIDiscovery, "omtDiscovery": cfg.OMTDiscovery, "tr10": cfg.TR10},
 		"announced": s.announcer.sessionsView(),
 		"site":      cfg.Site.withDefaults(cfg.Channels),
 		"https":     https,
 		"machine": map[string]any{"ports": networkPorts(), "encoders": s.manager.encoders,
-			"ndi": ndiVersion, "ndiProblem": ndiProblem},
+			"ndi": ndiVersion, "ndiProblem": ndiProblem, "omt": omtVersion, "omtProblem": omtProblem,
+			"tr10": tr10Ready, "tr10JXS": tr10JXS, "tr10Problem": tr10Problem, "nmos": s.nmos.view(), "ptp": ptp.view()},
 		"outputs": map[string]int{"rtmp": portRTMP, "srt": portSRT, "rtsp": portRTSP},
 	})
 }
@@ -459,16 +468,20 @@ func (s *Server) scan(w http.ResponseWriter, r *http.Request) {
 	var addrs []string
 	var err error
 	switch a := strings.TrimSpace(q.Address); {
-	case strings.EqualFold(a, "ndi"):
-		// All NDI sources on the network.
+	case strings.EqualFold(a, "ndi"), strings.EqualFold(a, "omt"):
+		// All NDI or OMT sources on the network.
+		sources, scheme := ndiSources, ndiScheme
+		if strings.EqualFold(a, "omt") {
+			sources, scheme = omtSources, omtScheme
+		}
 		var list []string
-		if list, err = ndiSources(r.Context()); err == nil && len(list) == 0 {
-			err = errors.New("no NDI sources were found on the network")
+		if list, err = sources(r.Context()); err == nil && len(list) == 0 {
+			err = fmt.Errorf("no %s sources were found on the network", strings.ToUpper(a))
 		}
 		for _, n := range list {
-			addrs = append(addrs, ndiScheme+n)
+			addrs = append(addrs, scheme+n)
 		}
-	case len(a) > len(ndiScheme) && strings.EqualFold(a[:len(ndiScheme)], ndiScheme):
+	case hasPrefixFold(a, ndiScheme), hasPrefixFold(a, omtScheme):
 		var addr string
 		if addr, err = normalizeInput(a); err == nil {
 			addrs = []string{addr}
@@ -493,13 +506,20 @@ func (s *Server) scan(w http.ResponseWriter, r *http.Request) {
 	reply(w, map[string]any{"searched": len(addrs), "found": found})
 }
 
-func (s *Server) listNDI(w http.ResponseWriter, r *http.Request) {
-	list, err := ndiSources(r.Context())
-	if err != nil {
-		fail(w, http.StatusBadGateway, err)
-		return
+func hasPrefixFold(s, prefix string) bool {
+	_, ok := cutPrefixFold(s, prefix)
+	return ok
+}
+
+func (s *Server) listSources(find func(context.Context) ([]string, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		list, err := find(r.Context())
+		if err != nil {
+			fail(w, http.StatusBadGateway, err)
+			return
+		}
+		reply(w, map[string]any{"sources": append([]string{}, list...)})
 	}
-	reply(w, map[string]any{"sources": append([]string{}, list...)})
 }
 
 func cleanName(name string) (string, error) {
@@ -577,6 +597,10 @@ func (s *Server) changeChannel(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 			n.URL = settlePush(n.URL, c.Channels[i].URL)
+			switch scheme, _, _ := strings.Cut(n.URL, "://"); scheme {
+			case "ndi", "omt", "tr10", "push":
+				n.Program = 0 // only transport streams have several; the dialog cannot change it
+			}
 			if n.Convert != "auto" && n.Convert != "always" && n.Convert != "never" {
 				return errors.New("unknown conversion setting")
 			}
@@ -635,9 +659,10 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 	var q struct {
 		InputIP, Encoder, PublicHost string
 		MulticastIP, PTPClock        string
-		NDIDiscovery                 string
+		NDIDiscovery, OMTDiscovery   string
 		MulticastTTL                 int
 		AES67                        bool
+		TR10                         *TR10Config // missing: as it was
 	}
 	if !read(w, r, &q) {
 		return
@@ -645,6 +670,11 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 	q.PublicHost = strings.TrimSpace(q.PublicHost)
 	q.PTPClock = strings.ToUpper(strings.TrimSpace(q.PTPClock))
 	discovery, err := normalizeNDIDiscovery(q.NDIDiscovery)
+	if err != nil {
+		fail(w, http.StatusBadRequest, err)
+		return
+	}
+	omtDiscovery, err := normalizeOMTDiscovery(q.OMTDiscovery)
 	if err != nil {
 		fail(w, http.StatusBadRequest, err)
 		return
@@ -682,7 +712,14 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 		}
 		c.InputIP, c.Encoder, c.PublicHost = q.InputIP, q.Encoder, q.PublicHost
 		c.MulticastIP, c.MulticastTTL, c.AES67, c.PTPClock = q.MulticastIP, q.MulticastTTL, q.AES67, q.PTPClock
-		c.NDIDiscovery = discovery
+		c.NDIDiscovery, c.OMTDiscovery = discovery, omtDiscovery
+		if q.TR10 != nil {
+			if err := q.TR10.check(); err != nil {
+				return err
+			}
+			q.TR10.NodeID = c.TR10.NodeID
+			c.TR10 = *q.TR10
+		}
 		return nil
 	})
 	if err != nil {
@@ -694,6 +731,7 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 	if e := writeNDIConfig(s.store.get()); e != nil {
 		err = fmt.Errorf("saved, but the NDI settings could not be written: %v", e)
 	}
+	omtNet.useServer(omtDiscovery)
 	if e := s.manager.engine.setPublicHost(r.Context()); e != nil {
 		err = fmt.Errorf("saved, but the streaming engine did not take the public address yet, the server tries again: %v", e)
 	}

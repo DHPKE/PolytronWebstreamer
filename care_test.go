@@ -391,7 +391,9 @@ func TestWatchNDI(t *testing.T) {
 	res := make(chan string)
 	live := atomic.Bool{}
 	live.Store(true)
-	go func() { res <- watchNDI(r, true, live.Load, func(n int) { got <- n }) }()
+	go func() {
+		res <- watchRaw(r, rawSender{kind: "NDI", onDemand: true}, live.Load, func(n int) { got <- n })
+	}()
 	io.WriteString(w, "receivers 0\nreceivers 2\n")
 	if a, b := <-got, <-got; a != 0 || b != 2 {
 		t.Errorf("receivers %d %d", a, b)

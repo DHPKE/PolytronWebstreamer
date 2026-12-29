@@ -16,7 +16,7 @@
 //
 // receive: the argument @NDI_INPUT@ in ARGS is replaced by FFmpeg inputs
 // that read the source's picture (raw UYVY, or BGRA when it has an alpha
-// channel) from pipe:3 and, with --audio, its sound (f32le) from pipe:4.
+// channel) from pipe:5 and, with --audio, its sound (f32le) from pipe:6.
 // Frames are placed by the source's timestamps: a missing picture repeats
 // the previous one and missing sound becomes silence, so FFmpeg, which only
 // counts frames and samples, keeps picture and sound in step. When the
@@ -68,7 +68,7 @@ static struct {
 } ndi;
 
 // The server asks for it: 2 knows --on-demand and reports its receivers.
-#define BRIDGE_VERSION 2
+#define BRIDGE_VERSION 3
 
 static pid_t child;
 static volatile sig_atomic_t child_done;
@@ -158,8 +158,8 @@ static bool read_line(int fd, char *buf, size_t size) {
     return false;
 }
 
-// Starts FFmpeg with two pipes on its descriptors 3 and 4. to_child says
-// which way they go. ours receives this side's ends. The pipes would get
+// Starts FFmpeg with two pipes: on its descriptors 3 and 4 when it writes, on
+// 5 and 6 when it reads (to_child), so that it can do both, for tr10-bridge. ours receives this side's ends. The pipes would get
 // descriptors 3 to 6 themselves, so they are moved above 10 first; and this
 // side keeps the moved descriptors, because the NDI library may hold 3 or 4.
 static bool start_ffmpeg(char **argv, bool to_child, int ours[2]) {
@@ -180,9 +180,9 @@ static bool start_ffmpeg(char **argv, bool to_child, int ours[2]) {
     if (child < 0) { perror("ndi-bridge: fork"); return false; }
     if (child == 0) {
         prctl(PR_SET_PDEATHSIG, SIGKILL); // FFmpeg ends with ndi-bridge
-        // dup2 clears close-on-exec on 3 and 4; the moved ends close on exec.
-        dup2(p[0][theirs], 3);
-        dup2(p[1][theirs], 4);
+        // dup2 clears close-on-exec on these; the moved ends close on exec.
+        dup2(p[0][theirs], to_child ? 5 : 3);
+        dup2(p[1][theirs], to_child ? 6 : 4);
         execvp(argv[0], argv);
         perror("ndi-bridge: cannot start FFmpeg");
         _exit(127);
@@ -482,6 +482,7 @@ static struct {
     int rate, channels;         // of the sound pipe
     int64_t t0;                 // sender time of picture frame 0
     int64_t frames;             // picture frames written (read by the sound thread)
+    int64_t writing;            // since when (ms) the picture thread waits for FFmpeg, 0: it does not
     int64_t samples;            // sound sample frames written, only by the sound thread
     float *zeros;               // one second of silence
 } rx;
@@ -543,6 +544,7 @@ static void *receive_video(void *arg) {
         // within two frames the frame simply comes next.
         if (at >= rx.frames - 2 && at <= rx.frames + 2) at = rx.frames;
         bool ok = true;
+        __atomic_store_n(&rx.writing, (int64_t)(now() * 1000), __ATOMIC_RELAXED);
         while (ok && last && rx.frames < at) {
             ok = write_full(rx.vfd, last, size);
             __atomic_store_n(&rx.frames, rx.frames + 1, __ATOMIC_RELAXED);
@@ -558,6 +560,7 @@ static void *receive_video(void *arg) {
                 }
             }
         }
+        __atomic_store_n(&rx.writing, 0, __ATOMIC_RELAXED);
         ndi.recv_free_video_v2(rx.r, &v);
         if (!ok) break;
     }
@@ -579,6 +582,10 @@ static void *receive_audio(void *arg) {
         if (ndi.recv_capture_v3(rx.r, NULL, &a, NULL, 100) != NDIlib_frame_type_audio) {
             // No sound: once it falls more than 200 ms behind the picture, fill in silence.
             int64_t due = (int64_t)((double)__atomic_load_n(&rx.frames, __ATOMIC_RELAXED) * rx.rate * rx.pic.d / rx.pic.n);
+            // FFmpeg reads no picture before it has the first sound, so the
+            // time the picture thread waits for it counts too.
+            int64_t since = __atomic_load_n(&rx.writing, __ATOMIC_RELAXED);
+            if (since) due += ((int64_t)(now() * 1000) - since) * rx.rate / 1000;
             if (rx.samples < due - rx.rate / 5 && !pad_sound(due - rx.rate / 10)) break;
             continue;
         }
@@ -674,9 +681,9 @@ static int run_receive(const char *name, bool audio, int argc, char **argv) {
     // The formats are known, so FFmpeg must not read ahead to study them: it
     // would read seconds of one pipe while the other one fills up.
     const char *in[] = {"-probesize", "32", "-analyzeduration", "0", "-f", "rawvideo", "-pix_fmt", rx.pic.alpha ? "bgra" : "uyvy422",
-                        "-video_size", size, "-framerate", rate, "-thread_queue_size", "64", "-i", "pipe:3",
+                        "-video_size", size, "-framerate", rate, "-thread_queue_size", "64", "-i", "pipe:5",
                         "-probesize", "32", "-analyzeduration", "0", "-f", "f32le", "-ar", srate, "-ac", chans,
-                        "-thread_queue_size", "256", "-i", "pipe:4"};
+                        "-thread_queue_size", "256", "-i", "pipe:6"};
     int nin = audio ? 30 : 16, found = 0;
     char **args = calloc((size_t)argc + nin + 1, sizeof *args);
     if (!args) return 1;

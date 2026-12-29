@@ -59,6 +59,22 @@ func (e *Engine) internalURL(path string) string {
 	return fmt.Sprintf("rtsp://%s:%s@%s/%s", engineUser, e.store.get().EngineSecret, engineRTSP, path)
 }
 
+// publishMain is how FFmpeg hands a finished channel to the engine: over RTMP,
+// which carries the times of picture and sound. Over RTSP the engine counts
+// each of the two from the moment it first arrives, and AAC then was up to
+// 0.4 s away from its picture in every output (measured). Only RTSP takes
+// other pictures, such as MPEG-2 that a channel set to "never" passes through;
+// SRT was tried for them and was no better.
+// Without flush_packets FFmpeg gathers 32 KB before it writes: a still picture
+// then reached every output in bursts of two seconds (measured).
+func (e *Engine) publishMain(id, video string) []string {
+	if video != "h264" && video != "hevc" {
+		return []string{"-f", "rtsp", "-rtsp_transport", "tcp", e.internalURL(mainPath(id))}
+	}
+	return []string{"-flush_packets", "1", "-flvflags", "no_duration_filesize", "-f", "flv", fmt.Sprintf("rtmp://127.0.0.1:%d/%s?user=%s&pass=%s",
+		portRTMP, mainPath(id), engineUser, e.store.get().EngineSecret)}
+}
+
 func (e *Engine) redact(s string) string {
 	return strings.ReplaceAll(s, e.store.get().EngineSecret, "***")
 }

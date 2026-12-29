@@ -1251,19 +1251,23 @@ func (m *Manager) applyRelay(cfg Config, c Channel) {
 // relaySpec fetches a channel once from the master and offers it here with
 // AAC sound for HLS, RTMP and SRT and with Opus sound for WebRTC.
 func (m *Manager) relaySpec(key, src string, c Channel, r *running, secret string) procSpec {
-	args := []string{"-v", "error", "-nostdin", "-progress", "pipe:1", "-fflags", "nobuffer",
-		"-analyzeduration", "1000000", "-rtsp_transport", "tcp", "-timeout", "8000000", "-i", src,
-		// Copying AAC from RTSP to RTSP stalls FFmpeg after a few seconds, so the sound is encoded again.
-		"-map", "0", "-c:v", "copy", "-c:a", "aac", "-b:a", "160k",
-		"-f", "rtsp", "-rtsp_transport", "tcp", m.engine.internalURL(mainPath(c.ID))}
-	if c.Outputs.WebRTC {
-		args = append(args, "-map", "0", "-c:v", "copy", "-c:a", "libopus", "-b:a", "128k",
-			"-f", "rtsp", "-rtsp_transport", "tcp", m.engine.internalURL(rtcPath(c.ID)))
+	video := "h264" // until FFmpeg says that RTMP does not take the picture
+	command := func(context.Context) (string, []string, error) {
+		args := []string{"-v", "error", "-nostdin", "-progress", "pipe:1", "-fflags", "nobuffer",
+			"-analyzeduration", "1000000", "-rtsp_transport", "tcp", "-timeout", "8000000", "-i", src,
+			// Copying AAC from RTSP to RTSP stalls FFmpeg after a few seconds, so the sound is encoded again.
+			"-map", "0", "-c:v", "copy", "-c:a", "aac", "-b:a", "160k"}
+		args = append(args, m.engine.publishMain(c.ID, video)...)
+		if c.Outputs.WebRTC {
+			args = append(args, "-map", "0", "-c:v", "copy", "-c:a", "libopus", "-b:a", "128k",
+				"-f", "rtsp", "-rtsp_transport", "tcp", m.engine.internalURL(rtcPath(c.ID)))
+		}
+		return *ffmpegPath, args, nil
 	}
 	return procSpec{
 		key:     key,
 		label:   c.ID + " relay",
-		command: func(context.Context) (string, []string, error) { return *ffmpegPath, args, nil },
+		command: command,
 		onStdout: func(rd io.Reader) string {
 			return watchProgress(rd, stallTime, func() {
 				r.mu.Lock()
@@ -1271,7 +1275,10 @@ func (m *Manager) relaySpec(key, src string, c Channel, r *running, secret strin
 				r.mu.Unlock()
 			})
 		},
-		onExit: func(string) {
+		onExit: func(detail string) {
+			if strings.Contains(detail, "not compatible with flv") {
+				video = "mpeg2video" // for example, when the master passes it through
+			}
 			r.mu.Lock()
 			r.live = false
 			r.mu.Unlock()

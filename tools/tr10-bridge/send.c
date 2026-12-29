@@ -1,0 +1,853 @@
+// Sending: FFmpeg's pictures and sound become RTP streams that follow the
+// internal clock. The clock sets the pace, not the source: a picture goes out
+// at every tick of the picture rate, and the source is fitted in by
+// repeating or leaving out a picture, or single sound samples.
+#define _GNU_SOURCE
+#include "bridge.h"
+#include <errno.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/random.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+// FRAMES: sources bring pictures in lumps, up to half a second when their sound
+// is silent, because silence takes so little room in MPEG-TS. Slots further back
+// take no memory until they are needed.
+enum { STALL = 15, FRAMES = 48, CODED = 6, TICKS = 16, BURST = 16 };
+// Payload of a full JPEG XS packet: a multiple of 8 (TR-08), and with the UDP,
+// RTP and payload headers at most 1,460 bytes (ST 2110-10).
+#define PACKET 1432
+
+static struct {
+    net_t net;
+    video_t v;
+    audio_t a;
+    bool has_video, has_audio, coded; // coded: H.264 or H.265
+    atomic_bool video_on, audio_on;
+    char cname[64];
+    int video_fd, audio_fd; // pipes from FFmpeg
+    atomic_llong frames, repeated, dropped, late, video_packets, audio_packets, silent, errors;
+    _Atomic double last_input;
+} tx;
+
+// ---- the time line ----
+
+// FFmpeg delivers picture k and sample j of one source that starts at 0, so
+// both have a media time: k / rate and j / 48000. One line maps the internal
+// clock to media time for both, which keeps lips and sound together. The line
+// is moved so that the latest input still arrives TARGET before it is needed.
+#define TARGET (30 * SEC / 1000)
+static struct {
+    pthread_mutex_t m;
+    bool on;
+    unsigned generation;
+    int64_t base; // clock value at which media time 0 plays
+    int64_t worst, since, began;
+    int bad; // seconds in a row in which it was far off
+} tl = {.m = PTHREAD_MUTEX_INITIALIZER};
+
+// Input up to this media time is here; it is needed 'lead' before it plays.
+static void arrived(int64_t media, int64_t lead) {
+    int64_t t = clock_tai();
+    pthread_mutex_lock(&tl.m);
+    if (!tl.on || tl.generation != clock_generation()) {
+        tl.on = true;
+        tl.generation = clock_generation();
+        tl.base = t - media + lead + 2 * TARGET;
+        tl.worst = INT64_MAX;
+        tl.since = tl.began = t;
+        tl.bad = 0;
+    }
+    int64_t slack = tl.base + media - t - lead;
+    if (slack < tl.worst) tl.worst = slack;
+    bool settling = t - tl.began < 4 * SEC; // FFmpeg starts unevenly: find the place quickly
+    if (t - tl.since >= (settling ? SEC / 4 : SEC)) {
+        int64_t error = tl.worst - TARGET;
+        // More delay than needed also takes room in the picture buffer.
+        bool far = tl.worst < 0 || error > (settling ? SEC / 50 : SEC / 12);
+        tl.bad = far ? tl.bad + 1 : 0;
+        if (tl.bad >= (settling ? 1 : 2)) { // one jump instead of a long time with gaps or delay
+            tl.base -= error;
+            tl.bad = 0;
+        } else if (error > SEC / 200) {
+            tl.base -= SEC / 2000; // half a millisecond per second: not audible
+        } else if (error < -TARGET / 2) {
+            tl.base += SEC / 500; // nearly too late: four times as fast, still not audible
+        } else if (error < -SEC / 200) {
+            tl.base += SEC / 2000;
+        }
+        tl.worst = INT64_MAX;
+        tl.since = t;
+    }
+    pthread_mutex_unlock(&tl.m);
+}
+
+static bool media_at(int64_t tai, int64_t *media) {
+    pthread_mutex_lock(&tl.m);
+    bool on = tl.on && tl.generation == clock_generation();
+    *media = tai - tl.base;
+    pthread_mutex_unlock(&tl.m);
+    return on;
+}
+
+// ---- packets ----
+
+typedef struct {
+    int fd, report_fd;
+    uint32_t ssrc;
+    uint16_t seq;
+    uint32_t high; // the upper half of the raw format's long sequence number
+    uint32_t packets, octets;
+    double level;       // of the leaky bucket, see send_picture
+    int64_t level_time;
+    double cost; // of a packet, in nanoseconds
+    uint8_t block[160];
+    size_t block_len;
+} stream_t;
+
+static bool open_stream(stream_t *s, const struct sockaddr_in *to, int dscp) {
+    uint32_t r[2];
+    if (getrandom(r, sizeof r, 0) != sizeof r) return false;
+    s->ssrc = r[0];
+    s->seq = (uint16_t)r[1];
+    s->fd = open_sender(&tx.net, to, 0, dscp);
+    s->report_fd = open_sender(&tx.net, to, 1, dscp);
+    return s->fd >= 0 && s->report_fd >= 0;
+}
+
+static void rtp_head(uint8_t *h, int pt, uint32_t ssrc) {
+    h[0] = 0x80;
+    h[1] = (uint8_t)pt;
+    put32(h + 8, ssrc);
+}
+
+static void send_report(stream_t *s, int64_t tai, uint32_t rtp) {
+    uint8_t b[512];
+    size_t n = build_report(b, s->ssrc, tai, rtp, s->packets, s->octets, s->block, s->block_len, tx.cname);
+    if (send(s->report_fd, b, n, 0) < 0) atomic_fetch_add(&tx.errors, 1);
+}
+
+// How a picture is cut into packets. The size of a picture never changes, so
+// this is worked out once.
+static packet_t *cut_jxs(size_t size, int *count) {
+    int n = (int)((size + PACKET - 1) / PACKET);
+    packet_t *p = calloc((size_t)n, sizeof *p);
+    if (!p) return NULL;
+    for (int i = 0; i < n; i++) {
+        p[i].head_len = 16;
+        p[i].at = (uint32_t)i * PACKET;
+        p[i].len = (uint16_t)(i == n - 1 ? size - p[i].at : PACKET);
+        // RFC 9134 section 4.3: T=1, K=0, L on the last packet, I=0, frame counter (later), SEP and P counter.
+        put32(p[i].head + 12, 0x80000000u | (i == n - 1 ? 1u << 29 : 0) | (uint32_t)(i / 2048) << 11 | (uint32_t)(i % 2048));
+    }
+    *count = n;
+    return p;
+}
+
+// ST 2110-20 general packing mode: lines follow each other without gaps, and
+// a packet holds parts of up to two of them.
+static packet_t *cut_raw(const video_t *v, int *count) {
+    int group = strcmp(v->sampling, "RGB") == 0 ? 3 : 5, pixels = group == 3 ? 1 : 2;
+    int line = v->w / pixels * group, room = (1460 - 8 - 12 - 2 - 12) / group * group;
+    size_t size = (size_t)line * v->h, at = 0;
+    packet_t *p = calloc(size / (size_t)(room < line ? room : line) + (size_t)v->h + 1, sizeof *p);
+    if (!p) return NULL;
+    int n = 0;
+    while (at < size) {
+        packet_t *q = &p[n++];
+        q->at = (uint32_t)at;
+        int left = room, parts = 0;
+        uint8_t *h = q->head + 14; // after the RTP header and the upper sequence number
+        while (left > 0 && parts < 2 && at < size) {
+            int row = (int)(at / (size_t)line), offset = (int)(at % (size_t)line), take = line - offset < left ? line - offset : left;
+            if (parts) h[-2] |= 0x80; // the part before goes on with this one
+            put16(h, (uint32_t)take);
+            put16(h + 2, (uint32_t)row);
+            put16(h + 4, (uint32_t)(offset / group * pixels));
+            h += 6;
+            parts++;
+            left -= take;
+            at += (size_t)take;
+            q->len = (uint16_t)(q->len + take);
+        }
+        q->head_len = (uint8_t)(h - q->head);
+    }
+    *count = n;
+    return p;
+}
+
+// Sends the packets of one picture spread over 'length' from 'start'. A
+// leaky bucket as in ST 2110-21 (it empties 10 % faster than the average
+// rate, and never holds more than 'depth') keeps to the limit for switches
+// also when this thread wakes up late.
+static void send_picture(stream_t *s, packet_t *p, int count, const uint8_t *data, uint32_t rtp, uint32_t frame,
+                         bool raw, int64_t start, int64_t length, int64_t period) {
+    const double depth = 14; // the limit is 16 or more (TR-10-1 section 8.1)
+    double drain = (double)period / (count * 1.1), level = s->level;
+    int64_t last = s->level_time;
+    struct mmsghdr m[BURST];
+    struct iovec io[BURST][2];
+    memset(m, 0, sizeof m);
+    for (int i = 0; i < count;) {
+        int64_t t = clock_tai();
+        if (last - t > SEC) last = t; // the clock jumped back
+        if (t > last) {
+            level -= (double)(t - last) / drain;
+            if (level < 0) level = 0;
+            last = t;
+        }
+        if (t - start > SEC || start - t > SEC) break; // the clock jumped
+        int64_t due = t < start ? 0 : muldiv(t - start, count, length) + 1;
+        int n = (int)(due > count ? count : due) - i;
+        if (n > (int)(depth - level)) n = (int)(depth - level);
+        if (n > BURST) n = BURST;
+        if (n <= 0) {
+            int next = i + 5 < count ? i + 5 : count - 1;
+            int64_t wake = start + muldiv(next, length, count);
+            if (wake <= t) wake = t + (int64_t)(4 * drain);
+            sleep_until(wake);
+            continue;
+        }
+        for (int k = 0; k < n; k++) {
+            packet_t *q = &p[i + k];
+            bool end = i + k == count - 1;
+            q->head[1] = (uint8_t)(tx.v.pt | (end ? 0x80 : 0));
+            put16(q->head + 2, s->seq);
+            put32(q->head + 4, rtp);
+            if (tx.coded) rtp_head(q->head, tx.v.pt | (end ? 0x80 : 0), s->ssrc);
+            else if (raw) put16(q->head + 12, s->high);
+            else { // the frame counter: five bits after T, K, L and I
+                q->head[12] = (uint8_t)((q->head[12] & 0xf8) | (frame >> 2 & 7));
+                q->head[13] = (uint8_t)((q->head[13] & 0x3f) | (frame & 3) << 6);
+            }
+            if (!++s->seq) s->high = (s->high + 1) & 0xffff;
+            io[k][0] = (struct iovec){q->head, q->head_len};
+            io[k][1] = (struct iovec){(void *)(data + q->at), q->len};
+            m[k].msg_hdr.msg_iov = io[k];
+            m[k].msg_hdr.msg_iovlen = 2;
+            s->octets += (uint32_t)(q->head_len - 12 + q->len);
+        }
+        for (int sent = 0; sent < n;) {
+            int r = sendmmsg(s->fd, m + sent, (unsigned)(n - sent), 0);
+            if (r > 0) { sent += r; continue; }
+            if (errno == EINTR) continue;
+            atomic_fetch_add(&tx.errors, 1); // a cable pulled: the clock goes on
+            sent++;
+        }
+        s->packets += (uint32_t)n;
+        // When sending took longer than usual, this thread was interrupted and
+        // the packets left late: that time must not empty the bucket, or the
+        // next ones would follow too soon. What is usual depends on the machine
+        // (3 to 10 microseconds a packet); taken too low, a slow one would fall
+        // behind with every picture.
+        level += n;
+        double took = (double)(clock_tai() - t) / n;
+        if (s->cost < 1000) s->cost = 4000;
+        s->cost += ((took < 2 * s->cost ? took : 2 * s->cost) - s->cost) / 64;
+        int64_t lost = (int64_t)((took - 1.5 * s->cost) * n);
+        if (lost > 0) last += lost;
+        i += n;
+    }
+    s->level = level;
+    s->level_time = last;
+    atomic_fetch_add(&tx.video_packets, count);
+}
+
+// ---- pictures ----
+
+typedef struct {
+    uint8_t *data;
+    int64_t index; // -1: empty
+    bool busy;
+} frame_t;
+
+typedef struct {
+    uint8_t *data;
+    int64_t index;     // of the picture inside, -1: empty
+    int64_t last_tick; // the last tick that uses it
+} coded_t;
+
+static struct {
+    pthread_mutex_t m;
+    frame_t in[FRAMES];
+    coded_t out[CODED];
+    int tick_out[TICKS];
+    int64_t tick[TICKS];
+    int sending; // the slot on its way out
+    atomic_llong lead; // the encoder starts this long before a picture's tick
+    size_t size;
+    packet_t *packets;
+    int count;
+} vid = {.m = PTHREAD_MUTEX_INITIALIZER, .sending = -1};
+
+static int64_t tick_time(int64_t n) { return muldiv(n, SEC * (int64_t)tx.v.rd, tx.v.rn); }
+static int64_t tick_after(int64_t tai) { return muldiv(tai, tx.v.rn, SEC * (int64_t)tx.v.rd) + 1; }
+
+static void *read_video(void *arg) {
+    (void)arg;
+    size_t size = input_size(&tx.v);
+    for (int64_t k = 0;; k++) {
+        // An empty slot, or the oldest picture: when the encoder cannot
+        // follow, old pictures go, and FFmpeg is never held up.
+        pthread_mutex_lock(&vid.m);
+        frame_t *f = NULL;
+        for (int i = 0; i < FRAMES; i++)
+            if (!vid.in[i].busy && (!f || vid.in[i].index < f->index)) f = &vid.in[i];
+        f->index = -1;
+        f->busy = true;
+        pthread_mutex_unlock(&vid.m);
+        bool ok = read_full(tx.video_fd, f->data, size);
+        pthread_mutex_lock(&vid.m);
+        f->index = ok ? k : -1;
+        f->busy = false;
+        pthread_mutex_unlock(&vid.m);
+        if (!ok) break;
+        atomic_fetch_add(&tx.frames, 1);
+        atomic_store(&tx.last_input, now());
+        // choose() may take a picture up to 3/4 of a period before its time.
+        arrived(tick_time(k), vid.lead + tick_time(3) / 4);
+    }
+    stop_ffmpeg();
+    return NULL;
+}
+
+static void pack_raw(const uint8_t *picture, uint16_t *planes, uint8_t *out) {
+    size_t p = (size_t)tx.v.w * tx.v.h;
+    if (strcmp(tx.v.sampling, "RGB") == 0) {
+        const uint8_t *g = picture, *b = g + p, *r = b + p;
+        for (size_t i = 0; i < p; i++) {
+            out[3 * i] = r[i];
+            out[3 * i + 1] = g[i];
+            out[3 * i + 2] = b[i];
+        }
+        return;
+    }
+    const uint16_t *y = planes, *cb = y + p, *cr = cb + p / 2;
+    to_422p10(picture, &tx.v, planes, planes + p, planes + p + p / 2);
+    for (size_t i = 0; i < p / 2; i++, out += 5) { // Cb Y0 Cr Y1, 10 bit each
+        uint32_t a = cb[i] & 0x3ff, b = y[2 * i] & 0x3ff, c = cr[i] & 0x3ff, d = y[2 * i + 1] & 0x3ff;
+        out[0] = (uint8_t)(a >> 2);
+        out[1] = (uint8_t)(a << 6 | b >> 4);
+        out[2] = (uint8_t)(b << 4 | c >> 6);
+        out[3] = (uint8_t)(c << 2 | d >> 8);
+        out[4] = (uint8_t)d;
+    }
+}
+
+static struct {
+    bool raw;
+    jxs_encoder *jxs;
+    uint16_t *planes;
+    size_t codestream;
+    uint16_t ppih, plev;
+} enc;
+
+static bool encode(const uint8_t *picture, uint8_t *out) {
+    if (enc.raw) {
+        pack_raw(picture, enc.planes, out);
+        return true;
+    }
+    size_t n = jxs_encode(enc.jxs, picture, out + JXS_BOXES, vid.size - JXS_BOXES);
+    if (n != enc.codestream) return false; // constant bit rate: always the same
+    jxs_boxes(out, &tx.v, n, enc.ppih, enc.plev);
+    return true;
+}
+
+// Which picture belongs to a tick.
+typedef struct {
+    int64_t offset, before; // tick minus picture index; the last picture taken
+    bool fixed;
+} choice_t;
+
+// The picture for tick n, whose media time is given. NULL: nothing new, the
+// last one again. The caller holds vid.m.
+static frame_t *choose(choice_t *c, int64_t n, int64_t media) {
+    // The nearest picture. Near the middle between two the choice stays as
+    // it was, so jitter does not repeat and drop pictures in turn.
+    double exact = (double)media * tx.v.rn / ((double)SEC * tx.v.rd), off = (double)(n - c->offset) - exact;
+    if (!c->fixed || off > 0.75 || off < -0.75) {
+        c->offset = n - (int64_t)(exact + 0.5);
+        c->fixed = true;
+    }
+    int64_t want = n - c->offset;
+    frame_t *best = NULL; // the newest that is not younger than wanted, else the oldest there is
+    for (int i = 0; i < FRAMES; i++) {
+        frame_t *f = &vid.in[i];
+        if (f->index < 0 || f->busy) continue;
+        if (!best || (f->index <= want ? (best->index > want || f->index > best->index) : (best->index > want && f->index < best->index))) best = f;
+    }
+    if (!best || want <= c->before || best->index <= c->before) return NULL;
+    if (c->before >= 0 && best->index > c->before + 1) atomic_fetch_add(&tx.dropped, best->index - c->before - 1);
+    c->before = best->index;
+    best->busy = true;
+    return best;
+}
+
+// Waits until tick n is 'lead' away. After a jump of the clock, or when it is
+// long past, n becomes the next one that can still be reached.
+static int64_t wait_tick(int64_t n, unsigned *generation, choice_t *c) {
+    if (*generation != clock_generation() || tick_time(n) - vid.lead < clock_tai() - SEC / 10) {
+        *generation = clock_generation();
+        n = tick_after(clock_tai() + vid.lead);
+        c->fixed = false;
+    }
+    sleep_until(tick_time(n) - vid.lead);
+    return n;
+}
+
+static void *encode_video(void *arg) {
+    (void)arg;
+    choice_t c = {.before = -1};
+    unsigned generation = clock_generation();
+    int slot = -1;
+    for (int64_t n = tick_after(clock_tai() + vid.lead); !atomic_load(&stopping); n++) {
+        n = wait_tick(n, &generation, &c);
+        int64_t media;
+        if (!media_at(tick_time(n), &media) || !atomic_load(&tx.video_on)) continue;
+        pthread_mutex_lock(&vid.m);
+        frame_t *best = choose(&c, n, media);
+        if (!best) {
+            if (slot >= 0) {
+                atomic_fetch_add(&tx.repeated, 1);
+                vid.out[slot].last_tick = n;
+                vid.tick[n % TICKS] = n;
+                vid.tick_out[n % TICKS] = slot;
+            }
+            pthread_mutex_unlock(&vid.m);
+            continue;
+        }
+        int next = -1;
+        for (int i = 0; i < CODED && next < 0; i++)
+            if (i != vid.sending && i != slot && vid.out[i].last_tick < n - 2) next = i;
+        pthread_mutex_unlock(&vid.m);
+        bool ok = next >= 0 && encode(best->data, vid.out[next].data);
+        pthread_mutex_lock(&vid.m);
+        best->busy = false;
+        best->index = -1;
+        if (ok) {
+            slot = next;
+            vid.out[slot].index = c.before;
+            vid.out[slot].last_tick = n;
+            vid.tick[n % TICKS] = n;
+            vid.tick_out[n % TICKS] = slot;
+        }
+        pthread_mutex_unlock(&vid.m);
+    }
+    return NULL;
+}
+
+static void *send_video(void *arg) {
+    stream_t *s = arg;
+    realtime(20);
+    for (int i = 0; i < vid.count; i++) rtp_head(vid.packets[i].head, tx.v.pt, s->ssrc);
+    unsigned generation = clock_generation();
+    int64_t period = tick_time(1);
+    // TR-10-1 has no blanking for these senders; the end of the period stays
+    // free for a thread that wakes up late.
+    int64_t length = period * 92 / 100;
+    for (int64_t n = tick_after(clock_tai()); !atomic_load(&stopping); n++) {
+        if (generation != clock_generation() || tick_time(n) < clock_tai() - period) {
+            int64_t next = tick_after(clock_tai());
+            if (generation == clock_generation() && next > n) atomic_fetch_add(&tx.late, next - n); // these get no picture at all
+            generation = clock_generation();
+            n = next;
+        }
+        int64_t t = tick_time(n);
+        sleep_until(t);
+        pthread_mutex_lock(&vid.m);
+        if (vid.tick[n % TICKS] == n) vid.sending = vid.tick_out[n % TICKS];
+        else if (vid.sending >= 0) atomic_fetch_add(&tx.late, 1); // not ready: the one before again
+        int slot = vid.sending;
+        pthread_mutex_unlock(&vid.m);
+        if (slot < 0 || !atomic_load(&tx.video_on)) continue;
+        uint32_t rtp = (uint32_t)muldiv(n, (int64_t)VIDEO_CLOCK * tx.v.rd, tx.v.rn);
+        if (!enc.raw) jxs_timecode(vid.out[slot].data, t, &tx.v);
+        send_report(s, t, rtp);
+        send_picture(s, vid.packets, vid.count, vid.out[slot].data, rtp, (uint32_t)n, enc.raw, t, length, period);
+    }
+    return NULL;
+}
+
+// ---- H.264 and H.265 ----
+
+// A second FFmpeg encodes. It gets a picture for every tick, also when the
+// source has none, so its pictures belong to the ticks one after the other.
+// Their sizes differ, and a coded picture cannot be left out or repeated: they
+// queue up and go out with at most the announced bit rate.
+enum { UNITS = 32, MOST = 8192 };
+#define CODED_LEAD (150 * SEC / 1000) // for the encoder, to begin with
+#define CODED_LEAD_MOST (500 * SEC / 1000)
+
+typedef struct {
+    uint8_t *data;
+    size_t len, cap;
+    int64_t tick, ready; // when the encoder had it
+    bool key;
+} unit_t;
+
+static struct {
+    pthread_mutex_t m;
+    pthread_cond_t change;
+    int in, out; // pipes to and from the encoder
+    int64_t ticks[2 * UNITS]; // of the pictures inside the encoder
+    unsigned given, taken;
+    unit_t unit[UNITS];
+    atomic_uint filled, sent;
+    double heard; // when the encoder gave a picture, or had none to give
+    int64_t kbit; // on the wire, with IP, UDP and RTP
+} cod = {.m = PTHREAD_MUTEX_INITIALIZER, .change = PTHREAD_COND_INITIALIZER};
+
+static void *feed_encoder(void *arg) {
+    (void)arg;
+    choice_t c = {.before = -1};
+    unsigned generation = clock_generation();
+    frame_t *held = NULL;
+    for (int64_t n = tick_after(clock_tai() + vid.lead); !atomic_load(&stopping); n++) {
+        n = wait_tick(n, &generation, &c);
+        int64_t media;
+        if (!media_at(tick_time(n), &media)) continue;
+        pthread_mutex_lock(&vid.m);
+        frame_t *best = choose(&c, n, media);
+        if (best && held) {
+            held->index = -1;
+            held->busy = false;
+        }
+        if (best) held = best;
+        else if (held) atomic_fetch_add(&tx.repeated, 1);
+        pthread_mutex_unlock(&vid.m);
+        if (!held) continue;
+        pthread_mutex_lock(&cod.m);
+        bool room = cod.given - cod.taken < 2 * UNITS;
+        if (cod.given == cod.taken) cod.heard = now();
+        if (room) cod.ticks[cod.given++ % (2 * UNITS)] = n;
+        pthread_mutex_unlock(&cod.m);
+        if (room && !write_full(cod.in, held->data, input_size(&tx.v))) break;
+    }
+    return NULL;
+}
+
+static void *read_encoder(void *arg) {
+    (void)arg;
+    for (;;) {
+        unit_t *u = &cod.unit[cod.filled % UNITS];
+        pthread_mutex_lock(&cod.m);
+        while (cod.filled - cod.sent == UNITS) pthread_cond_wait(&cod.change, &cod.m);
+        pthread_mutex_unlock(&cod.m);
+        if (!(u->len = read_flv(cod.out, &u->data, &u->cap, &u->key))) break;
+        u->ready = clock_tai();
+        pthread_mutex_lock(&cod.m);
+        bool known = cod.taken != cod.given;
+        cod.heard = now();
+        if (known) {
+            u->tick = cod.ticks[cod.taken++ % (2 * UNITS)];
+            cod.filled++;
+            pthread_cond_broadcast(&cod.change);
+        }
+        pthread_mutex_unlock(&cod.m);
+        if (!known) break; // more pictures than it got
+    }
+    if (!atomic_load(&stopping)) complain("the encoder ended");
+    stop_ffmpeg();
+    return NULL;
+}
+
+static uint32_t tick_rtp(int64_t n) { return (uint32_t)muldiv(n, (int64_t)VIDEO_CLOCK * tx.v.rd, tx.v.rn); }
+
+static void *send_coded(void *arg) {
+    stream_t *s = arg;
+    int64_t last = -1, free_at = 0;
+    int seen = 0, late = 0;
+    bool waiting = true; // for a picture receivers can start with
+    realtime(20);
+    for (;; cod.sent++) {
+        pthread_mutex_lock(&cod.m);
+        pthread_cond_broadcast(&cod.change);
+        while (cod.filled == cod.sent) pthread_cond_wait(&cod.change, &cod.m);
+        pthread_mutex_unlock(&cod.m);
+        unit_t *u = &cod.unit[cod.sent % UNITS];
+        int64_t t = tick_time(u->tick), ahead = t - clock_tai();
+        coded_info info;
+        if (!atomic_load(&tx.video_on) || ahead > SEC || ahead < -SEC) waiting = true;
+        else if (waiting && u->key && coded_look(&tx.v, u->data, u->len, &info)) {
+            size_t n = video_block(s->block, &tx.v, 0, 0);
+            s->block_len = n + coded_block(s->block + n, &tx.v, &info);
+            waiting = false;
+            last = u->tick - 1;
+            static bool told;
+            if (!told) emit("{\"event\":\"started\",\"profile_level_id\":\"%02X%02X%02X\",\"profile_id\":%d,\"tier\":%d,\"level_id\":%d,"
+                            "\"compatibility\":\"%08X\",\"constraints\":\"%04X%08X\",\"bitrate_kbit\":%lld}",
+                            info.profile_level[0], info.profile_level[1], info.profile_level[2], info.profile, info.tier, info.level,
+                            get32(info.compatible), get16(info.constraints), get32(info.constraints + 2), (long long)cod.kbit);
+            told = true;
+        }
+        if (waiting) continue;
+        int count = cut_coded(&tx.v, u->data, u->len, vid.packets, MOST);
+        if (!count) { waiting = true; continue; }
+        // A report for every picture, also for one the encoder had no time for (TR-10-15 parts 2 and 3).
+        if (u->tick - last > TICKS) last = u->tick - 1;
+        for (int64_t n = last + 1; n < u->tick; n++) send_report(s, tick_time(n), tick_rtp(n));
+        last = u->tick;
+        sleep_until(t);
+        int64_t start = clock_tai(), bytes = 0;
+        if (u->ready > t) {
+            atomic_fetch_add(&tx.late, 1);
+            late++;
+        }
+        if (++seen == 50) { // a slow encoder gets more time, until its pictures are ready
+            if (late > 5 && vid.lead < CODED_LEAD_MOST) atomic_fetch_add(&vid.lead, 40 * SEC / 1000);
+            seen = late = 0;
+        }
+        if (free_at > start && free_at < start + SEC) start = free_at;
+        for (int i = 0; i < count; i++) bytes += vid.packets[i].len + vid.packets[i].head_len + 28;
+        int64_t length = muldiv(bytes * 8, SEC / 1000, cod.kbit);
+        send_report(s, t, tick_rtp(u->tick));
+        send_picture(s, vid.packets, count, u->data, tick_rtp(u->tick), 0, false, start, length, length);
+        free_at = start + length;
+    }
+    return NULL;
+}
+
+static bool open_coded(char **encoder) {
+    // Fragments add about 3 percent; the rest is for small packets and reports.
+    cod.kbit = tx.v.kbit * 104LL / 100 + 100;
+    vid.lead = CODED_LEAD;
+    vid.packets = calloc(MOST, sizeof *vid.packets);
+    return vid.packets && start_encoder(encoder, &cod.in, &cod.out);
+}
+
+static bool open_video(void) {
+    int cpus = (int)sysconf(_SC_NPROCESSORS_ONLN);
+    enc.raw = strcmp(tx.v.codec, "raw") == 0;
+    for (int i = 0; i < FRAMES; i++) {
+        vid.in[i].index = -1;
+        if (!(vid.in[i].data = malloc(input_size(&tx.v)))) return false;
+    }
+    if (tx.coded) return true;
+    size_t p = (size_t)tx.v.w * tx.v.h;
+    if (enc.raw) {
+        bool rgb = strcmp(tx.v.sampling, "RGB") == 0;
+        vid.size = rgb ? p * 3 : p / 2 * 5;
+        if (posix_memalign((void **)&enc.planes, 64, p * 4)) return false;
+        vid.packets = cut_raw(&tx.v, &vid.count);
+    } else {
+        enc.jxs = jxs_encoder_open(&tx.v, cpus > 8 ? 8 : cpus);
+        if (!enc.jxs) return false;
+        jxs_encoder_info(enc.jxs, &enc.codestream, &enc.ppih, &enc.plev);
+        vid.size = JXS_BOXES + enc.codestream;
+        vid.packets = cut_jxs(vid.size, &vid.count);
+    }
+    if (!vid.packets) return false;
+    // A picture and a half to convert and encode.
+    vid.lead = tick_time(1) * 3 / 2 + SEC / 500;
+    for (int i = 0; i < CODED; i++) {
+        vid.out[i].index = vid.out[i].last_tick = -1;
+        if (posix_memalign((void **)&vid.out[i].data, 64, vid.size)) return false;
+    }
+    for (int i = 0; i < TICKS; i++) vid.tick[i] = -1;
+    return true;
+}
+
+// ---- sound ----
+
+#define RING (2 * AUDIO_CLOCK) // sample frames
+static struct {
+    int32_t *ring;
+    atomic_llong written; // sample frames so far
+} snd;
+
+static void *read_audio(void *arg) {
+    (void)arg;
+    size_t frame = (size_t)tx.a.channels * 4;
+    int64_t w = 0;
+    size_t part = 0; // bytes of an unfinished sample frame
+    for (;;) {
+        size_t at = (size_t)(w % RING) * frame + part, room = (size_t)RING * frame - at;
+        if (room > 480 * frame) room = 480 * frame;
+        ssize_t r = read(tx.audio_fd, (uint8_t *)snd.ring + at, room);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        part += (size_t)r;
+        w += (int64_t)(part / frame);
+        part %= frame;
+        atomic_store(&snd.written, w);
+        if (!tx.has_video) atomic_store(&tx.last_input, now());
+        arrived(muldiv(w, SEC, AUDIO_CLOCK), 0);
+    }
+    if (tx.has_video) return NULL; // the picture may go on alone
+    stop_ffmpeg();
+    return NULL;
+}
+
+static void *send_audio(void *arg) {
+    stream_t *s = arg;
+    realtime(21); // sound before picture: a late packet is heard at once
+    int per = (int)((int64_t)AUDIO_CLOCK * tx.a.ptime_us / 1000000), ch = tx.a.channels, bytes = tx.a.bits / 8;
+    int reports = 10000 / tx.a.ptime_us;
+    uint8_t packet[1500];
+    size_t size = 12 + (size_t)(per * ch * bytes);
+    rtp_head(packet, tx.a.pt, s->ssrc);
+    unsigned generation = clock_generation();
+    int64_t next = 0, sent = 0;
+    bool placed = false;
+    for (int64_t n = muldiv(clock_tai(), AUDIO_CLOCK, SEC * per) + 1; !atomic_load(&stopping); n++) {
+        int64_t t = muldiv(n * per, SEC, AUDIO_CLOCK);
+        if (generation != clock_generation() || t < clock_tai() - SEC / 10) {
+            generation = clock_generation();
+            n = muldiv(clock_tai(), AUDIO_CLOCK, SEC * per) + 1;
+            t = muldiv(n * per, SEC, AUDIO_CLOCK);
+            placed = false;
+        }
+        sleep_until(t);
+        int64_t media;
+        if (!media_at(t, &media) || !atomic_load(&tx.audio_on)) continue;
+        int64_t want = muldiv(media, AUDIO_CLOCK, SEC), w = atomic_load(&snd.written);
+        if (!placed || want - next > AUDIO_CLOCK / 100 || next - want > AUDIO_CLOCK / 100) {
+            next = want;
+            placed = true;
+        } else if (want - next >= 2) {
+            next++; // leave one sample out
+        } else if (next - want >= 2) {
+            next--; // send one twice
+        }
+        uint8_t *o = packet + 12;
+        bool gap = false;
+        for (int i = 0; i < per; i++, next++) {
+            bool there = next >= 0 && next < w && next > w - RING + 960;
+            if (!there) gap = true;
+            const int32_t *in = snd.ring + (next < 0 ? 0 : next % RING) * ch;
+            for (int c = 0; c < ch; c++, o += bytes) {
+                uint32_t x = there ? (uint32_t)in[c] : 0;
+                o[0] = (uint8_t)(x >> 24);
+                o[1] = (uint8_t)(x >> 16);
+                if (bytes == 3) o[2] = (uint8_t)(x >> 8);
+            }
+        }
+        if (gap) atomic_fetch_add(&tx.silent, 1);
+        uint32_t rtp = (uint32_t)(n * per);
+        if (sent++ % reports == 0) send_report(s, t, rtp);
+        put16(packet + 2, s->seq++);
+        put32(packet + 4, rtp);
+        if (send(s->fd, packet, size, 0) < 0) atomic_fetch_add(&tx.errors, 1);
+        s->packets++;
+        s->octets += (uint32_t)(size - 12);
+        atomic_fetch_add(&tx.audio_packets, 1);
+    }
+    return NULL;
+}
+
+// ---- running ----
+
+// Lines from the server: a stream is switched on or off (NMOS), or the
+// network has a new reference clock.
+static void read_commands(void) {
+    static char line[256];
+    static size_t have;
+    static bool ended;
+    struct pollfd p = {.fd = 0, .events = POLLIN};
+    while (!ended && poll(&p, 1, 0) > 0) {
+        char c;
+        if (read(0, &c, 1) != 1) { ended = true; return; }
+        if (c != '\n') {
+            if (have < sizeof line - 1) line[have++] = c;
+            continue;
+        }
+        line[have] = 0;
+        have = 0;
+        if (strcmp(line, "video on") == 0) atomic_store(&tx.video_on, true);
+        else if (strcmp(line, "video off") == 0) atomic_store(&tx.video_on, false);
+        else if (strcmp(line, "audio on") == 0) atomic_store(&tx.audio_on, true);
+        else if (strcmp(line, "audio off") == 0) atomic_store(&tx.audio_on, false);
+        else if (strncmp(line, "refclk ", 7) == 0) info_clock(line + 7, NULL);
+    }
+}
+
+static bool stalled;
+
+static void watch(void) {
+    static double told;
+    read_commands();
+    double t = now();
+    if (t - atomic_load(&tx.last_input) > STALL) {
+        complain("no new %s for %d seconds", tx.has_video ? "picture" : "sound", STALL);
+        stalled = true;
+        stop_ffmpeg();
+        return;
+    }
+    if (tx.coded) {
+        pthread_mutex_lock(&cod.m);
+        bool hangs = cod.given != cod.taken && t - cod.heard > STALL;
+        pthread_mutex_unlock(&cod.m);
+        if (hangs) {
+            complain("the encoder gave no picture for %d seconds", STALL);
+            stalled = true;
+            stop_ffmpeg();
+            return;
+        }
+    }
+    if (t - told < 5) return;
+    told = t;
+    emit("{\"event\":\"stats\",\"frames\":%lld,\"repeated\":%lld,\"dropped\":%lld,\"late\":%lld,"
+         "\"video_packets\":%lld,\"audio_packets\":%lld,\"silent\":%lld,\"errors\":%lld}",
+         atomic_load(&tx.frames), atomic_load(&tx.repeated), atomic_load(&tx.dropped), atomic_load(&tx.late),
+         atomic_load(&tx.video_packets), atomic_load(&tx.audio_packets), atomic_load(&tx.silent), atomic_load(&tx.errors));
+}
+
+int run_send(const net_t *n, video_t *v, audio_t *a, char **ffmpeg, char **encoder) {
+    static stream_t vs, as;
+    uint32_t r[3];
+    tx.net = *n;
+    if ((tx.has_video = v != NULL)) tx.v = *v;
+    tx.coded = v && is_coded(v);
+    if ((tx.has_audio = a != NULL)) tx.a = *a;
+    atomic_store(&tx.video_on, true);
+    atomic_store(&tx.audio_on, true);
+    // One name for both streams of a source; random, so it tells nothing (RFC 7022).
+    if (getrandom(r, sizeof r, 0) != sizeof r) return 1;
+    snprintf(tx.cname, sizeof tx.cname, "%08x%08x%08x", r[0], r[1], r[2]);
+
+    if (v) {
+        if (!open_video() || !open_stream(&vs, &v->to, n->dscp_video)) return 1;
+        if (tx.coded && !open_coded(encoder)) return 1;
+    }
+    if (v && !tx.coded) {
+        vs.block_len = video_block(vs.block, v, enc.ppih, enc.plev);
+        // Bit rate on the wire with IP, UDP and RTP, as the SDP wants it (ST 2110-22 section 7.3).
+        int64_t bytes = 0;
+        for (int i = 0; i < vid.count; i++) bytes += vid.packets[i].len + vid.packets[i].head_len + 28;
+        emit("{\"event\":\"started\",\"ppih\":\"%04x\",\"plev\":\"%04x\",\"bitrate_kbit\":%lld,\"packets\":%d}", enc.ppih, enc.plev,
+             (long long)(muldiv(bytes * 8, v->rn, (int64_t)v->rd * 1000) + 1), vid.count);
+    }
+    if (a) {
+        if (!(snd.ring = calloc(RING, (size_t)a->channels * 4)) || !open_stream(&as, &a->to, n->dscp_audio)) return 1;
+        as.block_len = audio_block(as.block, a);
+    }
+    signal(SIGPIPE, SIG_IGN); // a write to an encoder that ended then just fails
+    int fds[2];
+    if (!start_ffmpeg(ffmpeg, false, fds)) return 1;
+    tx.video_fd = fds[0];
+    tx.audio_fd = fds[1];
+    atomic_store(&tx.last_input, now());
+    pthread_t t[6];
+    int k = 0, bad = 0;
+    if (v) {
+        bad |= pthread_create(&t[k++], NULL, read_video, NULL);
+        bad |= pthread_create(&t[k++], NULL, tx.coded ? feed_encoder : encode_video, NULL);
+        bad |= pthread_create(&t[k++], NULL, tx.coded ? send_coded : send_video, &vs);
+        if (tx.coded) bad |= pthread_create(&t[k++], NULL, read_encoder, NULL);
+    }
+    if (a) {
+        bad |= pthread_create(&t[k++], NULL, read_audio, NULL);
+        bad |= pthread_create(&t[k++], NULL, send_audio, &as);
+    }
+    if (bad) { complain("cannot start a thread"); return 1; }
+    int code = wait_ffmpeg(watch);
+    if (stalled) code = 3;
+    else if (code) complain("FFmpeg ended with code %d", code);
+    // The threads use memory that ends with the program.
+    fflush(NULL);
+    _exit(code);
+}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"slices"
 	"strings"
@@ -121,11 +122,11 @@ func TestNDIInput(t *testing.T) {
 	if mapAudio(p) != "1:a:0" || mapVideo(p) != "0:v:0" {
 		t.Error("NDI sound is the second input")
 	}
-	path, args := ffmpegCommand(ndiScheme+"STUDIO (Camera 1)", true, []string{"-i", ndiInput})
+	path, args, _ := ffmpegCommand(context.Background(), ndiScheme+"STUDIO (Camera 1)", true, []string{"-i", ndiInput})
 	if path != *ndiBridgePath || !slices.Equal(args[:5], []string{"receive", "--source", "STUDIO (Camera 1)", "--audio", "--"}) {
 		t.Errorf("ffmpegCommand for NDI = %s %q", path, args)
 	}
-	if path, _ := ffmpegCommand("udp://224.2.2.1:1234", true, nil); path != *ffmpegPath {
+	if path, _, _ := ffmpegCommand(context.Background(), "udp://224.2.2.1:1234", true, nil); path != *ffmpegPath {
 		t.Error("other inputs run FFmpeg directly")
 	}
 	if got := inputArgs(ndiScheme+"STUDIO (Camera 1)", ""); !slices.Equal(got, []string{ndiInput}) {
@@ -199,4 +200,48 @@ func TestNDIDiscovery(t *testing.T) {
 		t.Errorf("config without a server: %s", got)
 	}
 	ndiConfigDir = ""
+}
+
+func TestPublishMain(t *testing.T) {
+	st := &Store{cfg: Config{EngineSecret: "secret"}}
+	e := &Engine{store: st}
+	for video, want := range map[string]string{"h264": "rtmp://", "hevc": "rtmp://", "mpeg2video": "rtsp://", "vp8": "rtsp://"} {
+		args := e.publishMain("cam", video)
+		last := args[len(args)-1]
+		if !strings.HasPrefix(last, want) || !strings.Contains(last, "live/cam") {
+			t.Errorf("%s goes to %s, want %s", video, last, want)
+		}
+		if want == "rtmp://" && !slices.Contains(args, "-flush_packets") {
+			t.Errorf("%s: the engine would get it in bursts", video)
+		}
+		if strings.Contains(e.redact(last), "secret") {
+			t.Errorf("%s: the password would be in the log", video)
+		}
+	}
+}
+
+// Picture and sound that come as two inputs need both kept going, see ingestArgs.
+func TestTwoInputsFlow(t *testing.T) {
+	st := &Store{cfg: Config{EngineSecret: "secret"}}
+	m := &Manager{store: st, engine: &Engine{store: st}}
+	c := Channel{ID: "a", URL: omtScheme + "10.1.1.5:6400", Outputs: Outputs{HLS: true}}
+	raw := Program{Video: "rawvideo", PixFmt: "uyvy422", Width: 1920, Height: 1080, FPS: 50, audioIndex: 1, ndi: true}
+	both := func(c Channel, p Program) bool {
+		args := m.ingestArgs(Config{Encoder: "cpu"}, c, c.URL, p, true)
+		return slices.Contains(args, "setpts=PTS-60/TB") && slices.Contains(args, "asetpts=PTS-60/TB")
+	}
+	if !both(c, raw) {
+		t.Error("the preview would hold up the sound")
+	}
+	// H.264 over TR-10 passes through, and only its key pictures are decoded.
+	passed := Program{Video: "h264", PixFmt: "yuv420p", Width: 1920, Height: 1080, FPS: 50, audioIndex: 1, split: true}
+	args := strings.Join(m.ingestArgs(Config{Encoder: "cpu"}, Channel{ID: "t", URL: tr10Scheme, Outputs: c.Outputs}, tr10Scheme, passed, false), " ")
+	if !strings.Contains(args, "-c:v copy") || strings.Contains(args, "PTS-60/TB") || !strings.Contains(args, "scale=480:270,setpts=PTS+86400/TB") {
+		t.Error(args)
+	}
+	silent := raw
+	silent.audioIndex = -1
+	if both(c, silent) || both(Channel{ID: "b", URL: "udp://239.1.1.1:5000", Outputs: c.Outputs}, Program{Video: "h264", PixFmt: "yuv420p", Height: 1080}) {
+		t.Error("only two separate inputs need this")
+	}
 }
