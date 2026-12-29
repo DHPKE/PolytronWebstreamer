@@ -20,6 +20,7 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
+	"log"
 	"math/big"
 	"net"
 	"net/http"
@@ -33,17 +34,16 @@ import (
 const linkServerName = "polytron-edge-link"
 
 type Certs struct {
-	dir     string
-	self    tls.Certificate
-	selfPin string
+	dir      string
+	self     tls.Certificate
+	selfPin  string
+	crt, key string // files of self
 
 	mu   sync.RWMutex
 	site *tls.Certificate // uploaded for browsers
 }
 
-func (c *Certs) selfFiles() (string, string) {
-	return filepath.Join(c.dir, "self.crt"), filepath.Join(c.dir, "self.key")
-}
+func (c *Certs) selfFiles() (string, string) { return c.crt, c.key }
 
 func (c *Certs) siteFiles() (string, string) {
 	return filepath.Join(c.dir, "site.crt"), filepath.Join(c.dir, "site.key")
@@ -54,8 +54,19 @@ func loadCerts(dataDir string) (*Certs, error) {
 	if err := os.MkdirAll(c.dir, 0o700); err != nil {
 		return nil, err
 	}
-	crt, key := c.selfFiles()
+	crt, key := filepath.Join(c.dir, "self.crt"), filepath.Join(c.dir, "self.key")
+	c.crt, c.key = crt, key
 	self, err := tls.LoadX509KeyPair(crt, key)
+	if err != nil {
+		// Every edge knows this certificate, so a damaged file must not lead to a new one.
+		if spare, e := tls.LoadX509KeyPair(crt+".bak", key+".bak"); e == nil {
+			log.Printf("the server's certificate cannot be read (%v); using its second copy", err)
+			self, err = spare, nil
+			if e := errors.Join(copyFile(key+".bak", key), copyFile(crt+".bak", crt)); e != nil {
+				c.crt, c.key = crt+".bak", key+".bak"
+			}
+		}
+	}
 	if err != nil {
 		certPEM, keyPEM, err := makeCert()
 		if err != nil {
@@ -72,6 +83,11 @@ func loadCerts(dataDir string) (*Certs, error) {
 		}
 	}
 	c.self, c.selfPin = self, certPin(self.Certificate[0])
+	if spare, err := tls.LoadX509KeyPair(crt+".bak", key+".bak"); err != nil || certPin(spare.Certificate[0]) != c.selfPin {
+		if err := errors.Join(copyFile(key, key+".bak"), copyFile(crt, crt+".bak")); err != nil {
+			log.Printf("second copy of the certificate: %v", err)
+		}
+	}
 	crt, key = c.siteFiles()
 	if site, err := tls.LoadX509KeyPair(crt, key); err == nil {
 		c.site = &site
@@ -79,12 +95,12 @@ func loadCerts(dataDir string) (*Certs, error) {
 	return c, nil
 }
 
-func writeFile(path string, b []byte) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+func copyFile(from, to string) error {
+	b, err := os.ReadFile(from)
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	return writeFile(to, b)
 }
 
 func certPin(der []byte) string {

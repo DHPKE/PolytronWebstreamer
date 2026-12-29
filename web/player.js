@@ -7,19 +7,54 @@ export function play(box, id, formats, servers = [""]) {
   Object.assign(video, {autoplay: true, muted: true, playsInline: true, controls: true});
   const note = document.createElement("p");
   box.replaceChildren(video, note);
-  let stopped = false, cleanup = () => {}, retry, server = 0, unreachable = false;
-  // A page on HTTPS may not load streams over plain HTTP.
-  if (location.protocol === "https:") servers = servers.filter(s => !s.startsWith("http:"));
-  if (!servers.length) servers = [""];
+  let stopped = false, cleanup = () => {}, retry, server = 0, unreachable = false, off = false, rounds = 0;
+  const setServers = list => {
+    // A page on HTTPS may not load streams over plain HTTP.
+    servers = location.protocol === "https:" ? list.filter(s => !s.startsWith("http:")) : list;
+    if (!servers.length) servers = [""];
+    server = 0;
+  };
+  setServers(servers);
   const base = () => servers[server];
   const say = text => { note.textContent = text; note.hidden = !text; };
-  video.addEventListener("playing", () => say(""));
+  let playing = false, seen = 0, still = 0;
+  video.addEventListener("playing", () => { playing = true; still = rounds = 0; say(""); });
   say("Connecting…");
+  // A picture can stop, or never come, without any error, for example when the
+  // server was restarted. Screens that show a channel for months must recover
+  // by themselves: after 10 s without a new picture, 30 s without the first.
+  // Pictures are counted, because the time of a WebRTC stream runs on without them.
+  const pictures = () => video.getVideoPlaybackQuality?.().totalVideoFrames || video.currentTime;
+  const watch = setInterval(() => {
+    const now = pictures(), fine = playing ? video.paused || now !== seen : video.readyState > 2;
+    seen = now;
+    if (fine || off || document.hidden) still = 0;
+    else if (++still >= (playing ? 5 : 15)) again();
+  }, 2000);
+
+  // Somebody may have switched the channel to another format, or the servers
+  // may have changed, since this page was opened.
+  async function refresh() {
+    try {
+      const res = await fetch("/api/watch/" + encodeURIComponent(id), {signal: AbortSignal.timeout?.(10000)});
+      if (!res.ok) return;
+      formats = await res.json();
+      setServers(formats.servers);
+    } catch {}
+  }
 
   async function start() {
+    playing = false;
+    still = 0;
     cleanup();
     cleanup = () => {};
     if (stopped) return;
+    if (off || rounds >= 2) {
+      rounds = 0;
+      await refresh();
+      if (stopped) return;
+    }
+    off = false;
     unreachable = false;
     if (formats.webrtc && window.RTCPeerConnection) {
       try { return await webrtc(); } catch { cleanup(); }
@@ -27,16 +62,23 @@ export function play(box, id, formats, servers = [""]) {
     if (stopped) return;
     if (unreachable) return again();
     if (formats.hls) return hls();
-    if (!formats.webrtc) return say("Switch on HLS or WebRTC to watch this channel in a browser.");
+    if (!formats.webrtc) {
+      off = true;
+      retry = setTimeout(start, 15000);
+      return say("Switch on HLS or WebRTC to watch this channel in a browser.");
+    }
     again();
   }
 
   function again() {
     if (stopped) return;
+    playing = false;
+    still = 0;
     say("Waiting for the stream…");
     clearTimeout(retry);
     // Try the next server at once, and wait a little after trying them all.
     server = (server + 1) % servers.length;
+    if (server === 0) rounds++;
     retry = setTimeout(start, server === 0 ? 3000 : 200);
   }
 
@@ -61,7 +103,7 @@ export function play(box, id, formats, servers = [""]) {
     let res;
     try {
       res = await fetch(`${base()}/rtc/${id}/whep`, {method: "POST", headers: {"Content-Type": "application/sdp"},
-        body: pc.localDescription.sdp, signal: AbortSignal.timeout(6000)});
+        body: pc.localDescription.sdp, signal: AbortSignal.timeout?.(6000)});
     } catch (e) {
       unreachable = true; // the server is down, HLS from there would fail too
       throw e;
@@ -87,8 +129,9 @@ export function play(box, id, formats, servers = [""]) {
     // "direct" keeps the master from sending this request on to an edge: the player chose already.
     const src = `${base()}/live/${id}/index.m3u8?direct`;
     video.srcObject = null;
+    still = 0;
     if (window.Hls && Hls.isSupported()) {
-      const h = new Hls({liveSyncDurationCount: 2});
+      const h = new Hls({liveSyncDurationCount: 2, backBufferLength: 20});
       cleanup = () => h.destroy();
       h.on(Hls.Events.ERROR, (_, e) => { if (e.fatal) again(); });
       h.loadSource(src);
@@ -105,6 +148,7 @@ export function play(box, id, formats, servers = [""]) {
   return () => {
     stopped = true;
     clearTimeout(retry);
+    clearInterval(watch);
     cleanup();
     box.replaceChildren();
   };

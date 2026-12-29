@@ -12,6 +12,7 @@ async function api(method, path, body) {
     method,
     headers: method === "GET" ? {} : {"Content-Type": "application/json"},
     body: method === "GET" ? undefined : JSON.stringify(body ?? {}),
+    signal: method === "GET" ? AbortSignal.timeout?.(30000) : undefined, // the page asks again
   });
   const data = await res.json().catch(() => null);
   if (res.status === 401 && path !== "/login") showGate(false);
@@ -127,7 +128,8 @@ function makeTile(id) {
   // NDI works when the ndi-bridge helper and the NDI runtime are installed.
   const ndi = el("input", {type: "checkbox"});
   ndi.onchange = () => setOutput(id, "ndi", ndi);
-  const ndiLabel = el("label", {className: "switch"}, ndi, "NDI");
+  const ndiCount = el("span", {className: "count"});
+  const ndiLabel = el("label", {className: "switch"}, ndi, "NDI", ndiCount);
   row.append(ndiLabel);
   // Multicast on the local network, for VLC, decoders and (optionally) AES67 audio devices.
   const mcast = {};
@@ -144,7 +146,7 @@ function makeTile(id) {
   const error = el("p", {className: "error", role: "alert"});
   const root = el("article", {className: "card tile"}, screen, name, source, info, row, error,
     el("div", {className: "actions"}, links, edit));
-  return {root, img, badge, screen, name, source, info, switches, mcast, ndi, ndiLabel, error, busy: 0, loaded: 0};
+  return {root, img, badge, screen, name, source, info, switches, mcast, ndi, ndiLabel, ndiCount, error, busy: 0, loaded: 0};
 }
 
 const stateNames = {live: "Live", starting: "Starting", nosignal: "No signal", off: "Off"};
@@ -209,6 +211,7 @@ function updateTile(t, c, s) {
   t.ndiLabel.classList.toggle("off", !ndiReady);
   t.ndiLabel.title = ndiReady ? `NDI ${state.machine.ndi}` : state.machine.ndiProblem || "NDI is not installed";
   if (!t.busy) t.ndi.checked = c.outputs.ndi;
+  t.ndiCount.textContent = s?.viewers?.ndi || "";
   if (!t.busy && !t.error.textContent && s?.ndi && !["running", "waiting"].includes(s.ndi)) t.error.textContent = `Cannot send NDI: ${sentence(s.ndi)}`;
   if (!t.busy) for (const k of ["video", "audio"]) t.mcast[k].box.checked = c.multicast[k];
   for (const [key] of formats) {
@@ -839,5 +842,15 @@ document.querySelectorAll(".open-password").forEach(b => b.onclick = () => {
 
 $("#edge-sign-out").onclick =async () => { await api("POST", "/logout").catch(() => {}); showGate(false); };
 
-const session = await (await fetch("/api/session")).json();
+// The server may just be starting again, so ask until it answers.
+async function firstSession() {
+  for (;;) {
+    try {
+      const res = await fetch("/api/session", {signal: AbortSignal.timeout?.(10000)});
+      if (res.ok) return await res.json();
+    } catch {}
+    await new Promise(done => setTimeout(done, 3000));
+  }
+}
+const session = await firstSession();
 if (session.signedIn) showApp(); else showGate(session.needsSetup);

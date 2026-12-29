@@ -1,7 +1,10 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -187,5 +190,109 @@ func TestPublicHosts(t *testing.T) {
 		if hostPattern.MatchString(bad) {
 			t.Errorf("%q was accepted as a host", bad)
 		}
+	}
+}
+
+func TestEdgeNewAddress(t *testing.T) {
+	for _, c := range []struct {
+		url, auto, ip string
+		since         time.Duration
+		wantURL, want string
+	}{
+		{"http://10.0.0.5:8080", "", "10.0.0.5", 0, "http://10.0.0.5:8080", "10.0.0.5"},                     // accepted by an older version
+		{"http://10.0.0.5:8080", "10.0.0.5", "10.0.0.9", time.Second, "http://10.0.0.5:8080", "10.0.0.5"},   // not settled yet
+		{"http://10.0.0.5:8080", "10.0.0.5", "10.0.0.9", time.Hour, "http://10.0.0.9:8080", "10.0.0.9"},     // a new address
+		{"https://tv.example.com", "10.0.0.5", "10.0.0.9", time.Hour, "https://tv.example.com", "10.0.0.5"}, // entered by a person
+		{"http://192.0.2.1:8080", "10.0.0.5", "10.0.0.9", time.Hour, "http://192.0.2.1:8080", "10.0.0.5"},   // entered by a person
+		{"http://10.0.0.5:8080", "10.0.0.5", "fd00::7", time.Hour, "http://[fd00::7]:8080", "fd00::7"},      // IPv6
+	} {
+		if u, auto := (Edge{URL: c.url, AutoIP: c.auto}).newAddress(c.ip, c.since); u != c.wantURL || auto != c.want {
+			t.Errorf("%+v: %s %s", c, u, auto)
+		}
+	}
+	if u, auto := (Edge{URL: "http://10.0.0.5:8080", AutoIP: "10.0.0.5", Manual: true}).newAddress("10.0.0.9", time.Hour); u != "http://10.0.0.5:8080" || auto != "10.0.0.5" {
+		t.Errorf("entered by a person: %s %s", u, auto)
+	}
+}
+
+// A machine that announces itself and passes the connection on to the real
+// master must not take its place.
+func TestFollowMaster(t *testing.T) {
+	certs, err := loadCerts(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := make(chan string, 10)
+	master := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		keys <- r.Header.Get("Authorization")
+		reply(w, map[string]any{"name": "Master", "addresses": []string{"127.0.0.1"}})
+	}))
+	master.TLS = &tls.Config{GetCertificate: certs.get}
+	master.StartTLS()
+	defer master.Close()
+	forwarder, err := net.Listen("tcp", "127.0.0.2:0")
+	if err != nil {
+		t.Skip(err)
+	}
+	defer forwarder.Close()
+	go func() {
+		for {
+			in, err := forwarder.Accept()
+			if err != nil {
+				return
+			}
+			out, err := net.Dial("tcp", master.Listener.Addr().String())
+			if err != nil {
+				in.Close()
+				continue
+			}
+			go func() { io.Copy(out, in); out.Close() }()
+			go func() { io.Copy(in, out); in.Close() }()
+		}
+	}()
+	old := "https://127.0.0.9:8443"
+	st, err := openStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.update(func(c *Config) error {
+		c.Role, c.EdgeID = "edge", "0011223344556677"
+		c.Master = &MasterLink{URL: old, Pin: certs.selfPin, Key: "secret"}
+		return nil
+	})
+	ended, cancel := context.WithCancel(context.Background())
+	cancel() // so that apply() starts nothing
+	c := newCluster(st, nil, newManager(ended, st, nil, ""), certs, "8080", "")
+	hear := func(u string) { c.found = map[string]foundMaster{u: {URL: u, seen: time.Now()}} }
+
+	hear("https://" + forwarder.Addr().String())
+	c.followMaster(st.get())
+	if got := st.get().Master.URL; got != old {
+		t.Fatalf("the edge follows a forwarder: %s", got)
+	}
+	if len(keys) != 1 {
+		t.Error("the forwarder should have led to the master") // or this test tests nothing
+	}
+	other := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("the key was sent to a stranger") }))
+	defer other.Close()
+	hear(other.URL)
+	c.followMaster(st.get())
+	if got := st.get().Master.URL; got != old {
+		t.Fatalf("the edge follows a stranger: %s", got)
+	}
+	hear(master.URL)
+	c.followMaster(st.get())
+	if got := st.get().Master.URL; got != master.URL {
+		t.Errorf("the edge must find its master again: %s", got)
+	}
+}
+
+func TestKnownEdgeAsksAgain(t *testing.T) {
+	cfg := Config{Role: "master", Edges: []Edge{{ID: "e1", Key: "old"}}}
+	if isNewRequest(cfg, &joinRequest{ID: "e1", Key: "old"}) {
+		t.Error("accepted already")
+	}
+	if !isNewRequest(cfg, &joinRequest{ID: "e1", Key: "new"}) || !isNewRequest(cfg, &joinRequest{ID: "e2", Key: "x"}) {
+		t.Error("a person must be asked")
 	}
 }

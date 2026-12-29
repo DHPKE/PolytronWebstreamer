@@ -1,15 +1,18 @@
 // ndi-bridge: connects the stream server with NDI, in both directions.
 //
-//   ndi-bridge check                prints the NDI version, or why NDI cannot be used
+//   ndi-bridge check                prints the NDI version and the helper's own, or why NDI cannot be used
 //   ndi-bridge list [SECONDS]       prints the NDI sources on the network, one per line
 //   ndi-bridge probe SOURCE         prints the picture and sound of a source as JSON
-//   ndi-bridge send --name NAME [--groups G] -- ffmpeg ARGS...
+//   ndi-bridge send --name NAME [--groups G] [--on-demand] -- ffmpeg ARGS...
 //   ndi-bridge receive --source SOURCE [--audio] -- ffmpeg ARGS...
 //
 // send: FFmpeg must write the picture as YUV4MPEG 4:2:2 to pipe:3 and, if the
 // channel has sound, f32le 48 kHz stereo to pipe:4. The picture is repacked
 // to UYVY, the sound to planar float, and both are sent as the NDI source
-// NAME.
+// NAME. With --on-demand the source is always offered, but FFmpeg runs only
+// while a receiver is connected, and up to 30 seconds longer. "receivers N"
+// goes to the standard output when N changes and at least every 5 seconds, so
+// the server also notices when this program hangs.
 //
 // receive: the argument @NDI_INPUT@ in ARGS is replaced by FFmpeg inputs
 // that read the source's picture (raw UYVY, or BGRA when it has an alpha
@@ -51,6 +54,7 @@ static struct {
     void (*send_destroy)(NDIlib_send_instance_t);
     void (*send_send_video_v2)(NDIlib_send_instance_t, const NDIlib_video_frame_v2_t *);
     void (*send_send_audio_v3)(NDIlib_send_instance_t, const NDIlib_audio_frame_v3_t *);
+    int (*send_get_no_connections)(NDIlib_send_instance_t, uint32_t);
     NDIlib_find_instance_t (*find_create_v2)(const NDIlib_find_create_t *);
     void (*find_destroy)(NDIlib_find_instance_t);
     bool (*find_wait_for_sources)(NDIlib_find_instance_t, uint32_t);
@@ -62,6 +66,9 @@ static struct {
     void (*recv_free_video_v2)(NDIlib_recv_instance_t, const NDIlib_video_frame_v2_t *);
     void (*recv_free_audio_v3)(NDIlib_recv_instance_t, const NDIlib_audio_frame_v3_t *);
 } ndi;
+
+// The server asks for it: 2 knows --on-demand and reports its receivers.
+#define BRIDGE_VERSION 2
 
 static pid_t child;
 static volatile sig_atomic_t child_done;
@@ -93,6 +100,7 @@ static bool load_ndi(void) {
     SYM(send_destroy, "NDIlib_send_destroy")
     SYM(send_send_video_v2, "NDIlib_send_send_video_v2")
     SYM(send_send_audio_v3, "NDIlib_send_send_audio_v3")
+    SYM(send_get_no_connections, "NDIlib_send_get_no_connections")
     SYM(find_create_v2, "NDIlib_find_create_v2")
     SYM(find_destroy, "NDIlib_find_destroy")
     SYM(find_wait_for_sources, "NDIlib_find_wait_for_sources")
@@ -108,6 +116,12 @@ static bool load_ndi(void) {
         return false;
     }
     return true;
+}
+
+static double now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec / 1e9;
 }
 
 static bool read_full(int fd, void *buf, size_t n) {
@@ -185,20 +199,21 @@ static int wait_ffmpeg(void) {
     while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
     child_done = 1;
     stopping = true;
-    return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 }
 
 // ---- send ----
 
 static NDIlib_send_instance_t sender;
+static int64_t pictures; // sent so far, counted by the picture thread
 
 // Picture: YUV4MPEG. 4:2:0 planes are already NDI's I420 layout and go out as
 // they are; 4:2:2 planes are repacked to UYVY.
 static void *send_video(void *arg) {
     int fd = *(int *)arg;
-    char head[512];
+    char head[512] = "";
     if (!read_line(fd, head, sizeof head) || strncmp(head, "YUV4MPEG2 ", 10) != 0) {
-        if (!stopping) fprintf(stderr, "ndi-bridge: the picture is not YUV4MPEG\n");
+        if (!stopping && head[0]) fprintf(stderr, "ndi-bridge: the picture is not YUV4MPEG\n");
         stop_ffmpeg();
         return NULL;
     }
@@ -226,6 +241,7 @@ static void *send_video(void *arg) {
     char frame[256];
     while (read_line(fd, frame, sizeof frame) && strncmp(frame, "FRAME", 5) == 0) {
         if (!read_full(fd, planes, ysize + 2 * csize)) break;
+        __atomic_add_fetch(&pictures, 1, __ATOMIC_RELAXED);
         if (i420) {
             NDIlib_video_frame_v2_t f = {
                 .xres = w, .yres = h, .FourCC = NDIlib_FourCC_video_type_I420,
@@ -280,20 +296,81 @@ static void *send_audio(void *arg) {
     return NULL;
 }
 
-static int run_send(const char *name, const char *groups, char **ffmpeg) {
+// Receivers connected now; waits up to wait_ms for the first one.
+static int receivers(uint32_t wait_ms) {
+    static int last = -1;
+    static double told;
+    int n = ndi.send_get_no_connections(sender, wait_ms);
+    if (n != last || now() - told >= 5) {
+        printf("receivers %d\n", n);
+        fflush(stdout);
+        last = n;
+        told = now();
+    }
+    return n;
+}
+
+enum { LINGER = 30, STALL = 15 }; // seconds
+
+// Waits for FFmpeg to end and ends it when nobody receives any more (then
+// *idle is set) or when it stops delivering pictures.
+static int watch_ffmpeg(bool on_demand, bool *idle) {
+    double alone = 0, fresh = now() + STALL, asked = 0; // starting takes longer
+    int64_t seen = __atomic_load_n(&pictures, __ATOMIC_RELAXED);
+    bool stalled = false;
+    int status = 0;
+    for (;;) {
+        pid_t r = waitpid(child, &status, WNOHANG);
+        if (r == child || (r < 0 && errno != EINTR)) break;
+        usleep(200000);
+        double t = now();
+        int64_t n = __atomic_load_n(&pictures, __ATOMIC_RELAXED);
+        if (n != seen) { seen = n; if (t > fresh) fresh = t; }
+        if (receivers(0) > 0) alone = 0;
+        else if (!alone) alone = t;
+        if (!stopping && t - fresh > STALL) {
+            fprintf(stderr, "ndi-bridge: no new picture for %d seconds\n", STALL);
+            stalled = true;
+            stop_ffmpeg();
+        }
+        if (!stopping && on_demand && alone && t - alone > LINGER) {
+            *idle = true;
+            stop_ffmpeg();
+        }
+        // An FFmpeg that hangs, or waits on a pipe nobody reads, ignores the polite way.
+        if (stopping && !asked) asked = t;
+        if (asked && t - asked > 3) kill(child, SIGKILL);
+    }
+    child_done = 1;
+    stopping = true;
+    if (stalled) return 1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+}
+
+static int run_send(const char *name, const char *groups, bool on_demand, char **ffmpeg) {
     if (!load_ndi()) return 1;
     NDIlib_send_create_t opts = {.p_ndi_name = name, .p_groups = groups, .clock_video = false, .clock_audio = false};
     sender = ndi.send_create(&opts);
     if (!sender) { fprintf(stderr, "ndi-bridge: NDI could not create the source %s\n", name); return 1; }
-    int fds[2];
-    if (!start_ffmpeg(ffmpeg, false, fds)) return 1;
-    fprintf(stderr, "ndi-bridge: sending \"%s\" with NDI %s\n", name, ndi.version());
-    pthread_t vt, at;
-    pthread_create(&vt, NULL, send_video, &fds[0]);
-    pthread_create(&at, NULL, send_audio, &fds[1]);
-    int code = wait_ffmpeg();
-    pthread_join(vt, NULL); // both see the end of their pipe now
-    pthread_join(at, NULL);
+    int code = 0;
+    for (bool idle = true; idle;) {
+        while (receivers(on_demand ? 500 : 0) == 0 && on_demand) {}
+        idle = false;
+        child_done = 0;
+        stopping = false;
+        int fds[2];
+        if (!start_ffmpeg(ffmpeg, false, fds)) { code = 1; break; }
+        pthread_t vt, at;
+        if (pthread_create(&vt, NULL, send_video, &fds[0]) || pthread_create(&at, NULL, send_audio, &fds[1])) {
+            fprintf(stderr, "ndi-bridge: cannot start a thread\n");
+            return 1; // FFmpeg ends with this program
+        }
+        code = watch_ffmpeg(on_demand, &idle);
+        pthread_join(vt, NULL); // both see the end of their pipe now
+        pthread_join(at, NULL);
+        close(fds[0]);
+        close(fds[1]);
+    }
     ndi.send_destroy(sender);
     return code;
 }
@@ -309,12 +386,6 @@ static NDIlib_recv_instance_t open_source(const char *name) {
     NDIlib_recv_instance_t r = ndi.recv_create_v3(&opts);
     if (!r) fprintf(stderr, "NDI could not open the source %s\n", name);
     return r;
-}
-
-static double now(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return t.tv_sec + t.tv_nsec / 1e9;
 }
 
 // When a frame was made, in 100 ns units of the sender's clock.
@@ -492,6 +563,7 @@ static void *receive_video(void *arg) {
     }
     free(last);
     stop_ffmpeg();
+    close(rx.vfd); // FFmpeg may be waiting to read from it
     return NULL;
 }
 
@@ -555,6 +627,7 @@ static void *receive_audio(void *arg) {
     }
     free(buf);
     stop_ffmpeg();
+    close(rx.afd);
     return NULL;
 }
 
@@ -639,7 +712,7 @@ static int run_receive(const char *name, bool audio, int argc, char **argv) {
 
 static int usage(void) {
     fprintf(stderr, "usage: ndi-bridge check | list [SECONDS] | probe SOURCE\n"
-                    "       ndi-bridge send --name NAME [--groups G] -- ffmpeg ARGS...\n"
+                    "       ndi-bridge send --name NAME [--groups G] [--on-demand] -- ffmpeg ARGS...\n"
                     "       ndi-bridge receive --source SOURCE [--audio] -- ffmpeg ARGS... (with @NDI_INPUT@)\n");
     return 2;
 }
@@ -649,23 +722,24 @@ int main(int argc, char **argv) {
     const char *cmd = argv[1];
     if (strcmp(cmd, "check") == 0) {
         if (!load_ndi()) return 1;
-        printf("%s\n", ndi.version());
+        printf("%s\nndi-bridge %d\n", ndi.version(), BRIDGE_VERSION);
         return 0;
     }
     if (strcmp(cmd, "list") == 0) return run_list(argc > 2 ? atof(argv[2]) : 3);
     if (strcmp(cmd, "probe") == 0) return argc == 3 ? run_probe(argv[2]) : usage();
     const char *name = NULL, *groups = NULL;
-    bool audio = false;
+    bool audio = false, on_demand = false;
     int i = 2;
     for (; i < argc; i++) {
         if (strcmp(argv[i], "--") == 0) { i++; break; }
         if ((strcmp(argv[i], "--name") == 0 || strcmp(argv[i], "--source") == 0) && i + 1 < argc) name = argv[++i];
         else if (strcmp(argv[i], "--groups") == 0 && i + 1 < argc) groups = argv[++i];
         else if (strcmp(argv[i], "--audio") == 0) audio = true;
+        else if (strcmp(argv[i], "--on-demand") == 0) on_demand = true;
         else return usage();
     }
     if (!name || i >= argc) return usage();
-    if (strcmp(cmd, "send") == 0) return run_send(name, groups, argv + i);
+    if (strcmp(cmd, "send") == 0) return run_send(name, groups, on_demand, argv + i);
     if (strcmp(cmd, "receive") == 0) return run_receive(name, audio, argc - i, argv + i);
     return usage();
 }

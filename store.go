@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
@@ -10,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"net"
 	"net/url"
 	"os"
@@ -60,14 +62,18 @@ func (c Channel) clone() Channel {
 }
 
 type Config struct {
-	Role         string    `json:"role"` // master or edge, empty until the first start is finished
-	PasswordSalt string    `json:"passwordSalt"`
-	PasswordHash string    `json:"passwordHash"`
-	EngineSecret string    `json:"engineSecret"`
-	InputIP      string    `json:"inputIP"`      // address of the network port that receives multicast
-	Encoder      string    `json:"encoder"`      // auto, cpu, nvidia, intel, vaapi
-	PublicHost   string    `json:"publicHost"`   // name or address internet viewers use, for WebRTC
-	MulticastIP  string    `json:"multicastIP"`  // address of the network port for multicast output, empty: automatic
+	Role         string `json:"role"` // master or edge, empty until the first start is finished
+	PasswordSalt string `json:"passwordSalt"`
+	PasswordHash string `json:"passwordHash"`
+	EngineSecret string `json:"engineSecret"`
+	InputIP      string `json:"inputIP"`     // address of the network port that receives multicast
+	Encoder      string `json:"encoder"`     // auto, cpu, nvidia, intel, vaapi
+	PublicHost   string `json:"publicHost"`  // name or address internet viewers use, for WebRTC
+	MulticastIP  string `json:"multicastIP"` // address of the network port for multicast output, empty: automatic
+	// Names of the two ports, so they are found again when their address changes (see followPorts).
+	InputPort     string `json:"inputPort,omitempty"`
+	MulticastPort string `json:"multicastPort,omitempty"`
+
 	MulticastTTL int       `json:"multicastTTL"` // how many routers multicast may cross
 	AES67        bool      `json:"aes67"`        // AES67 sound is offered; off by default, it needs a PTP network
 	PTPClock     string    `json:"ptpClock"`     // PTP grandmaster for AES67, empty: traceable
@@ -91,16 +97,33 @@ func openStore(dir string) (*Store, error) {
 		return nil, err
 	}
 	s := &Store{path: filepath.Join(dir, "config.json")}
-	b, err := os.ReadFile(s.path)
+	cfg, err := readConfig(s.path)
 	switch {
-	case errors.Is(err, fs.ErrNotExist):
+	case err == nil:
+		s.cfg = cfg
+		// Servers set up before there was a second copy get one now.
+		if b, err := os.ReadFile(s.path); err == nil {
+			if spare, _ := os.ReadFile(s.path + ".bak"); !bytes.Equal(b, spare) {
+				if err := writeFile(s.path+".bak", b); err != nil {
+					log.Printf("second copy of the settings: %v", err)
+				}
+			}
+		}
+	case errors.Is(err, fs.ErrNotExist) && !exists(s.path+".bak"):
 		s.cfg = Config{EngineSecret: randomHex(24), Encoder: "auto"}
 		return s, s.save()
-	case err != nil:
-		return nil, err
-	}
-	if err := json.Unmarshal(b, &s.cfg); err != nil {
-		return nil, fmt.Errorf("%s is damaged: %w", s.path, err)
+	default:
+		// A disk error must not keep the server off the air: use the copy.
+		spare, bakErr := readConfig(s.path + ".bak")
+		if bakErr != nil {
+			return nil, err
+		}
+		log.Printf("%v; using the copy %s.bak", err, s.path)
+		os.Rename(s.path, s.path+".damaged")
+		s.cfg = spare
+		if err := s.save(); err != nil {
+			return nil, err
+		}
 	}
 	if s.cfg.Role == "" && (s.cfg.PasswordHash != "" || len(s.cfg.Channels) > 0) {
 		// Set up before edges existed.
@@ -109,13 +132,46 @@ func openStore(dir string) (*Store, error) {
 	return s, nil
 }
 
-// save writes a complete new file first, so a power cut cannot leave half a file.
+func readConfig(path string) (Config, error) {
+	var cfg Config
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return cfg, err
+	}
+	if err := json.Unmarshal(b, &cfg); err != nil {
+		return cfg, fmt.Errorf("%s is damaged: %w", path, err)
+	}
+	if cfg.EngineSecret == "" {
+		return cfg, fmt.Errorf("%s is damaged: it is incomplete", path)
+	}
+	return cfg, nil
+}
+
+func exists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// save writes the settings and a second copy of them, for the case that the
+// disk damages the first.
 func (s *Store) save() error {
 	b, err := json.MarshalIndent(s.cfg, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := s.path + ".tmp"
+	if err := writeFile(s.path, b); err != nil {
+		return err
+	}
+	if err := writeFile(s.path+".bak", b); err != nil {
+		log.Printf("second copy of the settings: %v", err)
+	}
+	return nil
+}
+
+// writeFile writes a complete new file first, so a power cut leaves either
+// the old or the new file, never half of one.
+func writeFile(path string, b []byte) error {
+	tmp := path + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
@@ -127,10 +183,19 @@ func (s *Store) save() error {
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
+	if err == nil {
+		err = os.Rename(tmp, path)
+	}
 	if err != nil {
+		os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, s.path)
+	// The new name must reach the disk too.
+	if d, err := os.Open(filepath.Dir(path)); err == nil {
+		d.Sync()
+		d.Close()
+	}
+	return nil
 }
 
 func (s *Store) get() Config {

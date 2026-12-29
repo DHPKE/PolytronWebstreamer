@@ -112,7 +112,7 @@ Edges and master talk over HTTPS and RTSPS with their own certificates, so the c
 ### NDI
 
 - An NDI source can be a channel's input (see Inputs and outputs above): its picture is encoded to H.264 and its sound to AAC, so it plays everywhere. A channel cannot take its own NDI output as its input.
-- The **NDI** switch on a channel offers it as an NDI source on the local network, named `SERVER (Channel name)`. NDI receivers such as NDI Studio Monitor, vMix or OBS list it. The picture goes out as full-resolution NDI (4:2:2, progressive; interlaced channels are deinterlaced), the sound as 48 kHz stereo. Each channel costs about 100 to 150 Mbit/s for 1080p and one processor core for the conversion, so switch it on only where it is used.
+- The **NDI** switch on a channel offers it as an NDI source on the local network, named `SERVER (Channel name)`. NDI receivers such as NDI Studio Monitor, vMix or OBS list it. The picture goes out as full-resolution NDI (4:2:2, progressive; interlaced channels are deinterlaced), the sound as 48 kHz stereo. The source is always listed, but the server converts it only while a receiver is connected (the picture appears after 2 to 3 seconds) and stops 30 seconds after the last one left. A receiver then costs about 100 to 150 Mbit/s for 1080p, and the conversion up to one processor core per channel.
 - NDI needs the small helper `ndi-bridge` (in `tools/ndi-bridge`) and the NDI runtime. Neither is in the Docker image or this repository: the NDI SDK has its own license and must be downloaded from [ndi.video](https://ndi.video/for-developers/ndi-sdk/) by whoever builds it. Without them the switch is greyed out and says why.
 - To install on the server (Debian or Ubuntu):
 
@@ -169,3 +169,18 @@ sh tools/fake-polytron.sh      # test channels in a second terminal
 ```
 
 Set `DEBUG=1` to log the complete output of a program that stopped.
+
+## Running for years
+
+The server looks after itself (`care.go`). Nothing has to be cleaned or restarted by hand:
+
+- **Programs that stop** are started again within seconds. Programs that hang are noticed and restarted: FFmpeg after 15 seconds without a new picture, the NDI helper after 30 seconds, the streaming engine after about a minute and a half. When the graphics chip fails three times in a row, the processor converts for ten minutes; then the chip gets another try, and each pause after another failure is twice as long, up to a day.
+- **The server itself** reports to systemd that it is alive. When it is stuck for 3 minutes, systemd starts it again. In Docker it ends itself and Docker starts it again.
+- **Memory:** a program that uses three times its normal memory (and 256 MB more) is restarted. Installed with `install.sh`, all together may use at most 80 % of the machine's memory.
+- **While nobody watches:** after 10 minutes the server clears its memory and what is left over (sessions, old pictures), and again every hour. After 30 minutes without viewers, a channel that has been running for a day gets a fresh start, one channel at a time; it is away for a few seconds. The streaming engine gets one every week, but only while no encoder is sending, because some encoders do not reconnect. Viewers of HLS, WebRTC, SRT, RTMP, RTSP and NDI, viewers on edges and destinations a channel is sent to all count as watching.
+- **Multicast:** a server cannot know whether anybody watches multicast. A channel with multicast therefore gets its fresh start only once a week, between 3 and 5 at night by the server's clock (`timedatectl set-timezone Europe/Vienna` sets it).
+- **Log:** a message that repeats is logged once an hour with the number of repeats. `install.sh` limits the system's log to 200 MB on disk and 50 MB in memory and three months (`/etc/systemd/journald.conf.d/polytron-webstreamer.conf`); with Docker the log takes at most 50 MB. Once a day the server logs its viewers, memory and open files.
+- **Disk:** the still pictures, a new one every 2 seconds, are kept in memory, not on the disk. Streams are never written to the disk. The settings are stored twice (`config.json` and `config.json.bak`); when a disk error damages one, the server uses the other. The certificate the edges know has a second copy too.
+- **New addresses:** when the router gives the machine another IP address, the server finds the network ports chosen in Settings again. An edge finds a master with a new address when both are on the same network and connected over HTTPS, which is the normal case (a master connected by name needs no search). The master sends viewers to an edge's new address, unless you entered an address for viewers yourself. Encoders, decoders and links keep the old address, so a fixed address for the server is still the better choice.
+- **Clock:** when the clock is corrected by more than 10 seconds, for example after a start without network, all channels start again for a few seconds, because a stream cannot follow the step.
+- **Browser pages** that stay open reconnect by themselves, also when a channel was switched off, or to another format, in between.

@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -23,6 +25,10 @@ type Manager struct {
 	dir    string // previews
 
 	encoders []string // hardware encoders that work on this machine
+
+	statusMu   sync.Mutex
+	lastStatus map[string]Status // shared by everyone who asks within a second
+	statusAt   time.Time
 
 	mu       sync.Mutex
 	channels map[string]*running
@@ -41,6 +47,72 @@ type running struct {
 	info      *Program
 	converted bool
 	problem   string
+	watched   time.Time // when somebody last watched, see care.go
+	// NDI receivers that are connected.
+	receivers int
+
+	gpu, ndiGPU gpuGuard // of the input and of the NDI sender
+}
+
+// gpuGuard keeps a graphics chip that stopped working from keeping a channel
+// off the air. After three failures in a row the processor works for a while.
+// Then the chip gets another try (see Caretaker.refresh), and when that fails
+// too the next pause is twice as long.
+type gpuGuard struct {
+	mu    sync.Mutex
+	fails int
+	until time.Time // the processor works until then
+	pause time.Duration
+	onCPU bool // the running program would use the chip without the pause
+}
+
+const gpuPause, gpuPauseMax = 10 * time.Minute, 24 * time.Hour
+
+// What FFmpeg says, or how it ends, when the graphics chip is the reason.
+var gpuTrouble = regexp.MustCompile(`(?i)vaapi|libva|cuda|nvenc|cuvid|qsv|hwdownload|hwupload|hwaccel|AVHW|` +
+	`signal: aborted|signal: segmentation|exit status 13[49]|double free`)
+
+// result counts runs on the graphics chip that ended early because of it.
+func (g *gpuGuard) result(ran time.Duration, detail, label string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if ran > healthyRun+stallTime {
+		g.fails, g.pause = 0, 0
+		return
+	}
+	chip := gpuTrouble.MatchString(detail)
+	if !chip && !strings.Contains(detail, "no new picture") {
+		return
+	}
+	if g.fails++; g.fails >= 3 {
+		g.fails = 2 // one more failure after the pause is enough
+		if chip {
+			g.pause = min(max(2*g.pause, gpuPause), gpuPauseMax)
+		} else {
+			g.pause = gpuPause // perhaps only the input stopped, so do not wait longer each time
+		}
+		g.until = time.Now().Add(g.pause)
+		log.Printf("%s: the graphics chip keeps failing, the processor works for the next %v", label, g.pause)
+	}
+}
+
+func (g *gpuGuard) paused() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return time.Now().Before(g.until)
+}
+
+func (g *gpuGuard) setCPU(on bool) {
+	g.mu.Lock()
+	g.onCPU = on
+	g.mu.Unlock()
+}
+
+// over tells that the pause ended while the program still uses the processor.
+func (g *gpuGuard) over() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.onCPU && time.Now().After(g.until)
 }
 
 func (r *running) isLive() bool {
@@ -71,6 +143,13 @@ func (m *Manager) previewFile(id string) string { return filepath.Join(m.dir, id
 
 // apply starts, restarts and stops only what a change affects.
 func (m *Manager) apply() {
+	m.applyAll()
+	m.statusMu.Lock()
+	m.lastStatus = nil
+	m.statusMu.Unlock()
+}
+
+func (m *Manager) applyAll() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.ctx.Err() != nil {
@@ -98,20 +177,49 @@ func (m *Manager) apply() {
 	m.engine.dropForbidden(m.ctx)
 }
 
-func (m *Manager) stopChannel(id string, r *running) {
+// procs lists the programs of a channel, those that depend on the input first.
+func (r *running) procs() []*proc {
+	var list []*proc
 	for _, p := range r.pushes {
-		p.stop()
+		list = append(list, p)
 	}
-	for _, p := range []*proc{r.mcast, r.aes67, r.ndi} {
+	for _, p := range []*proc{r.mcast, r.aes67, r.ndi, r.rtc, r.ingest} {
 		if p != nil {
-			p.stop()
+			list = append(list, p)
 		}
 	}
-	if r.rtc != nil {
-		r.rtc.stop()
+	return list
+}
+
+// programs lists the programs of all channels.
+func (m *Manager) programs() []*proc {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var list []*proc
+	for _, r := range m.channels {
+		list = append(list, r.procs()...)
 	}
-	if r.ingest != nil {
-		r.ingest.stop()
+	return list
+}
+
+// restartAll gives every channel a fresh start. The programs that send a
+// channel out end and start with its input.
+func (m *Manager) restartAll(why string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, r := range m.channels {
+		if r.ingest != nil {
+			r.ingest.restart(why)
+		}
+	}
+}
+
+func (m *Manager) stopChannel(id string, r *running) {
+	for _, p := range r.procs() {
+		p.cancel() // all at once: a program that hangs takes some seconds to end
+	}
+	for _, p := range r.procs() {
+		p.stop()
 	}
 	os.Remove(m.previewFile(id))
 	delete(m.channels, id)
@@ -120,6 +228,11 @@ func (m *Manager) stopChannel(id string, r *running) {
 func (m *Manager) stopAll() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	for _, r := range m.channels {
+		for _, p := range r.procs() {
+			p.cancel()
+		}
+	}
 	for id, r := range m.channels {
 		m.stopChannel(id, r)
 	}
@@ -256,10 +369,11 @@ func (m *Manager) aes67Spec(key string, c Channel, cfg Config, r *running) procS
 				"-map", "0:a:0", "-vn", "-af", "aresample=async=1000", "-ar", "48000", "-ac", "2",
 				"-c:a", "pcm_s24be", "-flush_packets", "1", "-f", "s24be", "pipe:1"}, nil
 		},
-		onStdout: func(rd io.Reader) {
+		onStdout: func(rd io.Reader) string {
 			if err := sendAES67(rd, c.Multicast.AudioGroup, cfg.MulticastIP, multicastTTL(cfg), nil); err != nil {
-				log.Printf("%s AES67: %v", c.ID, err)
+				return err.Error()
 			}
+			return ""
 		},
 		redact: m.engine.redact,
 	}
@@ -299,7 +413,7 @@ func (m *Manager) followSpec(id, key string, r *running, output func() []string)
 				"-i", m.engine.internalURL(mainPath(id))}
 			return *ffmpegPath, append(args, output()...), nil
 		},
-		onStdout: func(rd io.Reader) { watchProgress(rd, 15*time.Second, func() {}) },
+		onStdout: func(rd io.Reader) string { return watchProgress(rd, stallTime, func() {}) },
 		redact: func(s string) string {
 			// The key can hold a stream key, for example for YouTube.
 			return m.engine.redact(strings.ReplaceAll(s, key, "the destination"))
@@ -307,7 +421,11 @@ func (m *Manager) followSpec(id, key string, r *running, output func() []string)
 	}
 }
 
+// stallTime is how long a program may send no new picture before it is restarted.
+const stallTime = 15 * time.Second
+
 func (m *Manager) ingestSpec(key string, cfg Config, c Channel, r *running) procSpec {
+	var began time.Time // set while a program converts on the graphics chip
 	return procSpec{
 		key:   key,
 		label: c.ID + " input",
@@ -339,6 +457,14 @@ func (m *Manager) ingestSpec(key string, cfg Config, c Channel, r *running) proc
 			if err == nil && p.Width == 0 {
 				err = errors.New("the picture cannot be read, the channel may be encrypted")
 			}
+			// Not every switch restarts the input, and the encoder may have come
+			// hours later: WebRTC can be on now, and it cannot show B-frames.
+			c := c
+			for _, now := range m.store.get().Channels {
+				if now.ID == c.ID {
+					c.Outputs = now.Outputs
+				}
+			}
 			r.mu.Lock()
 			if err != nil {
 				r.problem = err.Error()
@@ -355,20 +481,34 @@ func (m *Manager) ingestSpec(key string, cfg Config, c Channel, r *running) proc
 				go m.apply()
 				return "", nil, errors.New("starting")
 			}
+			cfg := cfg
+			began = time.Time{}
+			gpu, paused := convert && needsStream(cfg, c) && m.pickEncoder(cfg.Encoder) != "cpu", r.gpu.paused()
+			r.gpu.setCPU(gpu && paused)
+			if paused {
+				cfg.Encoder = "cpu"
+			} else if gpu {
+				began = time.Now()
+			}
 			path, args := ffmpegCommand(src, p.audioIndex >= 0, m.ingestArgs(cfg, c, src, p, convert))
 			return path, args, nil
 		},
-		onStdout: func(rd io.Reader) {
-			watchProgress(rd, 15*time.Second, func() {
+		onStdout: func(rd io.Reader) string {
+			return watchProgress(rd, stallTime, func() {
 				r.mu.Lock()
 				r.live = true
 				r.mu.Unlock()
 			})
 		},
-		onExit: func() {
+		onExit: func(detail string) {
 			r.mu.Lock()
 			r.live = false
 			r.mu.Unlock()
+			r.gpu.setCPU(false) // the next run may wait for its input for days
+			if !began.IsZero() {
+				r.gpu.result(time.Since(began), detail, c.ID+" input")
+				began = time.Time{}
+			}
 		},
 		redact: m.engine.redact,
 	}
@@ -434,13 +574,23 @@ func (m *Manager) ingestArgs(cfg Config, c Channel, src string, p Program, conve
 	}
 	preview := "select='isnan(prev_selected_t)+gte(t-prev_selected_t,2)',scale=480:270"
 	if gpu {
-		// Only the picture chosen every 2 s is copied from the GPU.
-		preview = "select='isnan(prev_selected_t)+gte(t-prev_selected_t,2)',hwdownload,format=nv12,scale=480:270"
+		preview = "select='isnan(prev_selected_t)+gte(t-prev_selected_t,2)'," + gpuPreview(encoder)
 	}
 	return append(args, "-map", mapVideo(p), "-an",
 		"-vf", preview,
 		"-fps_mode", "vfr", "-c:v", "mjpeg", "-pix_fmt", "yuvj420p", "-q:v", "5",
 		"-f", "image2", "-update", "1", "-atomic_writing", "1", m.previewFile(c.ID))
+}
+
+// gpuPreview brings a small picture from the GPU to the processor. The GPU
+// must scale it first: Intel's driver refuses to hand over a picture it could
+// not decode completely, which ended FFmpeg and with it the whole channel for
+// every damaged picture from an encoder. A scaled copy is always complete.
+func gpuPreview(encoder string) string {
+	if encoder == "nvidia" {
+		return "scale_cuda=w=480:h=270:format=nv12,hwdownload,format=nv12"
+	}
+	return "scale_vaapi=w=480:h=270:format=nv12,hwdownload,format=nv12"
 }
 
 const vaapiDevice = "/dev/dri/renderD128"
@@ -598,7 +748,7 @@ func (m *Manager) detectChains() {
 			args := append([]string{"-v", "error", "-nostdin"}, hwInputArgs(e)...)
 			args = append(args, "-i", clip, "-map", "0:v:0")
 			args = append(args, videoArgs(e, p, 0)...)
-			args = append(args, "-f", "null", "-", "-map", "0:v:0", "-vf", "hwdownload,format=nv12,scale=480:270", "-f", "null", "-")
+			args = append(args, "-f", "null", "-", "-map", "0:v:0", "-vf", gpuPreview(e), "-f", "null", "-")
 			ctx, cancel := context.WithTimeout(m.ctx, 30*time.Second)
 			out, err := exec.CommandContext(ctx, *ffmpegPath, args...).CombinedOutput()
 			cancel()
@@ -642,7 +792,35 @@ type Status struct {
 	NDI       string            `json:"ndi,omitempty"`
 }
 
+// status is asked for by every open administration and website, so the
+// answer is worked out at most once a second.
 func (m *Manager) status() map[string]Status {
+	m.statusMu.Lock()
+	defer m.statusMu.Unlock()
+	if m.lastStatus == nil || time.Since(m.statusAt) > time.Second {
+		m.lastStatus, m.statusAt = m.newStatus(), time.Now()
+	}
+	res := make(map[string]Status, len(m.lastStatus))
+	for id, s := range m.lastStatus {
+		s.Viewers = maps.Clone(s.Viewers) // the edges' viewers are added to it
+		res[id] = s
+	}
+	return res
+}
+
+// outputState says "running", "waiting" (for the channel's picture) or what is wrong.
+func outputState(p *proc, live bool) string {
+	on, msg := p.status()
+	switch {
+	case on:
+		return "running"
+	case msg == "" || !live:
+		return "waiting"
+	}
+	return msg
+}
+
+func (m *Manager) newStatus() map[string]Status {
 	ctx, cancel := context.WithTimeout(m.ctx, 2*time.Second)
 	defer cancel()
 	viewers := m.engine.countViewers(ctx)
@@ -654,6 +832,12 @@ func (m *Manager) status() map[string]Status {
 		r.mu.Lock()
 		s := Status{State: "starting", Problem: r.problem, Input: r.info, Converted: r.converted, Viewers: viewers[id],
 			Pushes: map[string]string{}, Multicast: map[string]string{}}
+		if r.receivers > 0 {
+			if s.Viewers == nil {
+				s.Viewers = map[string]int{}
+			}
+			s.Viewers["ndi"] = r.receivers
+		}
 		if r.live {
 			s.State = "live"
 		} else if r.problem != "" {
@@ -662,38 +846,17 @@ func (m *Manager) status() map[string]Status {
 			s.Problem = "the stream was interrupted, trying again"
 		}
 		r.mu.Unlock()
+		live := s.State == "live"
 		for pid, p := range r.pushes {
-			on, msg := p.status()
-			switch {
-			case on:
-				msg = "running"
-			case msg == "":
-				msg = "waiting"
-			}
-			s.Pushes[pid] = msg
+			s.Pushes[pid] = outputState(p, live)
 		}
 		for kind, p := range map[string]*proc{"video": r.mcast, "audio": r.aes67} {
-			if p == nil {
-				continue
+			if p != nil {
+				s.Multicast[kind] = outputState(p, live)
 			}
-			on, msg := p.status()
-			switch {
-			case on:
-				msg = "running"
-			case msg == "":
-				msg = "waiting"
-			}
-			s.Multicast[kind] = msg
 		}
 		if r.ndi != nil {
-			on, msg := r.ndi.status()
-			switch {
-			case on:
-				msg = "running"
-			case msg == "":
-				msg = "waiting"
-			}
-			s.NDI = msg
+			s.NDI = outputState(r.ndi, live)
 		}
 		res[id] = s
 	}

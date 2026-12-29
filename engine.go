@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/subtle"
@@ -11,7 +12,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -21,7 +24,18 @@ type Engine struct {
 	store  *Store
 	certs  *Certs
 	dir    string
-	client http.Client
+	client http.Client // must have a timeout: the manager waits for its answers
+
+	hostsMu sync.Mutex
+	hosts   string // the public addresses the engine was given
+
+	readyMu sync.Mutex
+	ready   map[string]bool // paths something publishes to
+	readyAt time.Time
+}
+
+func newEngine(store *Store, certs *Certs, dir string) *Engine {
+	return &Engine{store: store, certs: certs, dir: dir, client: http.Client{Timeout: 5 * time.Second}}
 }
 
 const (
@@ -55,11 +69,51 @@ func (e *Engine) start(ctx context.Context) (*proc, error) {
 		return nil, err
 	}
 	crt, key := e.certs.selfFiles()
-	srv := &http.Server{Handler: http.HandlerFunc(e.authorize), ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{Handler: http.HandlerFunc(e.authorize), ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
 	go srv.Serve(ln)
 	context.AfterFunc(ctx, func() { srv.Close() })
 
-	conf := fmt.Sprintf(`# Written by the server on every start. Changes made here are lost.
+	// Written each time the engine starts, so it always gets the present
+	// settings, and into memory if possible: a disk that can no longer be
+	// written must not keep the server off the air.
+	dir := e.dir
+	if run := os.Getenv("RUNTIME_DIRECTORY"); run != "" {
+		dir = run
+		os.Remove(filepath.Join(e.dir, "mediamtx.yml"))
+	}
+	file := filepath.Join(dir, "mediamtx.yml")
+	written, inFile := false, "" // by this server: an older file leads the engine to the wrong port
+	write := func() error {
+		hosts := publicHosts(e.store.get())
+		err := writeFile(file, []byte(engineConfig(ln.Addr().String(), crt, key, hosts)))
+		if err != nil && !written {
+			return err
+		}
+		if err != nil {
+			calmLog.print("engine", "starting with its last configuration: "+err.Error())
+		} else {
+			written, inFile = true, hosts
+		}
+		e.hostsMu.Lock()
+		e.hosts = inFile // the caretaker sends what is missing
+		e.hostsMu.Unlock()
+		return nil
+	}
+	return startProc(ctx, procSpec{
+		key:   "engine",
+		label: "engine",
+		floor: 1024 * mb, // more with every viewer
+		command: func(context.Context) (string, []string, error) {
+			return *mediamtxPath, []string{file}, write()
+		},
+		// MediaMTX logs to stdout.
+		onStdout: func(r io.Reader) string { copyLog(r); return "" },
+	}), nil
+}
+
+func engineConfig(auth, crt, key, hosts string) string {
+	return fmt.Sprintf(`# Written by the server on every start of the engine. Changes made here are lost.
 logLevel: warn
 authMethod: http
 authHTTPAddress: http://%s/
@@ -89,20 +143,29 @@ srtAddress: :%d
 moq: false
 paths:
   all_others:
-`, ln.Addr(), engineAPI, portRTSP, portRTSPS, yamlString(crt), yamlString(key), portRTMP, engineHLS, engineWebRTC,
-		portWebRTC, portWebRTC, publicHosts(e.store.get()), portSRT)
-	file := filepath.Join(e.dir, "mediamtx.yml")
-	if err := os.WriteFile(file, []byte(conf), 0o600); err != nil {
-		return nil, err
-	}
-	return startProc(ctx, procSpec{
-		key:     "engine",
-		label:   "engine",
-		command: func(context.Context) (string, []string, error) { return *mediamtxPath, []string{file}, nil },
-		// MediaMTX logs to stdout.
-		onStdout: func(r io.Reader) { io.Copy(os.Stderr, r) },
-	}), nil
+`, auth, engineAPI, portRTSP, portRTSPS, yamlString(crt), yamlString(key), portRTMP, engineHLS, engineWebRTC,
+		portWebRTC, portWebRTC, hosts, portSRT)
 }
+
+// copyLog passes the engine's log on, without its own time and stream keys.
+func copyLog(r io.Reader) {
+	b := bufio.NewReader(r)
+	for {
+		line, more, err := b.ReadLine()
+		if err != nil {
+			return
+		}
+		text := keyPathPattern.ReplaceAllString(engineTime.ReplaceAllString(string(line), ""), "in/***")
+		for more && err == nil {
+			_, more, err = b.ReadLine() // the rest of a very long line
+		}
+		if text = strings.TrimSpace(text); text != "" {
+			calmLog.print("engine", text)
+		}
+	}
+}
+
+var engineTime = regexp.MustCompile(`^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d `)
 
 // authorize answers MediaMTX for every viewer. It is what makes the output switches work.
 func (e *Engine) authorize(w http.ResponseWriter, r *http.Request) {
@@ -195,16 +258,30 @@ func publicHosts(cfg Config) string {
 	return "[" + yamlString(host) + "]"
 }
 
-// setPublicHost changes the WebRTC address without restarting the engine.
+// setPublicHost gives the engine the present WebRTC address without
+// restarting it. It does nothing when the engine has it already; the
+// caretaker calls it again and again, in case the engine did not answer.
 func (e *Engine) setPublicHost(ctx context.Context) error {
-	var hosts []string
-	json.Unmarshal([]byte(publicHosts(e.store.get())), &hosts)
-	if hosts == nil {
-		hosts = []string{}
+	want := publicHosts(e.store.get())
+	e.hostsMu.Lock()
+	had := e.hosts
+	e.hostsMu.Unlock()
+	if had == want {
+		return nil
 	}
+	hosts := []string{}
+	json.Unmarshal([]byte(want), &hosts)
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return e.send(ctx, "PATCH", "/config/global/patch", map[string]any{"webrtcAdditionalHosts": hosts}, nil)
+	if err := e.send(ctx, "PATCH", "/config/global/patch", map[string]any{"webrtcAdditionalHosts": hosts}, nil); err != nil {
+		return err
+	}
+	e.hostsMu.Lock()
+	if e.hosts == had { // otherwise the engine started again meanwhile
+		e.hosts = want
+	}
+	e.hostsMu.Unlock()
+	return nil
 }
 
 func (e *Engine) call(ctx context.Context, method, path string, out any) error {
@@ -272,13 +349,17 @@ func isLoopback(addr string) bool {
 
 // sessions lists every connection of a format: viewers, publishers and idle ones.
 func (e *Engine) sessions(ctx context.Context, protocol string) ([]viewer, error) {
+	return e.list(ctx, viewerLists[protocol])
+}
+
+func (e *Engine) list(ctx context.Context, path string) ([]viewer, error) {
 	var all []viewer
 	for page := 0; ; page++ {
 		var res struct {
 			PageCount int      `json:"pageCount"`
 			Items     []viewer `json:"items"`
 		}
-		if err := e.call(ctx, "GET", fmt.Sprintf("%s/list?itemsPerPage=1000&page=%d", viewerLists[protocol], page), &res); err != nil {
+		if err := e.call(ctx, "GET", fmt.Sprintf("%s/list?itemsPerPage=1000&page=%d", path, page), &res); err != nil {
 			return nil, err
 		}
 		all = append(all, res.Items...)
@@ -288,17 +369,50 @@ func (e *Engine) sessions(ctx context.Context, protocol string) ([]viewer, error
 	}
 }
 
-// pathReady tells whether something publishes to an engine path, such as an encoder to in/<key>.
+// pathReady tells whether something publishes to an engine path, such as an
+// encoder to in/<key>. Every waiting channel asks twice a second, so they
+// share the list of all paths. Asking for a single path that does not exist
+// would write an error to the engine's log each time.
 func (e *Engine) pathReady(ctx context.Context, path string) bool {
-	var res struct {
-		Ready bool `json:"ready"`
+	e.readyMu.Lock()
+	defer e.readyMu.Unlock()
+	if time.Since(e.readyAt) > 400*time.Millisecond {
+		ready, err := e.readyPaths(ctx)
+		if err != nil {
+			return false
+		}
+		e.ready, e.readyAt = ready, time.Now()
 	}
-	return e.call(ctx, "GET", "/paths/get/"+path, &res) == nil && res.Ready
+	return e.ready[path]
+}
+
+func (e *Engine) readyPaths(ctx context.Context) (map[string]bool, error) {
+	ready := map[string]bool{}
+	for page := 0; ; page++ {
+		var res struct {
+			PageCount int `json:"pageCount"`
+			Items     []struct {
+				Name  string `json:"name"`
+				Ready bool   `json:"ready"`
+			} `json:"items"`
+		}
+		if err := e.call(ctx, "GET", fmt.Sprintf("/paths/list?itemsPerPage=1000&page=%d", page), &res); err != nil {
+			return nil, err
+		}
+		for _, p := range res.Items {
+			ready[p.Name] = p.Ready
+		}
+		if page+1 >= res.PageCount {
+			return ready, nil
+		}
+	}
 }
 
 // dropForbidden disconnects viewers whose format was just switched off, and
 // encoders whose stream key was renewed or whose channel was deleted.
 func (e *Engine) dropForbidden(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second) // the manager waits for this
+	defer cancel()
 	cfg := e.store.get()
 	for protocol, base := range viewerLists {
 		list, err := e.sessions(ctx, protocol)

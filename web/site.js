@@ -28,7 +28,7 @@ function view() {
 
 async function load() {
   try {
-    const res = await fetch("/api/site", {cache: "no-store"});
+    const res = await fetch("/api/site", {cache: "no-store", signal: AbortSignal.timeout?.(30000)});
     if (res.ok) {
       site = await res.json();
       render();
@@ -124,17 +124,26 @@ function select(id) {
   render();
 }
 
+let turn = 0; // only the answer to the last choice may start a player
+
 async function start(id, bug) {
   if (!id) return halt();
   if (playing !== id) {
+    halt();
     playing = id;
-    stop();
-    let info = {hls: true, webrtc: true, servers: [""]};
+    const mine = turn;
+    let info;
     try {
-      const res = await fetch("/api/watch/" + encodeURIComponent(id));
+      const res = await fetch("/api/watch/" + encodeURIComponent(id), {signal: AbortSignal.timeout?.(10000)});
       if (res.ok) info = await res.json();
     } catch {}
-    if (playing !== id) return;
+    if (mine !== turn) return;
+    if (!info) {
+      screen.replaceChildren(el("p", {textContent: "Waiting for the stream…"}));
+      playing = null;
+      setTimeout(() => { if (mine === turn) render(); }, 5000);
+      return;
+    }
     stop = play(screen, id, info, info.servers);
     bugKey = "";
   }
@@ -146,6 +155,7 @@ async function start(id, bug) {
 }
 
 function halt() {
+  turn++;
   stop();
   stop = () => {};
   playing = null;

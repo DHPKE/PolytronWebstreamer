@@ -9,6 +9,8 @@ DATA=/var/lib/$NAME
 
 fail() { echo "install.sh: $*" >&2; exit 1; }
 step() { echo "== $*"; }
+# Puts a complete file in place at once: a power cut leaves the old or the new one.
+put() { install -m "$1" "$2" "$3.new" && sync "$3.new" && mv -f "$3.new" "$3" && sync "$(dirname "$3")"; }
 
 [ "$(id -u)" = 0 ] || fail "run it as root: sudo sh install.sh"
 command -v apt-get >/dev/null || fail "this needs Debian or a system based on it; use Docker instead"
@@ -57,12 +59,27 @@ if [ "$(/usr/local/bin/mediamtx --version 2>/dev/null || true)" != "v$MEDIAMTX_V
 		"https://github.com/bluenviron/mediamtx/releases/download/v$MEDIAMTX_VERSION/mediamtx_v${MEDIAMTX_VERSION}_linux_$arch.tar.gz"
 	echo "$sum  $tmp/mediamtx.tar.gz" | sha256sum -c --quiet || fail "the MediaMTX download is damaged"
 	tar xzf "$tmp/mediamtx.tar.gz" -C "$tmp" mediamtx
-	install -m 755 "$tmp/mediamtx" /usr/local/bin/mediamtx
+	put 755 "$tmp/mediamtx" /usr/local/bin/mediamtx
 fi
 
 step "Building the server"
 CGO_ENABLED=0 go build -buildvcs=false -trimpath -ldflags="-s -w" -o "$tmp/$NAME" . ||
 	fail "the build failed; it needs Go 1.24 or newer, this is $(go version)"
+
+# The NDI helper belongs to the server and is built again with it, when the NDI SDK is here.
+if [ -x /usr/local/bin/ndi-bridge ]; then
+	sdk=${NDI_SDK:-}
+	for d in "$HOME/NDI SDK for Linux" "$HOME/ndi-sdk/NDI SDK for Linux"; do
+		if [ -z "$sdk" ] && [ -f "$d/include/Processing.NDI.Lib.h" ]; then sdk=$d; fi
+	done
+	if [ -n "$sdk" ] && command -v gcc >/dev/null; then
+		step "NDI helper"
+		gcc -O2 -Wall -Wextra -I"$sdk/include" -o "$tmp/ndi-bridge" tools/ndi-bridge/ndi-bridge.c -ldl -lpthread -lm
+		put 755 "$tmp/ndi-bridge" /usr/local/bin/ndi-bridge
+	else
+		echo "NDI: the helper stays as it is. To build it again: NDI_SDK=\"/path/to/NDI SDK for Linux\" sh install.sh"
+	fi
+fi
 
 step "Service"
 id polytron >/dev/null 2>&1 ||
@@ -72,20 +89,22 @@ for group in render video; do
 done
 install -d -m 750 $DATA
 chown -R polytron:polytron $DATA
-install -m 755 "$tmp/$NAME" /usr/local/bin/$NAME
-install -m 644 tools/$NAME.service /etc/systemd/system/$NAME.service
+put 755 "$tmp/$NAME" /usr/local/bin/$NAME
+put 644 tools/$NAME.service /etc/systemd/system/$NAME.service
+# Limits for the system's log, which holds the server's log too.
+log=/etc/systemd/journald.conf.d/$NAME.conf
+if ! cmp -s tools/journald.conf $log; then
+	install -D -m 644 tools/journald.conf $log
+	systemctl restart systemd-journald
+fi
 systemctl daemon-reload
 systemctl enable --quiet $NAME
-systemctl restart $NAME
-
-# The start-up test of the graphics chip can take some seconds.
-for _ in $(seq 60); do
-	if curl -s -o /dev/null http://127.0.0.1:8080/; then
-		journalctl -u $NAME -o cat --no-pager _SYSTEMD_INVOCATION_ID="$(systemctl show -P InvocationID $NAME)" |
-			grep -E 'hardware encoders|GPU chain' || true
-		echo "Ready: http://$(hostname -I | cut -d' ' -f1):8080"
-		exit 0
-	fi
-	sleep 1
-done
-fail "the server does not answer; see: journalctl -u $NAME"
+# This waits until the server says that it is ready, after the start-up test of the graphics chip.
+systemctl restart $NAME || fail "the server does not start; see: journalctl -u $NAME"
+journalctl -u $NAME -o cat --no-pager _SYSTEMD_INVOCATION_ID="$(systemctl show -P InvocationID $NAME)" |
+	grep -E 'hardware encoders|GPU chain' || true
+if curl -s -m 10 -o /dev/null http://127.0.0.1:8080/; then
+	echo "Ready: http://$(hostname -I | cut -d' ' -f1):8080"
+else
+	echo "Ready, at the address of your own start options."
+fi

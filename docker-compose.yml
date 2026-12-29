@@ -6,6 +6,18 @@ services:
     network_mode: host
     volumes:
       - ./data:/data
+    # The still pictures, written every 2 seconds, stay in memory.
+    environment:
+      RUNTIME_DIRECTORY: /run/streamserver
+    tmpfs:
+      - /run/streamserver
+    # The log never takes more than 50 MB.
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "5"
+    stop_grace_period: 30s
 
   # Test channels without a Polytron: docker compose --profile test up --build
   simulator:

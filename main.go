@@ -13,6 +13,8 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -43,9 +45,8 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	previews := filepath.Join(*dataDir, "previews")
-	os.RemoveAll(previews)
-	if err := os.MkdirAll(previews, 0o750); err != nil {
+	previews, err := previewFolder(*dataDir)
+	if err != nil {
 		log.Fatal(err)
 	}
 
@@ -55,12 +56,13 @@ func main() {
 	work, stopWork := context.WithCancel(context.Background())
 	defer stopWork()
 
-	engine := &Engine{store: store, certs: certs, dir: *dataDir}
+	engine := newEngine(store, certs, *dataDir)
 	engineProc, err := engine.start(work)
 	if err != nil {
 		log.Fatal(err)
 	}
 	manager := newManager(work, store, engine, previews)
+	waitForGPU()
 	manager.detectEncoders()
 	if err := setupNDIConfig(*dataDir, store.get()); err != nil {
 		log.Printf("NDI settings: %v", err)
@@ -90,11 +92,22 @@ func main() {
 	announcing := make(chan struct{})
 	go func() { announcer.run(announceCtx); close(announcing) }()
 
-	handler := (&Server{store: store, manager: manager, cluster: cluster, certs: certs, announcer: announcer, sessions: map[string]time.Time{}}).handler()
-	servers := []*http.Server{{Addr: *listen, Handler: handler, ReadHeaderTimeout: 10 * time.Second}}
+	web := &Server{store: store, manager: manager, cluster: cluster, certs: certs, announcer: announcer, sessions: map[string]time.Time{}}
+	handler := web.handler()
+	newServer := func(addr string) *http.Server {
+		return &http.Server{Addr: addr, Handler: handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute,
+			ErrorLog: log.New(calmLog, "", 0)}
+	}
+	listener, err := net.Listen("tcp", *listen)
+	if err != nil {
+		stopPrograms(manager, engineProc)
+		log.Fatal(err)
+	}
+	servers := []*http.Server{newServer(*listen)}
 	if tlsListener != nil {
-		servers = append(servers, &http.Server{Addr: *listenTLS, Handler: handler, ReadHeaderTimeout: 10 * time.Second,
-			TLSConfig: &tls.Config{GetCertificate: certs.get, MinVersion: tls.VersionTLS12}})
+		srv := newServer(*listenTLS)
+		srv.TLSConfig = &tls.Config{GetCertificate: certs.get, MinVersion: tls.VersionTLS12}
+		servers = append(servers, srv)
 	}
 	for _, srv := range servers {
 		go func() {
@@ -104,7 +117,7 @@ func main() {
 				err = srv.ServeTLS(tlsListener, "", "")
 			} else {
 				log.Printf("web interface on %s", srv.Addr)
-				err = srv.ListenAndServe()
+				err = srv.Serve(listener)
 			}
 			if err != http.ErrServerClosed {
 				log.Print(err)
@@ -112,7 +125,13 @@ func main() {
 			}
 		}()
 	}
+	care := &Caretaker{store: store, manager: manager, engine: engine, engineProc: engineProc, cluster: cluster, server: web, previews: previews}
+	go care.run(work)
+	go care.watchClock(work)
+	notify("READY=1")
+	go watchdog(work, manager, localAddr(listener.Addr()))
 	<-ctx.Done()
+	notify("STOPPING=1")
 	for _, srv := range servers {
 		srv.Close()
 	}
@@ -121,4 +140,39 @@ func main() {
 	<-announcing
 	announcer.close() // receivers drop the channels from their lists
 	engineProc.stop()
+}
+
+func stopPrograms(m *Manager, engine *proc) {
+	m.stopAll()
+	engine.stop()
+}
+
+// previewFolder is where FFmpeg writes a new still picture of every channel
+// every 2 seconds. In memory (RUNTIME_DIRECTORY, which systemd sets, is a
+// folder under /run) that does not wear out the disk.
+func previewFolder(dataDir string) (string, error) {
+	old := filepath.Join(dataDir, "previews")
+	os.RemoveAll(old)
+	dir := old
+	if run := os.Getenv("RUNTIME_DIRECTORY"); run != "" {
+		dir = filepath.Join(run, "previews")
+		os.RemoveAll(dir)
+	}
+	return dir, os.MkdirAll(dir, 0o750)
+}
+
+// waitForGPU gives the graphics driver time to load when the machine has just
+// been switched on, because the encoders are looked for only once.
+func waitForGPU() {
+	b, _ := os.ReadFile("/proc/uptime")
+	up, _, _ := strings.Cut(string(b), " ")
+	if s, err := strconv.ParseFloat(up, 64); err != nil || s > 90 {
+		return
+	}
+	for range 10 {
+		if exists(vaapiDevice) || exists("/dev/nvidia0") {
+			return
+		}
+		time.Sleep(time.Second)
+	}
 }

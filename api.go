@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -13,6 +16,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -30,6 +34,38 @@ type Server struct {
 	sessions map[string]time.Time
 	scanning sync.Mutex
 	login    sync.Mutex // one password check at a time slows down guessing
+	waiting  atomic.Int32
+}
+
+// checkPassword checks one password at a time and refuses when many wait already.
+func (s *Server) checkPassword(password string) (ok bool, err error) {
+	if s.waiting.Add(1) > 20 {
+		s.waiting.Add(-1)
+		return false, errors.New("too many attempts, try again in a minute")
+	}
+	defer s.waiting.Add(-1)
+	s.login.Lock()
+	defer s.login.Unlock()
+	if ok = s.store.get().checkPassword(password); !ok {
+		time.Sleep(500 * time.Millisecond)
+	}
+	return ok, nil
+}
+
+// tidy signs out expired sessions and removes uploaded pictures nobody saved.
+func (s *Server) tidy(now time.Time) {
+	s.mu.Lock()
+	for k, t := range s.sessions {
+		if now.After(t) {
+			delete(s.sessions, k)
+		}
+	}
+	s.mu.Unlock()
+	site := s.store.get().Site
+	s.removeImages(site, func(e os.DirEntry) bool {
+		info, err := e.Info()
+		return err == nil && now.Sub(info.ModTime()) > 24*time.Hour
+	})
 }
 
 const sessionTime = 7 * 24 * time.Hour
@@ -128,13 +164,19 @@ func (s *Server) balance(next http.Handler) http.Handler {
 	})
 }
 
+// engineTransport gives up on an engine that hangs, so viewers' requests do not pile up.
+var engineTransport = &http.Transport{MaxIdleConns: 256, MaxIdleConnsPerHost: 64, IdleConnTimeout: time.Minute,
+	ResponseHeaderTimeout: 30 * time.Second, DialContext: (&net.Dialer{Timeout: 5 * time.Second}).DialContext}
+
 func engineProxy(addr string) http.Handler {
 	return &httputil.ReverseProxy{
+		Transport: engineTransport,
+		ErrorLog:  log.New(calmLog, "", 0),
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.SetURL(&url.URL{Scheme: "http", Host: addr})
 			r.Out.Header.Del("Cookie")
 			for _, c := range r.In.Cookies() {
-				if c.Name != "session" {
+				if c.Name != cookieHTTP && c.Name != cookieHTTPS {
 					r.Out.AddCookie(c)
 				}
 			}
@@ -164,7 +206,19 @@ func secure(next http.Handler) http.Handler {
 				fail(w, http.StatusUnsupportedMediaType, errors.New("send JSON"))
 				return
 			}
-			r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+			// The whole request is read here with a time limit: a browser that
+			// lost its network must not keep a handler waiting that holds a lock.
+			c := http.NewResponseController(w)
+			c.SetReadDeadline(time.Now().Add(time.Minute))
+			b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+			if err != nil {
+				// The time limit stays, or the web server would wait for the rest of the request.
+				w.Header().Set("Connection", "close")
+				fail(w, http.StatusBadRequest, errors.New("the request could not be read"))
+				return
+			}
+			c.SetReadDeadline(time.Time{})
+			r.Body = io.NopCloser(bytes.NewReader(b))
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -189,15 +243,29 @@ func read(w http.ResponseWriter, r *http.Request, v any) bool {
 	return true
 }
 
-func (s *Server) signedIn(r *http.Request) bool {
-	c, err := r.Cookie("session")
-	if err != nil {
-		return false
+// HTTP and HTTPS have a cookie each: browsers do not let a page over HTTP
+// replace a cookie that was set over HTTPS, so signing in there would fail.
+const cookieHTTP, cookieHTTPS = "session-http", "session-https"
+
+func sessionIDs(r *http.Request) []string {
+	var ids []string
+	for _, name := range []string{cookieHTTP, cookieHTTPS} {
+		for _, c := range r.CookiesNamed(name) {
+			ids = append(ids, c.Value)
+		}
 	}
+	return ids
+}
+
+func (s *Server) signedIn(r *http.Request) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	until, ok := s.sessions[c.Value]
-	return ok && time.Now().Before(until)
+	for _, id := range sessionIDs(r) {
+		if until, ok := s.sessions[id]; ok && time.Now().Before(until) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) newSession(w http.ResponseWriter, r *http.Request) {
@@ -210,7 +278,11 @@ func (s *Server) newSession(w http.ResponseWriter, r *http.Request) {
 	}
 	s.sessions[id] = time.Now().Add(sessionTime)
 	s.mu.Unlock()
-	http.SetCookie(w, &http.Cookie{Name: "session", Value: id, Path: "/", HttpOnly: true, Secure: r.TLS != nil,
+	name := cookieHTTP
+	if r.TLS != nil {
+		name = cookieHTTPS
+	}
+	http.SetCookie(w, &http.Cookie{Name: name, Value: id, Path: "/", HttpOnly: true, Secure: r.TLS != nil,
 		SameSite: http.SameSiteStrictMode, MaxAge: int(sessionTime.Seconds())})
 }
 
@@ -258,12 +330,11 @@ func (s *Server) signIn(w http.ResponseWriter, r *http.Request) {
 	if !read(w, r, &q) {
 		return
 	}
-	s.login.Lock()
-	ok := s.store.get().checkPassword(q.Password)
-	if !ok {
-		time.Sleep(500 * time.Millisecond)
+	ok, err := s.checkPassword(q.Password)
+	if err != nil {
+		fail(w, http.StatusTooManyRequests, err)
+		return
 	}
-	s.login.Unlock()
 	if !ok {
 		fail(w, http.StatusUnauthorized, errors.New("the password is not correct"))
 		return
@@ -284,12 +355,11 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, errors.New("use at least 8 characters for the new password"))
 		return
 	}
-	s.login.Lock()
-	ok := s.store.get().checkPassword(q.Current)
-	if !ok {
-		time.Sleep(500 * time.Millisecond)
+	ok, err := s.checkPassword(q.Current)
+	if err != nil {
+		fail(w, http.StatusTooManyRequests, err)
+		return
 	}
-	s.login.Unlock()
 	if !ok {
 		fail(w, http.StatusForbidden, errors.New("the current password is not correct"))
 		return
@@ -314,11 +384,11 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) signOut(w http.ResponseWriter, r *http.Request) {
-	if c, err := r.Cookie("session"); err == nil {
-		s.mu.Lock()
-		delete(s.sessions, c.Value)
-		s.mu.Unlock()
+	s.mu.Lock()
+	for _, id := range sessionIDs(r) {
+		delete(s.sessions, id)
 	}
+	s.mu.Unlock()
 	reply(w, true)
 }
 
@@ -579,7 +649,6 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, err)
 		return
 	}
-	hostChanged := false
 	err = s.store.update(func(c *Config) error {
 		if q.InputIP != "" && net.ParseIP(q.InputIP).To4() == nil {
 			return errors.New("unknown network port")
@@ -604,24 +673,36 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 		if q.PTPClock != "" && !ptpPattern.MatchString(q.PTPClock) {
 			return errors.New("enter the PTP clock as its ID and domain, such as 00-1D-C1-FF-FE-12-34-56:0, or leave it empty")
 		}
-		hostChanged = c.PublicHost != q.PublicHost
+		// The caretaker finds the names of the ports.
+		if c.InputIP != q.InputIP {
+			c.InputPort = ""
+		}
+		if c.MulticastIP != q.MulticastIP {
+			c.MulticastPort = ""
+		}
 		c.InputIP, c.Encoder, c.PublicHost = q.InputIP, q.Encoder, q.PublicHost
 		c.MulticastIP, c.MulticastTTL, c.AES67, c.PTPClock = q.MulticastIP, q.MulticastTTL, q.AES67, q.PTPClock
 		c.NDIDiscovery = discovery
 		return nil
 	})
-	if err == nil {
-		// Before apply() restarts the NDI programs, so they read the new file.
-		if e := writeNDIConfig(s.store.get()); e != nil {
-			err = fmt.Errorf("saved, but the NDI settings could not be written: %v", e)
-		}
+	if err != nil {
+		fail(w, http.StatusBadRequest, err)
+		return
 	}
-	if err == nil && hostChanged {
-		if e := s.manager.engine.setPublicHost(r.Context()); e != nil {
-			err = fmt.Errorf("saved, but the streaming engine did not take the public address: %v", e)
-		}
+	// The settings are saved, so the channels must follow them whatever fails now.
+	// The NDI file comes before apply(), which restarts the NDI programs that read it.
+	if e := writeNDIConfig(s.store.get()); e != nil {
+		err = fmt.Errorf("saved, but the NDI settings could not be written: %v", e)
 	}
-	s.finish(w, err)
+	if e := s.manager.engine.setPublicHost(r.Context()); e != nil {
+		err = fmt.Errorf("saved, but the streaming engine did not take the public address yet, the server tries again: %v", e)
+	}
+	s.manager.apply()
+	if err != nil {
+		fail(w, http.StatusBadRequest, err)
+		return
+	}
+	reply(w, true)
 }
 
 // uploadCertificate stores a certificate for HTTPS, so browsers trust this server.

@@ -307,8 +307,8 @@ func (s *Server) uploadSiteImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := q.Kind + "-" + randomHex(6)
-	if err := os.MkdirAll(s.siteDir(), 0o750); err == nil {
-		err = os.WriteFile(s.siteFile(name), b, 0o640)
+	if err = os.MkdirAll(s.siteDir(), 0o750); err == nil {
+		err = writeFile(s.siteFile(name), b)
 	}
 	if err != nil {
 		fail(w, http.StatusInternalServerError, err)
@@ -336,11 +336,16 @@ func (s *Server) saveSite(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, err)
 		return
 	}
+	s.removeImages(keep, func(os.DirEntry) bool { return true })
+	reply(w, true)
+}
+
+// removeImages removes uploaded pictures the website does not use.
+func (s *Server) removeImages(site Site, which func(os.DirEntry) bool) {
 	entries, _ := os.ReadDir(s.siteDir())
 	for _, e := range entries {
-		if n := e.Name(); imagePattern.MatchString(n) && n != keep.Logo && n != keep.Bug.Image {
+		if n := e.Name(); imagePattern.MatchString(n) && n != site.Logo && n != site.Bug.Image && which(e) {
 			os.Remove(s.siteFile(n))
 		}
 	}
-	reply(w, true)
 }

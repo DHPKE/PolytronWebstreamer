@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
-	"log"
 	"net"
 	"regexp"
 	"sort"
@@ -286,6 +285,7 @@ type Announcer struct {
 	mu       sync.Mutex
 	conn     *net.UDPConn
 	connKey  string
+	broken   bool // sending failed, for example because the network port was replaced
 	sessions map[string]session
 	sent     map[string]time.Time
 }
@@ -326,7 +326,10 @@ func (a *Announcer) send(s session, del bool) {
 	if a.conn == nil {
 		return
 	}
-	a.conn.WriteToUDP(sapPacket(s, del), &net.UDPAddr{IP: sapAddress(s.group), Port: sapPort})
+	if _, err := a.conn.WriteToUDP(sapPacket(s, del), &net.UDPAddr{IP: sapAddress(s.group), Port: sapPort}); err != nil {
+		calmLog.print("announcing multicast", err.Error())
+		a.broken = true
+	}
 }
 
 // tick announces new and changed sessions at once, repeats the others every
@@ -339,6 +342,11 @@ func (a *Announcer) tick() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	key := fmt.Sprint(cfg.MulticastIP, "|", multicastTTL(cfg))
+	if a.broken && a.conn != nil {
+		a.conn.Close()
+		a.conn = nil // a new socket finds the port that has the address now
+	}
+	a.broken = false
 	if a.conn == nil || a.connKey != key {
 		if a.conn != nil {
 			for _, s := range a.sessions {
@@ -349,7 +357,7 @@ func (a *Announcer) tick() {
 		}
 		conn, err := multicastSocket(cfg.MulticastIP, multicastTTL(cfg))
 		if err != nil {
-			log.Printf("announcing multicast: %v", err)
+			calmLog.print("announcing multicast", err.Error())
 			a.conn = nil
 			return
 		}
@@ -359,6 +367,7 @@ func (a *Announcer) tick() {
 		if n, ok := want[k]; !ok || n.sdp != s.sdp {
 			a.send(s, true)
 			delete(a.sessions, k)
+			delete(a.sent, k)
 		}
 	}
 	interval := sapInterval(want)

@@ -44,7 +44,7 @@ func TestChangePassword(t *testing.T) {
 	if _, ok := s.sessions["other"]; ok || len(s.sessions) != 1 {
 		t.Errorf("other sessions must end and the caller get a new one: %v", s.sessions)
 	}
-	if c := w.Result().Cookies(); len(c) != 1 || c[0].Name != "session" {
+	if c := w.Result().Cookies(); len(c) != 1 || c[0].Name != cookieHTTP {
 		t.Errorf("the caller must get a new session cookie: %v", c)
 	}
 }

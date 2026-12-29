@@ -8,6 +8,7 @@ package main
 
 import (
 	"encoding/binary"
+	"errors"
 	"io"
 	"log"
 	"math/rand/v2"
@@ -30,6 +31,7 @@ const (
 	aes67TooMuch  = 500 * msBytes
 	aes67MaxFix   = 480 // sample frames to skip or repeat per second at most (1 %)
 	aes67NoSignal = 15 * time.Second
+	aes67MaxOff   = 20 * time.Millisecond // between the clock and the timestamps
 )
 
 // taiNow is the time in TAI, the time scale of PTP: the system clock (UTC)
@@ -90,6 +92,12 @@ func (b *pcmBuffer) fill(r io.Reader) {
 			return
 		}
 	}
+}
+
+func (b *pcmBuffer) ended() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.done
 }
 
 // take returns the next packet's samples, or false when the input ended or
@@ -158,7 +166,7 @@ func sendAES67(r io.Reader, group string, ifaceIP string, ttl int, onSend func()
 	defer conn.Close()
 	dst := &net.UDPAddr{IP: ip, Port: port}
 
-	buf := &pcmBuffer{}
+	buf := &pcmBuffer{last: time.Now()}
 	go buf.fill(r)
 
 	pkt := make([]byte, 12+aes67Packet)
@@ -178,8 +186,19 @@ func sendAES67(r io.Reader, group string, ifaceIP string, ttl int, onSend func()
 			start, wall, n = taiNow(), time.Now(), 0
 			ts0 = rtpTimestamp(start)
 		}
+		if n%1000 == 999 {
+			// The system clock was set, or the packets drifted away from it
+			// over weeks: the timestamps must follow the clock.
+			if off := taiNow().Round(0).Sub(start.Round(0)) - time.Duration(n)*time.Millisecond; off > aes67MaxOff || off < -aes67MaxOff {
+				start, wall, n = taiNow(), time.Now(), 0
+				ts0 = rtpTimestamp(start)
+			}
+		}
 		if !buf.take(pkt[12:]) {
-			return nil
+			if buf.ended() {
+				return nil
+			}
+			return errors.New("no sound arrives")
 		}
 		binary.BigEndian.PutUint16(pkt[2:], seq)
 		binary.BigEndian.PutUint32(pkt[4:], ts0+uint32(n*aes67Samples))

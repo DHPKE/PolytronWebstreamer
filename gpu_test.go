@@ -78,7 +78,7 @@ func TestNDIPictureArgs(t *testing.T) {
 	}{
 		{"nvidia", h264, false, "-hwaccel cuda -hwaccel_output_format cuda", "scale_cuda=format=yuv420p,hwdownload,format=yuv420p"},
 		{"nvidia", interlaced, true, "-hwaccel cuda -hwaccel_output_format cuda", "scale_cuda=format=yuv420p,hwdownload,format=yuv420p"},
-		{"intel", h264, true, "-hwaccel vaapi -hwaccel_device /dev/dri/renderD128 -hwaccel_output_format vaapi", "hwdownload,format=nv12,format=yuv420p"},
+		{"intel", h264, true, "-hwaccel vaapi -hwaccel_device /dev/dri/renderD128 -hwaccel_output_format vaapi", "scale_vaapi=format=nv12,hwdownload,format=nv12,format=yuv420p"},
 		{"nvidia", interlaced, false, "-threads 2", "bwdif=mode=send_frame:deint=interlaced,format=yuv420p"},
 		{"", h264, false, "-threads 2", "format=yuv420p"},
 		{"nvidia", small, true, "-threads 2", "format=yuv420p"},

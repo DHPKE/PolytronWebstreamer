@@ -4,21 +4,38 @@
 Description=Polytron Webstreamer
 Wants=network-online.target
 After=network-online.target
+# Never give up starting it, however often it failed.
+StartLimitIntervalSec=0
 
 [Service]
+# The server says when it is ready (the start-up test of the graphics chip
+# can take minutes on a broken driver) and reports that it is alive.
+Type=notify
+TimeoutStartSec=10min
+WatchdogSec=3min
 # The user is in the groups render and video for the graphics chip.
 User=polytron
 Group=polytron
 StateDirectory=polytron-webstreamer
 StateDirectoryMode=0750
+# In memory: the still pictures, written every 2 seconds.
+RuntimeDirectory=polytron-webstreamer
+RuntimeDirectoryMode=0750
 WorkingDirectory=/var/lib/polytron-webstreamer
 ExecStart=/usr/local/bin/polytron-webstreamer -mediamtx /usr/local/bin/mediamtx -data /var/lib/polytron-webstreamer
 Restart=always
 RestartSec=3
 # The server stops its FFmpeg programs before the engine.
 KillMode=mixed
-TimeoutStopSec=20
+TimeoutStopSec=30
 LimitNOFILE=65536
+TasksMax=16384
+# The server restarts programs that use too much long before this. If it is
+# reached, only that program ends and not the whole service.
+MemoryMax=80%
+OOMPolicy=continue
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=500
 NoNewPrivileges=true
 ProtectSystem=full
 ProtectHome=true
