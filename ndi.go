@@ -279,8 +279,9 @@ func ndiPictureArgs(hw string, info *Program, converted bool) ([]string, string)
 	case hw == "nvidia" && plain && heavy:
 		return hwInputArgs(hw), "scale_cuda=format=yuv420p,hwdownload,format=yuv420p"
 	case hw != "" && plain && heavy:
-		// The copy scale_vaapi makes can always be fetched, see gpuPreview.
-		return hwInputArgs(hw), "scale_vaapi=format=nv12,hwdownload,format=nv12,format=yuv420p"
+		// The copy scale_vaapi makes can always be fetched, see gpuPreview. It
+		// only makes one when it has something to change, here the range.
+		return hwInputArgs(hw), "scale_vaapi=format=nv12:out_range=tv,hwdownload,format=nv12,format=yuv420p"
 	}
 	return []string{"-threads", "2"}, "format=yuv420p"
 }
