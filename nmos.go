@@ -512,8 +512,16 @@ const (
 func enum(v ...any) obj         { return obj{"enum": v} }
 func rational(num, den int) obj { return obj{"numerator": num, "denominator": den} }
 
-// receiverCaps says what the helper can receive.
+// receiverCaps says what the helper can receive: nothing that is encrypted.
 func receiverCaps(kind string) obj {
+	caps := receiverFormats(kind)
+	for _, s := range caps["constraint_sets"].([]obj) {
+		s[capTransport+"hkep"], s[capTransport+"privacy"] = enum(false), enum(false)
+	}
+	return caps
+}
+
+func receiverFormats(kind string) obj {
 	if kind == "audio" {
 		return obj{"media_types": []string{"audio/L24", "audio/L16"}, "constraint_sets": []obj{{
 			capFormat + "media_type": enum("audio/L24", "audio/L16"), capFormat + "channel_count": obj{"minimum": 1, "maximum": 64},
@@ -605,7 +613,7 @@ func (n *NMOS) senderCaps(s NMOSSender) obj {
 
 // parameters gives the values a stream has for the constraints this server knows.
 func parameters(i StreamInfo) map[string]any {
-	p := map[string]any{capFormat + "media_type": mediaType(i)}
+	p := map[string]any{capFormat + "media_type": mediaType(i), capTransport + "hkep": i.HDCP, capTransport + "privacy": i.Privacy}
 	if i.Kind == "audio" {
 		p[capFormat+"channel_count"], p[capFormat+"sample_rate"] = float64(i.Channels), float64(i.Rate)
 		p[capFormat+"sample_depth"], p[capTransport+"packet_time"] = float64(sampleDepth(i)), float64(i.PtimeUS)/1000

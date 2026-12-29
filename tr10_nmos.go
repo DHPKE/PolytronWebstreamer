@@ -228,7 +228,9 @@ func (b tr10Backend) Formats(id string) []StreamInfo {
 				}
 				x := c
 				x.TR10 = o
-				v, _ := tr10Describe(cfg, x, f, tr10Expect(o, f))
+				facts := tr10Expect(o, f)
+				facts.colorimetry, facts.tcs = now.Colorimetry, now.TCS
+				v, _ := tr10Describe(cfg, x, f, facts)
 				seen[kind+f.String()] = true
 				list = append(list, *v)
 			}

@@ -709,6 +709,13 @@ func videoArgs(encoder string, p Program, maxHeight int) []string {
 	// dar keeps 16:9 SD channels, which are stored as 720x576, from looking squeezed.
 	scale := fmt.Sprintf("w='trunc(%d*dar/2)*2':h=%d", h, h)
 	filter := "scale=" + scale + ",setsar=1"
+	if p.ndi { // raw pictures do not say their colours, and FFmpeg takes HD for SD when it converts RGB
+		if c := p.colours(); p.rgb() {
+			filter = "scale=" + scale + ":out_color_matrix=" + strings.TrimSuffix(c.matrix, "nc") + ":out_range=tv,setsar=1," + c.params()
+		} else {
+			filter = c.params() + "," + filter
+		}
+	}
 	if p.Interlaced {
 		filter = "yadif=mode=send_frame:deint=interlaced," + filter
 		if p.ndi {

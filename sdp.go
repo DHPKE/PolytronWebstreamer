@@ -48,6 +48,7 @@ type StreamInfo struct {
 
 	RefClk, MediaClk string // what follows "ts-refclk:" and "mediaclk:"
 	TR10             bool   // the sender follows TR-10: it sends reports with an info block
+	HDCP, Privacy    bool   // the stream is encrypted (a=hkep, a=privacy)
 
 	Payload                   int
 	SessionID, SessionVersion uint64
@@ -298,6 +299,11 @@ func parseSDP(text string) ([]StreamInfo, error) {
 		}
 		s.Name, s.SessionID, s.SessionVersion = name, id, version
 		s.Origin = cmp.Or(origin, s.Source)
+		// Even without a valid value the attribute says that the stream is protected.
+		for _, l := range append(session.lines[:len(session.lines):len(session.lines)], m.lines...) {
+			name, _, _ := strings.Cut(l, ":")
+			s.HDCP, s.Privacy = s.HDCP || name == "a=hkep", s.Privacy || name == "a=privacy"
+		}
 		list = append(list, s)
 	}
 	if len(list) == 0 {

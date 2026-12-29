@@ -453,6 +453,9 @@ func (n *NMOS) patch(id string, e *endpoint, body []byte) (int, obj, error) {
 				return bad("only application/sdp can be used")
 			}
 			s, err := tr10Stream(*f.Data, n.receivers[id].Kind)
+			if err == nil {
+				err = s.refused()
+			}
 			if err != nil {
 				return bad("%v", err)
 			}
@@ -600,6 +603,9 @@ func (n *NMOS) activate(id string, e *endpoint, plan activation) error {
 		if group != "" {
 			r.Group = net.JoinHostPort(group, strconv.Itoa(port))
 			r.Source, _ = c.Params["source_ip"].(string)
+		}
+		if s, err := r.stream(n.receivers[id].Kind); on && err == nil && s.refused() != nil {
+			return refuse(http.StatusBadRequest, "%v", s.refused())
 		}
 		if err := n.backend.SetReceiver(id, r); err != nil {
 			return refuse(http.StatusInternalServerError, "%v", err)

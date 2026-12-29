@@ -1,7 +1,9 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -143,7 +145,8 @@ func TestTR10PictureQuality(t *testing.T) {
 		{Program{Video: "hevc", PixFmt: "yuv420p10le", Height: 1080}, true, "yuv420p", "", ""}, // from the finished stream
 		{Program{Video: "rawvideo", PixFmt: "uyvy422", Height: 1080, Interlaced: true, ndi: true}, false, "yuv422p", "setfield=tff,bwdif", ""},
 		{Program{Video: "rawvideo", PixFmt: "bgra", Height: 1080, ndi: true}, false, "yuv422p", "", "in_color"},
-		{Program{Video: "rawvideo", PixFmt: "yuv422p10le", Height: 1080, Colour: "bt2020nc", ndi: true}, false, "yuv422p10le", "in_color_matrix=bt2020", ""},
+		{Program{Video: "rawvideo", PixFmt: "yuv422p10le", Height: 1080, Colour: "bt2020nc", ndi: true}, false, "yuv422p10le", "in_color_matrix=bt2020:out_color_matrix=bt2020:", ""},
+		{Program{Video: "hevc", PixFmt: "yuv420p10le", Height: 1080, Colour: "bt2020nc", Transfer: "PQ"}, false, "yuv422p10le", ":out_color_matrix=bt2020:", "in_color"},
 	} {
 		_, v, pix := tr10Picture("", &x.p, x.converted, f)
 		if pix != x.pix || !strings.HasSuffix(v, "format="+pix) || !strings.Contains(v, x.has) || x.hasNot != "" && strings.Contains(v, x.hasNot) {
@@ -206,5 +209,84 @@ func TestTR10StreamLimits(t *testing.T) {
 		if _, err := tr10Stream(audio(x.channels, x.ptime), "audio"); (err == nil) != x.ok {
 			t.Errorf("%+v: %v", x, err)
 		}
+	}
+}
+
+// Encrypted streams are refused where a description comes in. One that is
+// already saved must not keep anything else from being changed.
+func TestProtectedStreams(t *testing.T) {
+	good := buildSDP(sampleStreams()["jxs"])
+	hkep := "a=hkep:5000 IN IP4 192.168.1.10 01234567-89ab-cdef-0123-456789abcdef 00-00-00-00-01\r\n"
+	locked := map[string]string{"media level": good + hkep, "session level": strings.Replace(good, "m=video", hkep+"m=video", 1),
+		"empty": good + "a=hkep:\r\n", "bare": good + "a=hkep\r\n", "privacy": good + "a=privacy:protocol=RTP\r\n", "empty privacy": good + "a=privacy:\r\n"}
+	for name, text := range locked {
+		if s, err := tr10Stream(text, "video"); err != nil || s.refused() == nil {
+			t.Errorf("%s: %v %v", name, err, s.refused())
+		}
+	}
+	if s, err := tr10Stream(good+"a=privacyx:1\r\na=x-hkep:1\r\n", "video"); err != nil || s.refused() != nil {
+		t.Error("a stream without protection was refused", err)
+	}
+
+	n, m := testNMOS(t)
+	recv := nmosConnect + "/single/receivers/" + nmosID(n.cfg.NodeID, "receiver/in/video") + "/staged"
+	bad := locked["media level"]
+	q, _ := json.Marshal(obj{"master_enable": true, "transport_file": obj{"data": bad, "type": "application/sdp"}})
+	if code, b := ask(t, n, "PATCH", recv, string(q)); code != 400 || !strings.Contains(b, "HDCP") {
+		t.Error("over NMOS:", code, b)
+	}
+	put := func(body string) (int, string) {
+		r := httptest.NewRequest("PUT", "/", strings.NewReader(body))
+		r.SetPathValue("id", "in")
+		w := httptest.NewRecorder()
+		(&Server{store: m.store, manager: m}).changeChannel(w, r)
+		return w.Code, w.Body.String()
+	}
+	q, _ = json.Marshal(obj{"convert": "auto", "tr10In": TR10Input{Video: TR10Receive{SDP: bad}}})
+	if code, b := put(string(q)); code != 400 || !strings.Contains(b, "HDCP") {
+		t.Error("in the interface:", code, b)
+	}
+	m.store.update(func(c *Config) error { c.Channels[1].TR10In.Video = TR10Receive{SDP: bad}; return nil })
+	n.refresh()
+	if code, b := put(`{"name":"Another name","convert":"auto"}`); code != 200 {
+		t.Error("a saved description blocks other changes:", code, b)
+	}
+	if code, b := ask(t, n, "PATCH", recv, `{"master_enable":true,"activation":{"mode":"activate_immediate"}}`); code != 400 {
+		t.Error("activated:", code, b)
+	}
+	if code, b := ask(t, n, "PATCH", recv, `{"master_enable":false,"activation":{"mode":"activate_immediate"}}`); code != 200 {
+		t.Error("switched off:", code, b)
+	}
+	if !m.store.get().Channels[1].TR10In.Video.Off {
+		t.Error("it is still on")
+	}
+}
+
+// HDR and BT.2020 pictures keep their numbers, so they must be announced as what they are.
+func TestTR10Colorimetry(t *testing.T) {
+	for _, x := range []struct {
+		space, transfer, colorimetry, tcs, trc string
+	}{
+		{"bt2020nc", "smpte2084", "BT2100", "PQ", "smpte2084"},
+		{"bt2020nc", "arib-std-b67", "BT2100", "HLG", "arib-std-b67"},
+		{"bt2020nc", "bt2020-10", "BT2020", "SDR", "bt2020-10"},
+		{"bt709", "bt709", "BT709", "SDR", "bt709"},
+		{"smpte170m", "smpte170m", "BT709", "SDR", "bt709"},
+		{"unknown", "unknown", "BT709", "SDR", "bt709"},
+	} {
+		p, _ := describe([]probeStream{{CodecType: "video", Height: 576, ColorSpace: x.space, Transfer: x.transfer}})
+		if c, tcs := tr10Colorimetry(p); c != x.colorimetry || tcs != x.tcs || tr10Look(p).transfer != x.trc {
+			t.Errorf("%s %s: %s %s %+v", x.space, x.transfer, c, tcs, tr10Look(p))
+		}
+	}
+	m := &Manager{}
+	m.tr10.get("a").input = &Program{Height: 1080, FPS: 50, Colour: "bt2020nc", Transfer: "HLG"}
+	v, _ := m.tr10.describe(Config{MulticastIP: "192.0.2.1"}, Channel{ID: "a", Name: "A", TR10: TR10Output{Video: "jxs", VideoGroup: "239.1.1.1:5004"}})
+	if s, err := tr10Stream(buildSDP(*v), "video"); err != nil || s.Colorimetry != "BT2100" || tr10Transfer(s) != "HLG" {
+		t.Errorf("%+v %v", s, err)
+	}
+	rgb := Program{Height: 1080, FPS: 50, PixFmt: "gbrp", Colour: "bt709", ndi: true}
+	if a := videoArgs("cpu", rgb, 0); !strings.Contains(a[1], ":out_color_matrix=bt709:") {
+		t.Error("RGB:", a)
 	}
 }

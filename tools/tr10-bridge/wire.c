@@ -306,6 +306,20 @@ size_t build_report(uint8_t *b, uint32_t ssrc, int64_t tai, uint32_t rtp, uint32
     return n + size;
 }
 
+// The kind of protection a report names: HDCP (TR-10-5 section 16) or privacy
+// encryption (TR-10-13 section 22). A sender may start it at any time.
+const char *protection(const uint8_t *b, size_t n) {
+    if (n < 116 || get16(b + 28) != 0x5831) return NULL;
+    size_t end = 32 + 4 * (size_t)get16(b + 30), at = 112;
+    if (end > n) end = n;
+    while (at + 4 <= end) {
+        if (get16(b + at) == 0x0010) return "HDCP";
+        if (get16(b + at) == 0x0011) return "privacy encryption";
+        at += 4 + 4 * (size_t)get16(b + at + 2);
+    }
+    return NULL;
+}
+
 bool parse_report(const uint8_t *b, size_t n, uint32_t *ssrc, int64_t *tai, uint32_t *rtp) {
     if (n < 28 || b[0] >> 6 != 2 || b[1] != 200) return false;
     *ssrc = get32(b + 4);

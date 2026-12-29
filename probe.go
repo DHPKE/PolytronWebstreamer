@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -31,6 +32,7 @@ type Program struct {
 	BFrames    bool    `json:"bFrames"`
 	PixFmt     string  `json:"-"`
 	Colour     string  `json:"-"` // the matrix, as FFmpeg calls it; empty when the stream does not say
+	Transfer   string  `json:"-"` // PQ or HLG (HDR), otherwise empty
 	Audio      string  `json:"audio"`
 	Preview    string  `json:"preview,omitempty"`
 
@@ -47,6 +49,7 @@ type probeStream struct {
 	Height     int    `json:"height"`
 	PixFmt     string `json:"pix_fmt"`
 	ColorSpace string `json:"color_space"`
+	Transfer   string `json:"color_transfer"`
 	FieldOrder string `json:"field_order"`
 	BFrames    int    `json:"has_b_frames"`
 	FrameRate  string `json:"avg_frame_rate"`
@@ -160,6 +163,7 @@ func describe(streams []probeStream) (Program, bool) {
 			if s.ColorSpace != "unknown" && s.ColorSpace != "reserved" {
 				g.Colour = s.ColorSpace
 			}
+			g.Transfer = map[string]string{"smpte2084": "PQ", "arib-std-b67": "HLG"}[s.Transfer]
 			switch s.FieldOrder {
 			case "tt", "bb", "tb", "bt":
 				g.Interlaced = true
@@ -172,6 +176,28 @@ func describe(streams []probeStream) (Program, bool) {
 		}
 	}
 	return g, g.videoIndex >= 0
+}
+
+// colours are FFmpeg's names for what a picture's numbers mean.
+type colours struct{ primaries, transfer, matrix string }
+
+func (c colours) params() string {
+	return fmt.Sprintf("setparams=range=tv:color_primaries=%s:color_trc=%s:colorspace=%s", c.primaries, c.transfer, c.matrix)
+}
+
+// colours of a picture; HD that does not say its own is taken for BT.709, SD for BT.601.
+func (p Program) colours() colours {
+	switch {
+	case p.Colour == "bt2020nc":
+		return colours{"bt2020", cmp.Or(map[string]string{"PQ": "smpte2084", "HLG": "arib-std-b67"}[p.Transfer], "bt2020-10"), "bt2020nc"}
+	case p.Colour == "bt709" || p.Colour != "bt470bg" && p.Colour != "smpte170m" && p.Height > 576:
+		return colours{"bt709", "bt709", "bt709"}
+	}
+	return colours{"bt470bg", "bt709", "bt470bg"}
+}
+
+func (p Program) rgb() bool {
+	return strings.Contains(p.PixFmt, "bgr") || strings.Contains(p.PixFmt, "gbr")
 }
 
 func parseRate(s string) float64 {

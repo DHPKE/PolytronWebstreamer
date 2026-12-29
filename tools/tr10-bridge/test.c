@@ -24,6 +24,20 @@ int main(void) {
     int64_t tai;
     CHECK(parse_report(b, n, &ssrc, &tai, &rtp) && ssrc == 2345 && tai == 1666377592 * SEC + 777737730 && rtp == 4070650991u);
     CHECK(!parse_report(b, 27, &ssrc, &tai, &rtp));
+    { // a block about protection behind the one about the sound, whole and cut off
+        uint8_t both[64], r[512];
+        memcpy(both, m, 36);
+        for (uint32_t type = 0x0f; type <= 0x12; type++) {
+            put32(both + 36, type << 16 | 1);
+            put32(both + 40, 0);
+            size_t len = build_report(r, 1, 0, 0, 0, 0, both, 44, "abc");
+            const char *p = protection(r, len);
+            CHECK((p != NULL) == (type == 0x10 || type == 0x11));
+            for (size_t cut = 0; cut < len; cut++) CHECK(!protection(r, cut) || cut >= 152);
+            put16(r + 114, 0xffff);
+            CHECK(!protection(r, len));
+        }
+    }
     size_t with = build_report(b, 1, 0, 0, 0, 0, m, 36, "abc");
     CHECK(with == 148 + 16 && b[148] == 0x81 && b[149] == 202 && get16(b + 150) == 3 && b[156] == 1 && b[157] == 3 && b[161] == 0);
 

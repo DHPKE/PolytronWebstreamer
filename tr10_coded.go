@@ -34,7 +34,7 @@ func (m *Manager) detectTR10Coders() {
 	for _, hw := range m.encoders {
 		for _, codec := range []string{"h264", "h265"} {
 			f := tr10Format{1280, 720, 50, 1}
-			args := tr10Encoder(hw, codec, f, 5000)
+			args := tr10Encoder(hw, codec, f, 5000, tr10Look(Program{}))
 			ctx, cancel := context.WithTimeout(m.ctx, 15*time.Second)
 			cmd := exec.CommandContext(ctx, *ffmpegPath, args...)
 			cmd.Stdin = &zeros{left: 10 * f.W * f.H * 3 / 2}
@@ -120,7 +120,7 @@ func tr10MaxKbit(codec string) int {
 // model (HRD) with its timing messages, no B-frames, at most the given bit
 // rate. On average it is a fifth less: a key picture takes longer than its
 // turn to send, and only so the stream catches up again.
-func tr10Encoder(hw, codec string, f tr10Format, kbit int) []string {
+func tr10Encoder(hw, codec string, f tr10Format, kbit int, look colours) []string {
 	fps := float64(f.N) / float64(f.D)
 	k := func(n int) string { return strconv.Itoa(n) + "k" }
 	args := []string{"-v", "error", "-nostdin"}
@@ -155,7 +155,7 @@ func tr10Encoder(hw, codec string, f tr10Format, kbit int) []string {
 	}
 	// Raw pictures do not say their colours. FFmpeg would take them for SD and
 	// calculate all of them anew: wrong colours, for five times the work.
-	filter = "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709," + filter
+	filter = look.params() + "," + filter
 	clock := fmt.Sprintf("hevc_metadata=tick_rate=%d/%d", f.N, f.D)
 	if codec == "h264" {
 		clock = fmt.Sprintf("h264_metadata=tick_rate=%d/%d", 2*f.N, f.D)
@@ -165,7 +165,7 @@ func tr10Encoder(hw, codec string, f tr10Format, kbit int) []string {
 	args = append(args, enc...)
 	return append(args, "-profile:v", profile, "-bf", "0", "-g", strconv.Itoa(int(fps+0.5)),
 		"-b:v", k(kbit*4/5), "-maxrate", k(kbit), "-bufsize", k(kbit/3),
-		"-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv",
+		"-color_primaries", look.primaries, "-color_trc", look.transfer, "-colorspace", look.matrix, "-color_range", "tv",
 		"-fps_mode", "passthrough", "-bsf:v", clock+",dump_extra=freq=keyframe", "-flush_packets", "1", "-f", "flv", "pipe:1")
 }
 

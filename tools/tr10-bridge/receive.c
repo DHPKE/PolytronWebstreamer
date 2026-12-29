@@ -108,6 +108,11 @@ static void *receive_reports(void *arg) {
         uint32_t ssrc, rtp;
         int64_t tai;
         if (n <= 0 || !parse_report(b, (size_t)n, &ssrc, &tai, &rtp)) continue;
+        const char *how = protection(b, (size_t)n);
+        if (how) {
+            complain("this stream is protected with %s, which this server cannot receive", how);
+            _exit(1); // nothing of it may reach the decoder
+        }
         pthread_mutex_lock(&s->m);
         s->map_tai = tai;
         s->map_rtp = rtp;

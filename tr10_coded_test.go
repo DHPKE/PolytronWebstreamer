@@ -67,7 +67,7 @@ func TestTR10Coded(t *testing.T) {
 			t.Error(args)
 		}
 		for _, hw := range []string{"cpu", "vaapi", "nvidia", "intel"} {
-			e := tr10Encoder(hw, codec, f, 12000)
+			e := tr10Encoder(hw, codec, f, 12000, tr10Look(Program{}))
 			if i := slices.Index(e, "-bf"); i < 0 || e[i+1] != "0" || e[len(e)-2] != "flv" {
 				t.Error(e)
 			}

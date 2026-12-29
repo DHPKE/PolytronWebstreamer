@@ -618,6 +618,9 @@ func (s *Server) changeChannel(w http.ResponseWriter, r *http.Request) {
 					n.Pushes[k].ID = randomHex(6)
 				}
 			}
+			if err := n.TR10In.refuseNew(c.Channels[i].TR10In); err != nil {
+				return err
+			}
 			c.Channels[i] = n
 			return checkChannels(c.Channels)
 		}

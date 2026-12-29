@@ -88,6 +88,35 @@ func (t TR10Receive) stream(kind string) (StreamInfo, error) {
 	return s, err
 }
 
+// refused says why a stream cannot be received although it is described well.
+// A saved description may have become such a one, so this is asked where a new
+// one comes in and before receiving, not when the settings are checked.
+func (s StreamInfo) refused() error {
+	switch {
+	case s.HDCP:
+		return errors.New("this stream is protected with HDCP, which this server cannot receive")
+	case s.Privacy:
+		return errors.New("this stream is encrypted (privacy), which this server cannot receive")
+	}
+	return nil
+}
+
+// refuseNew checks the descriptions that differ from the saved ones.
+func (t TR10Input) refuseNew(old TR10Input) error {
+	for _, x := range []struct {
+		kind     string
+		now, was TR10Receive
+	}{{"video", t.Video, old.Video}, {"audio", t.Audio, old.Audio}} {
+		if x.now.SDP == x.was.SDP {
+			continue
+		}
+		if s, err := x.now.stream(x.kind); err == nil && s.refused() != nil {
+			return fmt.Errorf("%s SDP: %v", x.kind, s.refused())
+		}
+	}
+	return nil
+}
+
 const (
 	tr10Scheme = "tr10://"
 	tr10Input  = "@TR10_INPUT@"
@@ -374,7 +403,8 @@ type tr10Facts struct {
 	profileID, tier     int    // H.265
 	levelID             int
 	compat, constraints string
-	kbit                int // on the network
+	kbit                int    // on the network
+	colorimetry, tcs    string // empty: BT.709 and SDR; from the input, not the encoder
 }
 
 func (t *tr10Senders) get(id string) *tr10Sender {
@@ -433,6 +463,7 @@ func (t *tr10Senders) describe(cfg Config, c Channel) (video, audio *StreamInfo)
 		now.SessionVersion = uint64(time.Now().UnixNano())
 		return now
 	}
+	facts.colorimetry, facts.tcs = tr10Colorimetry(*s.input)
 	v, a := tr10Describe(cfg, c, f, facts)
 	s.video, s.audio = keep(s.video, v), keep(s.audio, a)
 	return s.video, s.audio
@@ -532,7 +563,7 @@ func tr10Describe(cfg Config, c Channel, f tr10Format, x tr10Facts) (video, audi
 		s.Kind, s.Codec, s.Group, s.Port, s.Payload = "video", o.Video, g.String(), port, videoPayload
 		s.SessionID = uint64(sessionID(c.ID + "/tr10/video"))
 		s.Width, s.Height, s.RateN, s.RateD = f.W, f.H, f.N, f.D
-		s.Sampling, s.Depth, s.Colorimetry, s.TCS, s.Range = "YCbCr-4:2:2", 10, "BT709", "SDR", "NARROW"
+		s.Sampling, s.Depth, s.Colorimetry, s.TCS, s.Range = "YCbCr-4:2:2", 10, cmp.Or(x.colorimetry, "BT709"), cmp.Or(x.tcs, "SDR"), "NARROW"
 		s.BitrateKbit = x.kbit
 		if o.Video == "jxs" {
 			s.Profile, s.Level, s.Sublevel = jxsProfiles[x.ppih], jxsLevels[x.plev>>8], jxsSublevels[x.plev&0xff]
@@ -589,6 +620,19 @@ func tr10Direct(c Channel) bool {
 	return false
 }
 
+// tr10Colorimetry names the colours a channel is sent with: BT.2020 and HDR
+// stay what they are, everything else becomes BT.709. The finished stream
+// (live/<id>) keeps them too.
+func tr10Colorimetry(p Program) (colorimetry, tcs string) {
+	switch {
+	case p.Colour != "bt2020nc":
+		return "BT709", "SDR"
+	case p.Transfer == "":
+		return "BT2020", "SDR"
+	}
+	return "BT2100", p.Transfer
+}
+
 // tr10Picture gives the FFmpeg options before the input, the filter that
 // makes the picture for a sender, and its pixel format: always complete,
 // progressive and at a steady rate from time 0, which is how the helper finds
@@ -605,7 +649,11 @@ func tr10Picture(hw string, info *Program, converted bool, f tr10Format) (before
 		return before, scale + ",hwdownload,format=nv12," + steady + ",format=yuv420p", "yuv420p"
 	}
 	pix, colour := "yuv420p", ""
-	rgb := strings.Contains(info.PixFmt, "bgr") || strings.Contains(info.PixFmt, "gbr")
+	rgb := info.rgb()
+	matrix := "bt709"
+	if info.Colour == "bt2020nc" {
+		matrix = "bt2020"
+	}
 	if !converted {
 		// Keep what a better source has: 10 bit, or all colour lines.
 		switch in := info.PixFmt; {
@@ -633,8 +681,16 @@ func tr10Picture(hw string, info *Program, converted bool, f tr10Format) (before
 	if !converted && (info.Video == "hevc" || info.Height > 1440) {
 		threads = "4"
 	}
-	return []string{"-threads", threads}, filter + fmt.Sprintf("%s,scale=w='min(%d,trunc(%d*dar/2)*2)':h='min(%d,trunc(%d/dar/2)*2)'%s:out_color_matrix=bt709:out_range=tv,"+
-		"pad=%d:%d:-1:-1,setsar=1,format=%s", steady, f.W, f.H, f.H, f.W, colour, f.W, f.H, pix), pix
+	return []string{"-threads", threads}, filter + fmt.Sprintf("%s,scale=w='min(%d,trunc(%d*dar/2)*2)':h='min(%d,trunc(%d/dar/2)*2)'%s:out_color_matrix=%s:out_range=tv,"+
+		"pad=%d:%d:-1:-1,setsar=1,format=%s", steady, f.W, f.H, f.H, f.W, colour, matrix, f.W, f.H, pix), pix
+}
+
+// tr10Look are the colours tr10Picture makes.
+func tr10Look(p Program) colours {
+	if p.Colour != "bt2020nc" {
+		p.Colour = "bt709"
+	}
+	return p.colours()
 }
 
 func (m *Manager) tr10Spec(key string, cfg Config, c Channel, r *running) procSpec {
@@ -686,6 +742,8 @@ func (m *Manager) tr10Spec(key string, cfg Config, c Channel, r *running) procSp
 				}
 				args = append(args, "--video", o.Video, "--size", fmt.Sprintf("%dx%d", format.W, format.H),
 					"--rate", fmt.Sprintf("%d/%d", format.N, format.D), "--bpp", fmt.Sprint(o.bpp()), "--video-group", o.VideoGroup)
+				colorimetry, tcs := tr10Colorimetry(*info)
+				args = append(args, "--colorimetry", colorimetry, "--tcs", tcs)
 				hw := m.pickEncoder(m.store.get().Encoder)
 				encoder := hw
 				if !hwChains[hw+"|h264"] || r.gpu.paused() {
@@ -705,7 +763,7 @@ func (m *Manager) tr10Spec(key string, cfg Config, c Channel, r *running) procSp
 					if most := tr10MaxKbit(o.Video); kbit > most {
 						return "", nil, fmt.Errorf("this format allows at most %d Mbit/s", most/1000)
 					}
-					enc := append([]string{*ffmpegPath}, tr10Encoder(encoder, o.Video, format, kbit)...)
+					enc := append([]string{*ffmpegPath}, tr10Encoder(encoder, o.Video, format, kbit, tr10Look(*info))...)
 					args = append(append(args, "--sampling", "YCbCr-4:2:0", "--kbit", strconv.Itoa(kbit), "--encoder", strconv.Itoa(len(enc))), enc...)
 				}
 				args = append(args, "--in", pix)
@@ -855,6 +913,13 @@ func tr10StreamArgs(s StreamInfo) []string {
 // FFmpeg's names for the colours an SDP names.
 var tr10Colours = map[string]string{"BT601": "bt470bg", "BT709": "bt709", "BT2020": "bt2020nc", "BT2100": "bt2020nc"}
 
+func tr10Transfer(s StreamInfo) string {
+	if s.TCS == "PQ" || s.TCS == "HLG" {
+		return s.TCS
+	}
+	return ""
+}
+
 // tr10ReceiveArgs are the helper's options for what a channel receives.
 func tr10ReceiveArgs(cfg Config, c Channel, sound bool) (v StreamInfo, args []string, err error) {
 	switch {
@@ -865,7 +930,10 @@ func tr10ReceiveArgs(cfg Config, c Channel, sound bool) (v StreamInfo, args []st
 	case c.TR10In.Video.SDP == "" || c.TR10In.Video.Off:
 		return v, nil, errors.New("waiting for a connection: paste the sender's SDP or connect it with an NMOS controller")
 	}
-	if v, err = c.TR10In.Video.stream("video"); err != nil {
+	if v, err = c.TR10In.Video.stream("video"); err == nil {
+		err = v.refused()
+	}
+	if err != nil {
 		return v, nil, err
 	}
 	if v.Codec == "jxs" && !tr10JXS {
@@ -874,6 +942,9 @@ func tr10ReceiveArgs(cfg Config, c Channel, sound bool) (v StreamInfo, args []st
 	args = tr10VideoArgs(cfg, v)
 	if sound && c.TR10In.Audio.SDP != "" && !c.TR10In.Audio.Off {
 		a, err := c.TR10In.Audio.stream("audio")
+		if err == nil {
+			err = a.refused()
+		}
 		if err != nil {
 			return v, nil, err
 		}
@@ -899,6 +970,9 @@ func tr10Receive(ctx context.Context, cfg Config, c Channel) (p Program, args []
 		if v.RateN > 0 {
 			p.FPS = float64(v.RateN) / float64(v.RateD)
 		}
+		if p.Colour == "" { // the stream itself may not say it
+			p.Colour, p.Transfer = tr10Colours[v.Colorimetry], tr10Transfer(v)
+		}
 		tr10Sound(c, &p)
 		return p, args, nil
 	}
@@ -919,7 +993,7 @@ func tr10Receive(ctx context.Context, cfg Config, c Channel) (p Program, args []
 		return p, nil, errors.New(msg)
 	}
 	p = Program{Name: v.Name, Video: "rawvideo", Width: v.Width, Height: v.Height, FPS: float64(v.RateN) / float64(v.RateD),
-		Interlaced: v.Interlaced, PixFmt: "yuv422p10le", Colour: tr10Colours[v.Colorimetry], audioIndex: -1, ndi: true}
+		Interlaced: v.Interlaced, PixFmt: "yuv422p10le", Colour: tr10Colours[v.Colorimetry], Transfer: tr10Transfer(v), audioIndex: -1, ndi: true}
 	if v.Sampling == "RGB" {
 		p.PixFmt = "gbrp"
 	}

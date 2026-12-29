@@ -69,6 +69,7 @@ size_t build_report(uint8_t *b, uint32_t ssrc, int64_t tai, uint32_t rtp, uint32
                     const uint8_t *media, size_t media_len, const char *cname);
 // Reads the sender report at the start of a compound packet.
 bool parse_report(const uint8_t *b, size_t n, uint32_t *ssrc, int64_t *tai, uint32_t *rtp);
+const char *protection(const uint8_t *report, size_t n);
 
 // ---- JPEG XS (jxs.c) ----
 typedef struct jxs_encoder jxs_encoder;
