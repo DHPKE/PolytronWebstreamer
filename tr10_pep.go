@@ -11,6 +11,7 @@ package main
 // A stream meant to be encrypted is never sent in clear, whatever is missing.
 
 import (
+	"bytes"
 	"cmp"
 	"crypto/aes"
 	"crypto/cipher"
@@ -64,7 +65,7 @@ var tr10PEP bool
 // Therefore each start of the server has a range of the counter of its own:
 // Run is written to the disk before anything is encrypted.
 type pepMemory struct {
-	Machine   string // a copy on another machine must not count in the same range
+	Machine   string // a copy on another machine must not count in the same range; empty: not known
 	Generator string
 	Run       uint64
 	Streams   map[string]*pepSender // by channel and kind
@@ -78,12 +79,18 @@ const (
 	pepRuns  = 2000
 )
 
+var machineID = "/etc/machine-id"
+
 var pepKept = newPEPMemory("")
 
 func newPEPMemory(path string) *pepMemory {
-	id, _ := os.ReadFile("/etc/machine-id")
+	id, _ := os.ReadFile(machineID)
 	sum := sha256.Sum256(append([]byte("tr10|"), id...))
-	return &pepMemory{Machine: hex.EncodeToString(sum[:8]), Generator: randomHex(16), Streams: map[string]*pepSender{}, path: path}
+	m := ""
+	if len(bytes.TrimSpace(id)) >= 16 {
+		m = hex.EncodeToString(sum[:8])
+	}
+	return &pepMemory{Machine: m, Generator: randomHex(16), Streams: map[string]*pepSender{}, path: path}
 }
 
 // loadPEPMemory begins a new run.
@@ -94,7 +101,7 @@ func loadPEPMemory(path string) *pepMemory {
 		return fresh // written with the first stream
 	}
 	old := &pepMemory{path: path}
-	if json.Unmarshal(b, old) != nil || old.Machine != fresh.Machine || !hexOf(old.Generator, 16) || old.Run >= pepRuns {
+	if json.Unmarshal(b, old) != nil || old.Machine != fresh.Machine || old.Machine == "" || !hexOf(old.Generator, 16) || old.Run >= pepRuns {
 		return fresh
 	}
 	for _, s := range old.Streams {
@@ -167,7 +174,7 @@ func (p Privacy) key(secret string) (string, error) {
 	psk, err := hex.DecodeString(secret)
 	rest, err2 := hex.DecodeString("ab" + p.KeyGenerator + p.KeyVersion)
 	if err != nil || err2 != nil || len(psk) != 16 || len(rest) != 21 || len(p.IV) != 16 {
-		return "", errors.New("the encryption of this stream is not described completely")
+		return "", errPrivacy
 	}
 	return hex.EncodeToString(cmacAES(psk, rest)), nil
 }
@@ -251,7 +258,7 @@ func checkKeys(cfg *Config) error {
 		if id := c.TR10.KeyID; id != "" && cfg.TR10.secret(id) == "" {
 			return fmt.Errorf("%s: its TR-10 output needs the key %s", c.Name, id)
 		}
-		if !c.TR10In.Encrypted {
+		if !c.TR10In.Encrypted || c.URL != tr10Scheme { // another input keeps what was set for TR-10
 			continue
 		}
 		if len(cfg.TR10.Keys) == 0 {
@@ -284,6 +291,8 @@ func (s StreamInfo) refused(encrypted bool, keys []string) error {
 	case p.Protocol != pepProtocol || p.Mode != pepMode:
 		return fmt.Errorf("this stream is encrypted in a way this server does not know (%s, %s); it knows %s with %s",
 			cmp.Or(p.Protocol, "no protocol"), cmp.Or(p.Mode, "no mode"), pepProtocol, pepMode)
+	case p.IV == "" || p.KeyVersion == "" || strings.Trim(p.KeyGenerator, "0") == "": // zeros stand for none in NMOS
+		return errPrivacy
 	case p.Full == 0 || p.Short == 0:
 		return errors.New("the description of this encrypted stream does not say where its counters are (extmap)")
 	case !slices.Contains(keys, p.KeyID):
@@ -418,6 +427,8 @@ func receiveKey(cfg Config, s StreamInfo) ([]string, error) {
 	return []string{"--" + s.Kind + "-key", path}, err
 }
 
+var errPrivacy = errors.New("the encryption of this stream is not described completely")
+
 var errPEP = errors.New("the tr10-bridge helper was built without encryption, see the README")
 
 // keyMark changes when the value of a key does that a channel uses. It tells nothing about it.
@@ -447,20 +458,37 @@ type pepSender struct {
 	IV      string
 	Version uint32
 	Born    uint64 // the run of the server in which this version began: its counter starts at 0
-	changes int    // of what the description says, for the reports
+	Changes int    // of what the description says, for the reports
 	file    string // of the helper, new in each run
 	written bool
+}
+
+// current gives the settings as they are now. The caller may have read them
+// long ago, and an old state must not count as a change. t.mu is held.
+func (t *tr10Senders) current(cfg Config, c Channel) (Config, Channel) {
+	if t.now == nil {
+		return cfg, c
+	}
+	cfg = t.now()
+	if i := slices.IndexFunc(cfg.Channels, func(o Channel) bool { return o.ID == c.ID }); i >= 0 {
+		o := cfg.Channels[i].TR10
+		c.TR10.KeyID, c.TR10.VideoOff, c.TR10.AudioOff = o.KeyID, o.VideoOff, o.AudioOff
+	}
+	return cfg, c
 }
 
 // privacy says how a stream is encrypted. A new version of the key is taken
 // when a controller switches the stream on again and when it gets another
 // key; until then the counter goes on, also in a new process. t.mu is held.
 func (t *tr10Senders) privacy(cfg Config, c Channel, kind string) (Privacy, *pepSender) {
+	if cfg, c = t.current(cfg, c); c.TR10.KeyID == "" { // just switched off
+		return Privacy{}, nil
+	}
 	id := c.ID + "/" + kind
 	p := pepKept.Streams[id]
 	if p == nil {
 		// Counting up from a random start: no version comes twice.
-		p = &pepSender{IV: randomHex(8), Version: binary.BigEndian.Uint32(randomBytes(4)), changes: -1}
+		p = &pepSender{Version: binary.BigEndian.Uint32(randomBytes(4)), Changes: -1}
 		pepKept.Streams[id] = p
 	}
 	was := *p
@@ -477,14 +505,15 @@ func (t *tr10Senders) privacy(cfg Config, c Channel, kind string) (Privacy, *pep
 		p.Of, p.file, p.written = of, "", false
 		p.Version++
 		p.Born = pepKept.Run
-		p.changes++
+		p.Changes++
+		p.IV = randomHex(8) // also when this cannot be saved, nothing is used twice
 	}
 	if p.On = on; p.file == "" {
 		p.file = "out-" + randomHex(8)
 	}
 	if was.Of != p.Of || was.On != p.On || was.Version != p.Version {
 		for id := range pepKept.Streams {
-			if !slices.ContainsFunc(cfg.Channels, func(o Channel) bool { return o.ID == c.ID || strings.HasPrefix(id, o.ID+"/") }) {
+			if !slices.ContainsFunc(cfg.Channels, func(o Channel) bool { return strings.HasPrefix(id, o.ID+"/") }) && !strings.HasPrefix(id, c.ID+"/") {
 				delete(pepKept.Streams, id)
 			}
 		}
@@ -516,6 +545,10 @@ func (t *tr10Senders) sendKeys(cfg Config, c Channel, kinds ...string) ([]string
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	asked := c.TR10.KeyID
+	if cfg, c = t.current(cfg, c); c.TR10.KeyID != asked {
+		return nil, errors.New("the key of this output has just been changed")
+	}
 	var args []string
 	for _, kind := range kinds {
 		p, s := t.privacy(cfg, c, kind)
@@ -527,7 +560,7 @@ func (t *tr10Senders) sendKeys(cfg Config, c Channel, kinds ...string) ([]string
 		if err != nil {
 			return nil, err
 		}
-		path, err := writeKey(s.file, key, p, s.changes, (pepKept.Run-s.Born)<<pepRange)
+		path, err := writeKey(s.file, key, p, s.Changes, (pepKept.Run-s.Born)<<pepRange)
 		if err != nil {
 			return nil, err
 		}

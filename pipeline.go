@@ -165,7 +165,9 @@ func (r *running) hasAudio() bool {
 }
 
 func newManager(ctx context.Context, s *Store, e *Engine, dir string) *Manager {
-	return &Manager{ctx: ctx, store: s, engine: e, dir: dir, channels: map[string]*running{}}
+	m := &Manager{ctx: ctx, store: s, engine: e, dir: dir, channels: map[string]*running{}}
+	m.tr10.now = s.get
+	return m
 }
 
 func (m *Manager) previewFile(id string) string { return filepath.Join(m.dir, id+".jpg") }

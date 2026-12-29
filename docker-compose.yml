@@ -6,6 +6,9 @@ services:
     network_mode: host
     volumes:
       - ./data:/data
+      # For encrypted TR-10 streams, if the host has this file (Debian, Ubuntu
+      # and most others do): receivers then go on by themselves after a restart.
+      # - /etc/machine-id:/etc/machine-id:ro
     # The still pictures, written every 2 seconds, stay in memory.
     environment:
       RUNTIME_DIRECTORY: /run/streamserver

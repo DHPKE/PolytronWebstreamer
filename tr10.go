@@ -384,6 +384,7 @@ func tr10IP(cfg Config) string { return originIP(cfg.MulticastIP, net.IPv4(239, 
 type tr10Senders struct {
 	mu   sync.Mutex
 	list map[string]*tr10Sender
+	now  func() Config // the settings as they are; nil in tests
 }
 
 type tr10Sender struct {

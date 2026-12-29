@@ -37,6 +37,8 @@ static void test_pep(void) {
     pep_unseal(rx, first, 12, first + 32, 20, 0);
     n = pep_seal(tx, true, head, 12, data, 20, 0, out);
     CHECK(pep_unseal(rx, out, 12, out + 32, 20, 0) && !memcmp(out + 32, data, 20));
+    // A sign of life without content is no loss.
+    CHECK(pep_unseal(rx, out, 12, out + 32, 0, 0) && pep_unseal(rx, out, 12, out + 32, 4, 4));
     // The payload header stays as it is, in the head or at the beginning of the data.
     for (size_t in_head = 0; in_head < 8; in_head++)
         for (size_t clear = 0; clear < 8; clear++) {

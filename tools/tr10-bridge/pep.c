@@ -158,7 +158,8 @@ bool pep_unseal(pep_t *p, const uint8_t *packet, int ext, uint8_t *payload, size
     uint64_t ctr;
     if (!ext || get16(packet + ext) != 0xbede || !counter(p, packet + ext + 4, 4 * (size_t)get16(packet + ext + 2), &ctr)) return false;
     p->last = ctr; // any value will do: refusing smaller ones would let one damaged packet stop the stream for good
-    if (clear >= len || !start(p, ctr)) return false;
+    if (clear >= len) return true; // nothing in it is encrypted
+    if (!start(p, ctr)) return false;
     return cipher(p, payload + clear, payload + clear, len - clear);
 }
 

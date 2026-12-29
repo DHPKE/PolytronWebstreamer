@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -118,6 +119,10 @@ func TestKeySettings(t *testing.T) {
 		t.Error("a key in use was removed")
 	}
 	cfg.Channels[0].TR10.KeyID, cfg.Channels[0].TR10In.Encrypted = "", true
+	if err := checkKeys(&cfg); err != nil {
+		t.Error("settings of an input that is not used:", err)
+	}
+	cfg.Channels[0].URL = tr10Scheme
 	if checkKeys(&cfg) == nil {
 		t.Error("an input for encrypted streams without a key")
 	}
@@ -208,6 +213,9 @@ func TestEncryptionSurvivesRestart(t *testing.T) {
 	cfg, dir := m.store.get(), t.TempDir()
 	c := cfg.Channels[0]
 	t.Setenv("RUNTIME_DIRECTORY", "")
+	defer func(old string) { machineID = old }(machineID)
+	machineID = filepath.Join(t.TempDir(), "machine-id")
+	os.WriteFile(machineID, []byte("0123456789abcdef0123456789abcdef\n"), 0o600)
 	file := filepath.Join(dir, "tr10-streams.json")
 	start := func() (Privacy, string) { // a new server
 		t.Helper()
@@ -257,6 +265,16 @@ func TestEncryptionSurvivesRestart(t *testing.T) {
 			t.Error(name, p, at)
 		}
 	}
+	// A machine without an ID cannot tell a copy from its own.
+	os.Rename(machineID, machineID+"-")
+	os.WriteFile(file, good, 0o600)
+	for range 2 {
+		before := pepKept.Generator
+		if p, _ := start(); p.KeyGenerator == before {
+			t.Error("the keys of a machine that is not known are kept")
+		}
+	}
+	os.Rename(machineID+"-", machineID)
 	// The run cannot be written down.
 	os.WriteFile(file, good, 0o600)
 	before := string(good)
@@ -264,6 +282,69 @@ func TestEncryptionSurvivesRestart(t *testing.T) {
 	os.WriteFile(file+".tmp/x", nil, 0o600)
 	if p, at := start(); strings.Contains(before, p.KeyGenerator) || at != "0000000000000000" {
 		t.Error(p, at)
+	}
+}
+
+// A new version that cannot be saved comes again after a restart. It must not mean the same key stream.
+func TestEncryptionNotSaved(t *testing.T) {
+	_, m := testPEP(t)
+	cfg, dir := m.store.get(), t.TempDir()
+	c := cfg.Channels[0]
+	t.Setenv("RUNTIME_DIRECTORY", "")
+	defer func(old string) { machineID = old }(machineID)
+	machineID = filepath.Join(t.TempDir(), "machine-id")
+	os.WriteFile(machineID, []byte("0123456789abcdef0123456789abcdef\n"), 0o600)
+	seen := map[Privacy]bool{}
+	next := func(s *tr10Senders) Privacy { // off and on
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		c.TR10.VideoOff = true
+		s.privacy(cfg, c, "video")
+		c.TR10.VideoOff = false
+		p, _ := s.privacy(cfg, c, "video")
+		return p
+	}
+	setupKeyDir(dir)
+	next(&tr10Senders{})
+	tmp := filepath.Join(dir, "tr10-streams.json.tmp")
+	for range 3 {
+		os.Mkdir(tmp, 0o700)
+		os.WriteFile(filepath.Join(tmp, "x"), nil, 0o600)
+		p := next(&tr10Senders{})
+		if seen[p] {
+			t.Error("the same key, start value and counter twice:", p)
+		}
+		seen[p] = true
+		os.RemoveAll(tmp)
+		if err := setupKeyDir(dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Somebody who read the settings before a change must not undo it.
+func TestEncryptionOldSettings(t *testing.T) {
+	_, m := testPEP(t)
+	m.tr10.now = m.store.get
+	old := m.store.get()
+	old.Channels[0].TR10.VideoOff = true
+	was, _ := m.tr10.describe(m.store.get(), m.store.get().Channels[0])
+	version := was.Privacy.KeyVersion
+	m.tr10.sendMark(old, old.Channels[0])
+	if now, _ := m.tr10.describe(m.store.get(), m.store.get().Channels[0]); now.Privacy.KeyVersion != version {
+		t.Error("an old state of the settings gave the stream a new key")
+	}
+	old = m.store.get()
+	m.store.update(func(c *Config) error { c.Channels[0].TR10.KeyID = ""; return nil })
+	if args, err := m.tr10.sendKeys(old, old.Channels[0], "video"); err == nil {
+		t.Error(args)
+	}
+	// Channels that are gone are forgotten, those that are there not.
+	pepKept.Streams["gone/video"] = &pepSender{}
+	m.store.update(func(c *Config) error { c.Channels[0].TR10.KeyID = "ffffffffffffffff"; return nil })
+	m.tr10.sendMark(m.store.get(), m.store.get().Channels[0])
+	if pepKept.Streams["gone/video"] != nil || pepKept.Streams["cam/video"] == nil || pepKept.Streams["cam/audio"] == nil {
+		t.Error(pepKept.Streams)
 	}
 }
 
@@ -348,6 +429,23 @@ func TestEncryptedNMOS(t *testing.T) {
 	if code, _ := connect(sdp, obj{"ext_privacy_key_id": "1234123412341234"}); code != 400 {
 		t.Error("a key that is not there:", code)
 	}
+
+	incomplete := regexp.MustCompile(` iv=\w+;`).ReplaceAllString(sdp, "")
+	if code, _ := connect(incomplete, nil); code != 400 {
+		t.Error("a description without a start value:", code)
+	}
+	// Its key was removed while it was off: switching on says so, and does not take another key.
+	if code, b := connect(sdp, nil); code != 200 {
+		t.Fatal(code, b)
+	}
+	ask(t, n, "PATCH", recv+"/staged", off)
+	m.store.update(func(c *Config) error { c.TR10.Keys = c.TR10.Keys[1:]; return nil })
+	n.refresh()
+	if code, b := ask(t, n, "PATCH", recv+"/staged", on); code != 400 || !strings.Contains(b, testKeyID) {
+		t.Error(code, b)
+	}
+	m.store.update(func(c *Config) error { c.TR10.Keys = []TR10Key{{testKeyID, testSecret}}; return nil })
+	n.refresh()
 
 	// The receiver of a channel without encryption, and the abilities of both.
 	caps := func() string {

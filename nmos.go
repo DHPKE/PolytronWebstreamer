@@ -239,8 +239,8 @@ func (n *NMOS) followReceiver(r NMOSReceiver) {
 	}
 	if r.Keys != nil {
 		used := Privacy{KeyID: r.Keys[0]}
-		if r.Info != nil && r.Info.Encrypted && r.refuses(*r.Info) == nil {
-			used = r.Info.Privacy
+		if r.Info != nil && r.Info.Encrypted {
+			used = r.Info.Privacy // also of one that is refused now, so that switching on says why
 		}
 		maps.Copy(p, pepParams(used))
 	}
@@ -279,7 +279,7 @@ func (n *NMOS) follow(id, kind string, on bool, params obj, sdp *string, peer st
 	}
 	changed := e.active.Params != nil && takePrivacy(e.active.Params, c.Params)
 	e.seen, e.active = string(text), c
-	if changed && e.staged.Params != nil {
+	if changed && e.staged.Params != nil && (kind == "sender" || e.timer == nil) { // a planned activation brings its own
 		takePrivacy(e.staged.Params, c.Params)
 	}
 	n.delay(id, e)
