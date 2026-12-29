@@ -33,6 +33,8 @@ struct stream {
     uint16_t next;
     int ahead; // packets waiting
     int strange; // packets in a row far outside the window
+    pep_t *pep; // NULL: not encrypted
+    const char *codec;
     void (*take)(const uint8_t *payload, int len, uint32_t rtp, bool marker);
     void (*lost)(void);
 };
@@ -108,7 +110,7 @@ static void *receive_reports(void *arg) {
         uint32_t ssrc, rtp;
         int64_t tai;
         if (n <= 0 || !parse_report(b, (size_t)n, &ssrc, &tai, &rtp)) continue;
-        const char *how = protection(b, (size_t)n);
+        const char *how = protection(b, (size_t)n, s->pep != NULL);
         if (how) {
             complain("this stream is protected with %s, which this server cannot receive", how);
             _exit(1); // nothing of it may reach the decoder
@@ -126,10 +128,18 @@ static void *receive_reports(void *arg) {
 // ---- order ----
 
 static void give(stream_t *s, slot_t *q) {
-    const uint8_t *b = q->b;
-    int at = 12 + 4 * (b[0] & 15), end = q->len;
-    if (b[0] & 0x10 && at + 4 <= end) at += 4 + 4 * (int)get16(b + at + 2);
+    uint8_t *b = q->b;
+    int at = 12 + 4 * (b[0] & 15), end = q->len, ext = 0;
+    if (b[0] & 0x10 && at + 4 <= end) {
+        ext = at;
+        at += 4 + 4 * (int)get16(b + at + 2);
+    }
     if (b[0] & 0x20 && end > 0) end -= b[end - 1];
+    if (s->pep && at <= end && !pep_unseal(s->pep, b, ext, b + at, (size_t)(end - at), pep_clear(s->codec, b + at, (size_t)(end - at)))) {
+        atomic_fetch_add(&rx.lost, 1);
+        s->lost();
+        end = -1; // never as it came
+    }
     if (at <= end) s->take(b + at, end - at, get32(b + 4), b[1] & 0x80);
     q->len = 0;
     s->ahead--;
@@ -152,6 +162,7 @@ static void sort_in(stream_t *s, const uint8_t *b, int len) {
             if (d >= SLOTS) atomic_fetch_add(&rx.lost, d);
             s->ahead = 0;
             s->next = seq;
+            pep_gap(s->pep);
             s->lost();
         }
     }
@@ -655,13 +666,14 @@ static bool open_streams(const net_t *n, video_t *v, audio_t *a) {
         for (int i = 0; i < rx.pictures; i++)
             if (!(rx.pic[i].data = malloc(rx.cap + 64))) return false;
         rx.vs = (stream_t){.video = true, .pt = v->pt, .clock = VIDEO_CLOCK, .patience = 64,
-                           .take = rx.coded ? take_coded : rx.raw ? take_raw : take_jxs, .lost = video_lost};
+                           .take = rx.coded ? take_coded : rx.raw ? take_raw : take_jxs, .lost = video_lost,
+                           .pep = v->pep, .codec = rx.v.codec};
     }
     if (a) {
         rx.has_audio = true;
         rx.a = *a;
         if (!(rx.sound = calloc(SOUNDS, sizeof *rx.sound))) return false;
-        rx.as = (stream_t){.pt = a->pt, .clock = AUDIO_CLOCK, .patience = 8, .take = take_audio, .lost = audio_lost};
+        rx.as = (stream_t){.pt = a->pt, .clock = AUDIO_CLOCK, .patience = 8, .take = take_audio, .lost = audio_lost, .pep = a->pep, .codec = ""};
     }
     return (!v || open_stream(&rx.vs, &v->to, v->source)) && (!a || open_stream(&rx.as, &a->to, a->source));
 }
@@ -702,13 +714,18 @@ static uint8_t *first_picture(double seconds) {
     return NULL;
 }
 
+static void no_signal(void) {
+    bool sealed = rx.vs.pep && atomic_load(&rx.received) > 0;
+    complain(sealed ? "the pictures arrive but cannot be decrypted, the key may be another one" : "no signal");
+}
+
 int run_probe(const net_t *n, video_t *v, audio_t *a) {
     if (!open_streams(n, v, a)) return 1;
     bool picture = v && (rx.coded ? first_unit(7) != NULL : first_picture(5) != NULL); // a start every 5 seconds
     double end = now() + (picture ? 1 : 3);
     while (a && atomic_load(&rx.last_audio) == 0 && now() < end) usleep(50000);
     bool sound = atomic_load(&rx.last_audio) != 0;
-    if (!picture && !sound) { complain("no signal"); return 1; }
+    if (!picture && (v || !sound)) { no_signal(); return 1; } // with a wrong key the sound arrives as noise
     emit("{\"video\":%s,\"audio\":%s}", picture ? "true" : "false", sound ? "true" : "false");
     return 0;
 }
@@ -718,7 +735,7 @@ int run_receive(const net_t *n, video_t *v, audio_t *a, const uint8_t *params, s
     rx.params_len = params_len;
     if (!open_streams(n, v, a)) return 1;
     void *first = NULL;
-    if (v && !(first = is_coded(v) ? (void *)first_unit(15) : first_picture(15))) { complain("no signal"); return 1; }
+    if (v && !(first = is_coded(v) ? (void *)first_unit(15) : first_picture(15))) { no_signal(); return 1; }
     for (double end = now() + 15; !v && atomic_load(&rx.last_audio) == 0; usleep(20000))
         if (now() > end) { complain("no signal"); return 1; }
 

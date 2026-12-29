@@ -220,11 +220,11 @@ func TestProtectedStreams(t *testing.T) {
 	locked := map[string]string{"media level": good + hkep, "session level": strings.Replace(good, "m=video", hkep+"m=video", 1),
 		"empty": good + "a=hkep:\r\n", "bare": good + "a=hkep\r\n", "privacy": good + "a=privacy:protocol=RTP\r\n", "empty privacy": good + "a=privacy:\r\n"}
 	for name, text := range locked {
-		if s, err := tr10Stream(text, "video"); err != nil || s.refused() == nil {
-			t.Errorf("%s: %v %v", name, err, s.refused())
+		if s, err := tr10Stream(text, "video"); err != nil || s.refused(false, nil) == nil {
+			t.Errorf("%s: %v %v", name, err, s)
 		}
 	}
-	if s, err := tr10Stream(good+"a=privacyx:1\r\na=x-hkep:1\r\n", "video"); err != nil || s.refused() != nil {
+	if s, err := tr10Stream(good+"a=privacyx:1\r\na=x-hkep:1\r\n", "video"); err != nil || s.refused(false, nil) != nil {
 		t.Error("a stream without protection was refused", err)
 	}
 

@@ -36,7 +36,7 @@ available() { apt-cache policy "$1" | grep -q 'Candidate: [0-9]'; }
 step "Packages"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-packages="ca-certificates curl ffmpeg golang-go git make gcc g++ cmake nasm linuxptp"
+packages="ca-certificates curl ffmpeg golang-go git make gcc g++ cmake nasm libssl-dev linuxptp"
 case "$(cat /sys/class/drm/renderD128/device/vendor 2>/dev/null || true)" in
 0x8086)
 	# Many Intel chips can only encode with the driver from Debian's "non-free" section.

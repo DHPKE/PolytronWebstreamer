@@ -16,6 +16,8 @@
 #define VIDEO_CLOCK 90000
 #define AUDIO_CLOCK 48000
 
+typedef struct pep pep_t;
+
 typedef struct {
     char codec[8];   // jxs, raw, h264, h265
     char input[12];  // what FFmpeg delivers: yuv420p, yuv422p, yuv422p10le, gbrp; for a receiver of H.264 and H.265 unused
@@ -27,6 +29,7 @@ typedef struct {
     int depth, pt;
     struct sockaddr_in to;
     struct in_addr source; // of a received stream, 0 = any
+    pep_t *pep;      // NULL: not encrypted
 } video_t;
 
 typedef struct {
@@ -34,6 +37,7 @@ typedef struct {
     char order[64]; // SMPTE2110.(ST)
     struct sockaddr_in to;
     struct in_addr source;
+    pep_t *pep;
 } audio_t;
 
 typedef struct {
@@ -69,7 +73,19 @@ size_t build_report(uint8_t *b, uint32_t ssrc, int64_t tai, uint32_t rtp, uint32
                     const uint8_t *media, size_t media_len, const char *cname);
 // Reads the sender report at the start of a compound packet.
 bool parse_report(const uint8_t *b, size_t n, uint32_t *ssrc, int64_t *tai, uint32_t *rtp);
-const char *protection(const uint8_t *report, size_t n);
+const char *protection(const uint8_t *report, size_t n, bool privacy);
+
+// ---- encryption (pep.c) ----
+#define PEP_HEADER 20 // the most it adds to a packet
+bool pep_available(void);
+pep_t *pep_open(const char *path, bool sender); // NULL and a message when the key file cannot be used
+size_t pep_clear(const char *codec, const uint8_t *payload, size_t len); // of a payload, how much stays readable
+// Puts a packet (RTP header, payload header, data) together, encrypted. Returns its size, 0: it must not be sent.
+size_t pep_seal(pep_t *p, bool full, const uint8_t *head, size_t head_len, const uint8_t *data, size_t len, size_t clear, uint8_t *out);
+// Decrypts a payload in place. ext: where the header extension starts, 0: there is none. False: leave the packet out.
+bool pep_unseal(pep_t *p, const uint8_t *packet, int ext, uint8_t *payload, size_t len, size_t clear);
+void pep_gap(pep_t *p); // many packets are missing: wait for a full counter
+size_t pep_block(uint8_t *b, const pep_t *p); // the block for the reports, nothing without encryption
 
 // ---- JPEG XS (jxs.c) ----
 typedef struct jxs_encoder jxs_encoder;
@@ -111,6 +127,7 @@ typedef struct {
     bool open;     // in the middle of a NAL unit
     bool sps, key; // what it contains
 } joined_t;
+extern size_t coded_room; // payload of a packet
 bool is_coded(const video_t *v);
 int cut_coded(const video_t *v, const uint8_t *unit, size_t len, packet_t *p, int max);
 bool coded_look(const video_t *v, const uint8_t *unit, size_t len, coded_info *c);

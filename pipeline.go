@@ -297,7 +297,7 @@ func (m *Manager) applyChannel(cfg Config, c Channel) {
 		key += "|" + cfg.NDIDiscovery // the receiver finds its source through the Discovery Server
 	}
 	if c.URL == tr10Scheme {
-		key += fmt.Sprintf("|%v|%+v|%s", cfg.TR10.Enabled, c.TR10In, tr10IP(cfg))
+		key += fmt.Sprintf("|%v|%+v|%s", cfg.TR10.Enabled, c.TR10In, tr10IP(cfg)) + inputKeys(cfg, c)
 	}
 	if r.ingest == nil || r.ingest.key != key {
 		if r.ingest != nil {

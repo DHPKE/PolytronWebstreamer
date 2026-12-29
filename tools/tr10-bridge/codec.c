@@ -9,7 +9,7 @@
 #include <string.h>
 
 // Payload of a packet: with RTP and UDP headers at most 1,460 bytes (ST 2110-10).
-#define ROOM 1440
+size_t coded_room = 1440;
 
 bool is_coded(const video_t *v) { return v->codec[0] == 'h'; }
 static bool is_265(const video_t *v) { return strcmp(v->codec, "h265") == 0; }
@@ -37,14 +37,14 @@ int cut_coded(const video_t *v, const uint8_t *unit, size_t len, packet_t *p, in
     while (next_nal(unit, len, &at, &nal, &n)) {
         if (n <= head) continue;
         uint32_t from = (uint32_t)(nal - unit);
-        if (n <= ROOM) {
+        if (n <= coded_room) {
             if (count == max) return 0;
             p[count].head_len = 12;
             p[count].at = from;
             p[count++].len = (uint16_t)n;
             continue;
         }
-        size_t room = ROOM - head - 1;
+        size_t room = coded_room - head - 1;
         for (size_t done = head; done < n;) { // fragments (FU-A, FU)
             if (count == max) return 0;
             packet_t *q = &p[count++];

@@ -265,6 +265,8 @@ func tr10CodedProgram(ctx context.Context, args []string) (Program, error) {
 		msg := strings.TrimPrefix(tail.last(), "tr10-bridge: ")
 		if msg == "" || strings.Contains(msg, "no signal") {
 			msg = "no signal"
+		} else if slices.Contains(args, "--video-key") && !strings.HasPrefix(tail.last(), "tr10-bridge: ") {
+			msg = "the pictures arrive but cannot be decrypted, the key may be another one"
 		}
 		return p, errors.New(msg)
 	}

@@ -216,6 +216,10 @@
       <p class="hint" id="nmos-state"></p>
       <label>PTP domain <input name="tr10PTP" inputmode="numeric" placeholder="127" autocomplete="off"></label>
       <p class="hint">When the network has a PTP clock in this domain, the streams follow it. AES67 devices often use domain 0. <span id="ptp-state"></span></p>
+      <h4>Keys for encrypted streams</h4>
+      <p class="hint" id="tr10-keys-hint">Both devices need the same key with the same ID (Privacy Encryption Protocol, VSF TR-10-13, 128 bits). A channel is encrypted once a key is chosen for it.</p>
+      <div id="tr10-keys" class="stack"></div>
+      <div><button type="button" id="tr10-key-new">New key</button> <button type="button" id="tr10-key-add">Enter a key</button></div>
     </div>
     <h3>NDI</h3>
     <p class="hint" id="ndi-settings-state"></p>
@@ -253,6 +257,8 @@
       <div class="row"><label class="grow">Senders on the network <select id="tr10-found"><option value="">Search first, or paste the SDP below</option></select></label><button type="button" id="tr10-search">Search</button></div>
       <label>Description of the picture (SDP) <textarea name="trVideoSDP" rows="4" spellcheck="false" class="mono"></textarea></label>
       <label>Description of the sound (SDP), empty: no sound <textarea name="trAudioSDP" rows="3" spellcheck="false" class="mono"></textarea></label>
+      <label class="switch" id="tr10-in-encrypted"><input type="checkbox" name="trEncrypted"> Receive encrypted streams</label>
+      <p class="hint" id="tr10-in-encrypted-hint">This channel then takes only encrypted streams, decrypted with the keys in the settings. Its other outputs, the website included, show the content without that protection.</p>
     </div>
     <p class="hint" id="in-hint"></p>
     <h3>Multicast output</h3>
@@ -286,6 +292,7 @@
         <label>Multicast address <input name="traHost" placeholder="Automatic" autocomplete="off" spellcheck="false"></label>
         <label>Port <input name="traPort" inputmode="numeric" placeholder="5004" autocomplete="off"></label>
       </div>
+      <label id="tr10-key">Encryption <select name="trKey"></select></label>
       <p class="hint" id="tr10-need"></p>
     </div>
     <h3>Send to another server</h3>

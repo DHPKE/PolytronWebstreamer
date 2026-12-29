@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net"
 	"net/http"
@@ -333,14 +334,21 @@ const multicastRegex = `^2(2[4-9]|3[0-9])\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$`
 // limits are the IS-05 constraints: what the parameters can be set to.
 func (n *NMOS) limits(id string, e *endpoint) obj {
 	if e.kind == "sender" {
-		return obj{"source_ip": obj{"enum": []string{n.cfg.IP}}, "destination_ip": obj{"pattern": multicastRegex},
+		l := obj{"source_ip": obj{"enum": []string{n.cfg.IP}}, "destination_ip": obj{"pattern": multicastRegex},
 			"source_port": obj{"enum": []int{tr10SourcePort}}, "destination_port": obj{"minimum": 1024, "maximum": 65534}, "rtp_enabled": obj{}}
+		if i := n.senders[id].Info; i.Encrypted {
+			maps.Copy(l, pepLimits(i.Privacy, nil))
+		}
+		return l
 	}
 	l := obj{"source_ip": obj{}, "multicast_ip": obj{}, "interface_ip": obj{"enum": []string{n.cfg.IP}},
 		"destination_port": obj{"minimum": 1024, "maximum": 65534}, "rtp_enabled": obj{}, "ext_link_offset_delay": obj{}}
 	if n.receiving(id, e) {
 		d := linkOffset(n.receivers[id])
 		l["ext_link_offset_delay"] = obj{"minimum": d, "maximum": d}
+	}
+	if r := n.receivers[id]; r.Keys != nil {
+		maps.Copy(l, pepLimits(Privacy{}, r.Keys))
 	}
 	return l
 }
@@ -360,6 +368,14 @@ func (n *NMOS) checkParam(id string, e *endpoint, name string, v any) error {
 		return nil
 	}
 	ok := false
+	if strings.HasPrefix(name, pepParam) {
+		if s := n.senders[id].Info; e.kind == "sender" {
+			ok = s.Encrypted && checkPrivacy(name, v, s.Privacy, nil)
+		} else {
+			r := n.receivers[id]
+			ok = r.Keys != nil && checkPrivacy(name, v, Privacy{}, r.Keys)
+		}
+	}
 	switch e.kind + " " + name {
 	case "sender source_ip", "receiver interface_ip":
 		ok = auto || text == n.cfg.IP
@@ -454,17 +470,20 @@ func (n *NMOS) patch(id string, e *endpoint, body []byte) (int, obj, error) {
 			}
 			s, err := tr10Stream(*f.Data, n.receivers[id].Kind)
 			if err == nil {
-				err = s.refused()
+				err = n.receivers[id].refuses(s)
 			}
 			if err != nil {
 				return bad("%v", err)
 			}
-			if ok, _, what := keeps(s, receiverSets(n.receivers[id].Kind)); !ok {
+			if ok, _, what := keeps(s, receiverSets(n.receivers[id])); !ok {
 				return bad("this stream cannot be received because of its %s", what)
 			}
 			next.Params["multicast_ip"], next.Params["destination_port"], next.Params["source_ip"] = s.Group, s.Port, nil
 			if s.Source != "" {
 				next.Params["source_ip"] = s.Source
+			}
+			if s.Encrypted {
+				maps.Copy(next.Params, pepParams(s.Privacy))
 			}
 			if err := n.checkParam(id, e, "multicast_ip", s.Group); err != nil {
 				return 0, nil, err
@@ -604,8 +623,13 @@ func (n *NMOS) activate(id string, e *endpoint, plan activation) error {
 			r.Group = net.JoinHostPort(group, strconv.Itoa(port))
 			r.Source, _ = c.Params["source_ip"].(string)
 		}
-		if s, err := r.stream(n.receivers[id].Kind); on && err == nil && s.refused() != nil {
-			return refuse(http.StatusBadRequest, "%v", s.refused())
+		if n.receivers[id].Keys != nil {
+			r.Privacy = paramsPrivacy(c.Params)
+		}
+		if s, err := r.stream(n.receivers[id].Kind); on && err == nil {
+			if err := n.receivers[id].refuses(s); err != nil {
+				return refuse(http.StatusBadRequest, "%v", err)
+			}
 		}
 		if err := n.backend.SetReceiver(id, r); err != nil {
 			return refuse(http.StatusInternalServerError, "%v", err)
@@ -639,18 +663,19 @@ func (n *NMOS) settle(id string, e *endpoint) {
 		}
 	}
 	for name, v := range asked { // the backend does not keep everything, such as a port without a group
-		if v != "auto" {
+		if v != "auto" && !(e.kind == "sender" && strings.HasPrefix(name, pepParam)) { // a sender may have taken a new key
 			e.active.Params[name] = v
 		}
 	}
+	takePrivacy(e.staged.Params, e.active.Params)
 	e.active.Enable, e.active.Peer, e.active.Params["rtp_enabled"] = enable, peer, rtp
 	n.delay(id, e)
 }
 
 // ---- IS-11 ----
 
-func receiverSets(kind string) []obj {
-	sets, _ := receiverCaps(kind)["constraint_sets"].([]obj)
+func receiverSets(r NMOSReceiver) []obj {
+	sets, _ := receiverCaps(r.Kind, r.Keys != nil)["constraint_sets"].([]obj)
 	return sets
 }
 
@@ -860,7 +885,7 @@ func (n *NMOS) receiverStatus(id string) obj {
 	if r.Info == nil {
 		return obj{"state": "unknown", "debug": "there is no description (SDP) of the stream"}
 	}
-	if ok, _, what := keeps(*r.Info, receiverSets(r.Kind)); !ok {
+	if ok, _, what := keeps(*r.Info, receiverSets(r)); !ok {
 		return obj{"state": "non_compliant_stream", "debug": "the stream does not fit in its " + what}
 	}
 	return obj{"state": "compliant_stream"}

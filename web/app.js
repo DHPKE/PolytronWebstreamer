@@ -476,6 +476,12 @@ function tr10Form(form, f, c) {
   f.trVideo.onchange = f.trFormat.onchange = f.trBPP.onchange = f.trMbit.oninput = need;
   need();
   // Input
+  const keys = settings.tr10.keys ?? [];
+  f.trKey.replaceChildren(option("", "None"), ...keys.map(k => option(k.id, `With key ${k.id}`)));
+  f.trKey.value = o.keyID ?? "";
+  $("#tr10-key").hidden = !keys.length;
+  f.trEncrypted.checked = !!c.tr10In.encrypted;
+  $("#tr10-in-encrypted").hidden = $("#tr10-in-encrypted-hint").hidden = !keys.length;
   f.trVideoSDP.value = c.tr10In.video.sdp;
   f.trAudioSDP.value = c.tr10In.audio.sdp;
   found.replaceChildren(option("", "Search first, or paste the SDP below"));
@@ -494,15 +500,30 @@ function tr10Form(form, f, c) {
   };
 }
 
+// A key in the settings. The server never gives a secret back, so it can only be read while it is new.
+function keyRow(id, secret, saved) {
+  const name = el("input", {value: id, placeholder: "ID, 16 digits", ariaLabel: "ID of the key", className: "mono", spellcheck: false, autocomplete: "off", readOnly: saved});
+  const value = el("input", {value: secret, placeholder: saved ? "Saved, not shown again" : "Key, 32 digits (0-9, A-F)", ariaLabel: "Key", className: "mono grow", spellcheck: false, autocomplete: "off"});
+  const row = el("div", {className: "key"}, name, value, el("button", {type: "button", textContent: "Remove", onclick: () => row.remove()}));
+  row.value = () => ({id: name.value, secret: value.value});
+  return row;
+}
+const hexDigits = bytes => [...crypto.getRandomValues(new Uint8Array(bytes))].map(b => b.toString(16).padStart(2, "0")).join("");
+$("#tr10-key-add").onclick = () => $("#tr10-keys").append(keyRow("", "", false));
+$("#tr10-key-new").onclick = () => {
+  $("#tr10-keys").append(keyRow(hexDigits(8), hexDigits(16), false));
+  $("#tr10-keys-hint").textContent = "Copy the new key and its ID to the other device now: after saving, the key is not shown again.";
+};
+
 function tr10Values(f, c) {
   const v = {};
   if (state.settings.tr10.enabled) v.tr10 = {video: f.trVideo.value, format: f.trFormat.value, bpp: Number(f.trBPP.value), mbit: decimal(f.trMbit.value) || 0, audio: f.trAudio.checked,
-    videoGroup: group(f.trvHost, f.trvPort), audioGroup: group(f.traHost, f.traPort),
+    keyID: f.trKey.value, videoGroup: group(f.trvHost, f.trvPort), audioGroup: group(f.traHost, f.traPort),
     // What a controller switched off stays off, unless it is chosen anew here.
     videoOff: !!c.tr10.videoOff && f.trVideo.value === c.tr10.video, audioOff: !!c.tr10.audioOff && f.trAudio.checked && c.tr10.audio};
   // A new description starts afresh; an unchanged one keeps what a controller set.
   const lines = s => s.replaceAll("\r", "").trim(), take = (box, old) => lines(box.value) === lines(old.sdp) ? old : {sdp: box.value.trim(), group: "", source: "", sender: "", off: false};
-  if (f.inType.value === "tr10") v.tr10In = {video: take(f.trVideoSDP, c.tr10In.video), audio: take(f.trAudioSDP, c.tr10In.audio)};
+  if (f.inType.value === "tr10") v.tr10In = {video: take(f.trVideoSDP, c.tr10In.video), audio: take(f.trAudioSDP, c.tr10In.audio), encrypted: f.trEncrypted.checked};
   return v;
 }
 
@@ -536,6 +557,9 @@ $("#open-settings").onclick = () => {
   f.tr10Registry.value = settings.tr10.registry;
   f.tr10Port.value = settings.tr10.port || "";
   f.tr10PTP.value = settings.tr10.ptpDomain;
+  $("#tr10-keys").replaceChildren(...(settings.tr10.keys ?? []).map(k => keyRow(k.id, "", true)));
+  $("#tr10-key-new").disabled = $("#tr10-key-add").disabled = !machine.tr10PEP;
+  $("#tr10-keys-hint").textContent = machine.tr10 && !machine.tr10PEP ? "The helper on this server was built without encryption." : "Both devices need the same key with the same ID (Privacy Encryption Protocol, VSF TR-10-13, 128 bits). A channel is encrypted once a key is chosen for it.";
   $("#ptp-state").textContent = machine.ptp ? sentence(machine.ptp) : "";
   const nmos = machine.nmos ?? {};
   $("#nmos-state").textContent = !settings.tr10.enabled ? "" : nmos.problem ? `NMOS: ${sentence(nmos.problem)}` : nmos.url ? `NMOS: ${nmos.state || "starting"}. This server for controllers: ${nmos.url}` : "";
@@ -551,7 +575,7 @@ $("#open-settings").onclick = () => {
       await api("PUT", "/settings", {inputIP: f.inputIP.value, encoder: f.encoder.value, publicHost: f.publicHost.value,
         multicastIP: f.multicastIP.value, multicastTTL: Number(f.multicastTTL.value), aes67: f.aes67.checked, ptpClock: f.ptpClock.value,
         ndiDiscovery: f.ndiDiscovery.value, omtDiscovery: f.omtDiscovery.value,
-        tr10: {enabled: f.tr10.checked, port: Number(f.tr10Port.value) || 0, registry: f.tr10Registry.value, browse: f.tr10Browse.value, ptpDomain: f.tr10PTP.value.trim()}});
+        tr10: {enabled: f.tr10.checked, port: Number(f.tr10Port.value) || 0, registry: f.tr10Registry.value, browse: f.tr10Browse.value, ptpDomain: f.tr10PTP.value.trim(), keys: [...$("#tr10-keys").children].map(r => r.value())}});
       d.close();
       refresh();
     });

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -48,7 +49,9 @@ type StreamInfo struct {
 
 	RefClk, MediaClk string // what follows "ts-refclk:" and "mediaclk:"
 	TR10             bool   // the sender follows TR-10: it sends reports with an info block
-	HDCP, Privacy    bool   // the stream is encrypted (a=hkep, a=privacy)
+	HDCP             bool   // the stream is protected (a=hkep)
+	Encrypted        bool   // a=privacy, see tr10_pep.go
+	Privacy          Privacy
 
 	Payload                   int
 	SessionID, SessionVersion uint64
@@ -151,6 +154,9 @@ func buildSDP(s StreamInfo) string {
 	}
 	line("a=ts-refclk:%s", s.RefClk)
 	line("a=mediaclk:%s", s.MediaClk)
+	if s.Encrypted {
+		b.WriteString(s.Privacy.sdp())
+	}
 	return b.String()
 }
 
@@ -300,10 +306,11 @@ func parseSDP(text string) ([]StreamInfo, error) {
 		s.Name, s.SessionID, s.SessionVersion = name, id, version
 		s.Origin = cmp.Or(origin, s.Source)
 		// Even without a valid value the attribute says that the stream is protected.
-		for _, l := range append(session.lines[:len(session.lines):len(session.lines)], m.lines...) {
+		for _, l := range slices.Concat(session.lines, m.lines) {
 			name, _, _ := strings.Cut(l, ":")
-			s.HDCP, s.Privacy = s.HDCP || name == "a=hkep", s.Privacy || name == "a=privacy"
+			s.HDCP = s.HDCP || name == "a=hkep"
 		}
+		s.Encrypted, s.Privacy = parsePrivacy(m.lines, session.lines)
 		list = append(list, s)
 	}
 	if len(list) == 0 {

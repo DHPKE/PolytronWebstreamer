@@ -19,7 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define BRIDGE_VERSION 3
+#define BRIDGE_VERSION 4
 
 static int usage(const char *wrong) {
     if (wrong) complain("wrong or missing: %s", wrong);
@@ -29,7 +29,7 @@ static int usage(const char *wrong) {
             "         --video jxs|raw|h264|h265 --size WxH --rate N/D [--interlaced] [--bpp 4] [--in yuv420p|yuv422p|yuv422p10le|gbrp]\n"
             "         [--sampling YCbCr-4:2:2|RGB] [--colorimetry BT709] [--tcs SDR] [--range NARROW] --video-group ADDR:PORT [--video-source ADDR] [--video-pt 96]\n"
             "         --audio L24|L16 [--channels 2] [--ptime 1000] [--order 'SMPTE2110.(ST)'] --audio-group ADDR:PORT [--audio-source ADDR] [--audio-pt 97]\n"
-            "         [--kbit N --encoder COUNT ffmpeg ARGS...] [--params HEX] [-- ffmpeg ARGS...]\n");
+            "         [--kbit N --encoder COUNT ffmpeg ARGS...] [--params HEX] [--video-key FILE] [--audio-key FILE] [-- ffmpeg ARGS...]\n");
     return 2;
 }
 
@@ -67,7 +67,7 @@ int main(int argc, char **argv) {
     if (argc < 2) return usage(NULL);
     const char *cmd = argv[1];
     if (strcmp(cmd, "check") == 0) {
-        emit("{\"version\":%d,\"jxs\":%s}", BRIDGE_VERSION, jxs_available() ? "true" : "false");
+        emit("{\"version\":%d,\"jxs\":%s,\"pep\":%s}", BRIDGE_VERSION, jxs_available() ? "true" : "false", pep_available() ? "true" : "false");
         return 0;
     }
     static video_t v = {.pt = VIDEO_PT, .input = "yuv420p", .bpp = 4, .sampling = "YCbCr-4:2:2", .colorimetry = "BT709", .tcs = "SDR", .range = "NARROW"};
@@ -115,6 +115,11 @@ int main(int argc, char **argv) {
         else if (strcmp(o, "--channels") == 0) ok = (a.channels = atoi(x)) >= 1 && a.channels <= 64;
         else if (strcmp(o, "--ptime") == 0) ok = (a.ptime_us = atoi(x)) == 1000 || a.ptime_us == 125;
         else if (strcmp(o, "--order") == 0) ok = TEXT(a.order, x);
+        else if (strcmp(o, "--video-key") == 0 || strcmp(o, "--audio-key") == 0) {
+            pep_t **to = o[2] == 'v' ? &v.pep : &a.pep;
+            if (!(*to = pep_open(x, strcmp(cmd, "send") == 0))) return 1;
+            ok = true;
+        }
         else if (strcmp(o, "--audio-group") == 0) ok = group(x, &a.to);
         else if (strcmp(o, "--audio-source") == 0) ok = inet_pton(AF_INET, x, &a.source) == 1;
         if (!ok) return usage(o);
@@ -130,7 +135,7 @@ int main(int argc, char **argv) {
     if (video && !strcmp(cmd, "send") && is_coded(video) && (!encoder || !v.kbit || strcmp(v.input, "yuv420p"))) return usage("--encoder, --kbit or --in");
     if (video && !is_coded(video) && !strcmp(v.sampling, "YCbCr-4:2:0")) return usage("--sampling");
     if (video && !strcmp(v.codec, "jxs") && !jxs_available()) { complain("built without JPEG XS"); return 1; }
-    if (audio && (!a.to.sin_port || (int64_t)a.channels * a.bits / 8 * 48 * a.ptime_us / 1000 > 1440)) return usage("--audio-group, or too many channels");
+    if (audio && (!a.to.sin_port || (int64_t)a.channels * a.bits / 8 * 48 * a.ptime_us / 1000 > (a.pep ? 1440 - PEP_HEADER : 1440))) return usage("--audio-group, or too many channels");
     if (!clock_open(phc)) return 1;
     info_clock(refclk, NULL);
     if (strcmp(cmd, "send") == 0 && i < argc) return run_send(&n, video, audio, argv + i, encoder);

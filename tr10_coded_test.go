@@ -59,7 +59,7 @@ func TestTR10Coded(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if ok, _, what := keeps(s, receiverSets("video")); !ok {
+		if ok, _, what := keeps(s, receiverSets(NMOSReceiver{Kind: "video"})); !ok {
 			t.Errorf("our receiver refuses our own %s stream: %s", codec, what)
 		}
 		args := strings.Join(tr10StreamArgs(s), " ")

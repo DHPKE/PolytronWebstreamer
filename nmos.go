@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"sort"
@@ -50,7 +51,10 @@ type NMOSReceiver struct {
 	Port   int
 	Source string
 	Info   *StreamInfo // what the SDP says
+	Keys   []string    // IDs of the keys it can use, nil: it takes only streams that are not encrypted
 }
+
+func (r NMOSReceiver) refuses(s StreamInfo) error { return s.refused(r.Keys != nil, r.Keys) }
 
 // NMOSBackend carries out what controllers want.
 type NMOSBackend interface {
@@ -141,7 +145,6 @@ type NMOS struct {
 	resources map[string]*resource
 	order     []string // of resources, parents first
 	last      time.Time
-	started   string               // version of the receivers' abilities
 	caps      map[string][2]string // of the senders: content and version
 
 	reg  registration
@@ -152,7 +155,6 @@ type NMOS struct {
 func newNMOS(cfg NMOSConfig, b NMOSBackend) *NMOS {
 	n := &NMOS{cfg: cfg, backend: b, changed: make(chan struct{}, 1),
 		ends: map[string]*endpoint{}, resources: map[string]*resource{}, caps: map[string][2]string{}}
-	n.started = n.stamp()
 	n.refresh()
 	return n
 }
@@ -220,8 +222,11 @@ func (n *NMOS) refresh() {
 }
 
 func (n *NMOS) followSender(s NMOSSender) {
-	n.follow(s.ID, "sender", s.On, obj{"source_ip": n.cfg.IP, "destination_ip": s.Info.Group, "source_port": tr10SourcePort,
-		"destination_port": s.Info.Port, "rtp_enabled": true}, nil, "")
+	p := obj{"source_ip": n.cfg.IP, "destination_ip": s.Info.Group, "source_port": tr10SourcePort, "destination_port": s.Info.Port, "rtp_enabled": true}
+	if s.Info.Encrypted {
+		maps.Copy(p, pepParams(s.Info.Privacy))
+	}
+	n.follow(s.ID, "sender", s.On, p, nil, "")
 }
 
 func (n *NMOS) followReceiver(r NMOSReceiver) {
@@ -231,6 +236,13 @@ func (n *NMOS) followReceiver(r NMOSReceiver) {
 	}
 	if r.Source != "" {
 		p["source_ip"] = r.Source
+	}
+	if r.Keys != nil {
+		used := Privacy{KeyID: r.Keys[0]}
+		if r.Info != nil && r.Info.Encrypted && r.refuses(*r.Info) == nil {
+			used = r.Info.Privacy
+		}
+		maps.Copy(p, pepParams(used))
 	}
 	var sdp *string
 	if r.SDP != "" {
@@ -265,7 +277,11 @@ func (n *NMOS) follow(id, kind string, on bool, params obj, sdp *string, peer st
 			c.Params["rtp_enabled"] = e.active.Params["rtp_enabled"]
 		}
 	}
+	changed := e.active.Params != nil && takePrivacy(e.active.Params, c.Params)
 	e.seen, e.active = string(text), c
+	if changed && e.staged.Params != nil {
+		takePrivacy(e.staged.Params, c.Params)
+	}
 	n.delay(id, e)
 	if e.timer == nil && !e.touched { // an activation keeps what was staged
 		e.staged = e.active.clone()
@@ -378,7 +394,7 @@ func (n *NMOS) publish() {
 	}
 	for _, id := range ids[0] {
 		s, e := n.senders[id], n.ends[id]
-		body := obj{"id": id, "label": s.Label + " " + s.Role, "description": "", "tags": group(s.Label, s.Role), "device_id": device,
+		body := obj{"id": id, "label": s.Label + " " + s.Role, "description": "", "tags": group(s.Label, s.Role), "device_id": device, "privacy": s.Info.Encrypted,
 			"flow_id": nmosID(c.NodeID, "flow/"+s.Key), "transport": "urn:x-nmos:transport:rtp.mcast", "interface_bindings": []string{c.PortName},
 			"manifest_href": n.base() + nmosConnect + "/single/senders/" + id + "/transportfile",
 			"caps":          n.versioned(id, n.senderCaps(s)), "subscription": obj{"receiver_id": nil, "active": e.active.Enable}} // the ID is for unicast only
@@ -395,8 +411,7 @@ func (n *NMOS) publish() {
 	}
 	for _, id := range ids[1] {
 		r, e := n.receivers[id], n.ends[id]
-		caps := receiverCaps(r.Kind)
-		caps["version"] = n.started
+		caps := n.versioned(id, receiverCaps(r.Kind, r.Keys != nil))
 		peer := e.active.Peer
 		if !e.active.Enable {
 			peer = nil
@@ -512,11 +527,11 @@ const (
 func enum(v ...any) obj         { return obj{"enum": v} }
 func rational(num, den int) obj { return obj{"numerator": num, "denominator": den} }
 
-// receiverCaps says what the helper can receive: nothing that is encrypted.
-func receiverCaps(kind string) obj {
+// receiverCaps says what the helper can receive: only encrypted streams, or none.
+func receiverCaps(kind string, encrypted bool) obj {
 	caps := receiverFormats(kind)
 	for _, s := range caps["constraint_sets"].([]obj) {
-		s[capTransport+"hkep"], s[capTransport+"privacy"] = enum(false), enum(false)
+		s[capTransport+"hkep"], s[capTransport+"privacy"] = enum(false), enum(encrypted)
 	}
 	return caps
 }
@@ -613,7 +628,7 @@ func (n *NMOS) senderCaps(s NMOSSender) obj {
 
 // parameters gives the values a stream has for the constraints this server knows.
 func parameters(i StreamInfo) map[string]any {
-	p := map[string]any{capFormat + "media_type": mediaType(i), capTransport + "hkep": i.HDCP, capTransport + "privacy": i.Privacy}
+	p := map[string]any{capFormat + "media_type": mediaType(i), capTransport + "hkep": i.HDCP, capTransport + "privacy": i.Encrypted}
 	if i.Kind == "audio" {
 		p[capFormat+"channel_count"], p[capFormat+"sample_rate"] = float64(i.Channels), float64(i.Rate)
 		p[capFormat+"sample_depth"], p[capTransport+"packet_time"] = float64(sampleDepth(i)), float64(i.PtimeUS)/1000

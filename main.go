@@ -72,6 +72,10 @@ func main() {
 	omtNet.useServer(store.get().OMTDiscovery)
 	go omtNet.run(work)
 	detectTR10(work)
+	if err := setupKeyDir(*dataDir); err != nil {
+		log.Printf("TR-10: %v", err)
+	}
+	logKeys(store.get())
 	manager.detectTR10Coders()
 	nmos := newNMOSService(manager)
 	nmosCtx, stopNMOS := context.WithCancel(work)

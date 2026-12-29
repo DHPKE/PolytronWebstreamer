@@ -3,9 +3,89 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static int failed;
 #define CHECK(x) do { if (!(x)) { printf("FAILED line %d: %s\n", __LINE__, #x); failed = 1; } } while (0)
+
+// The key is the one of TR-10-13 section 19 (AES-128-CTR); the encrypted
+// bytes were worked out with another program.
+static const char KEY[] = "650132d60b2700cd2aa3e25f24aa8980 f86c85e76cc45e50 1 2 07 ";
+static pep_t *key(char *path, const char *ctr, bool sender) {
+    int fd = mkstemp(strcpy(path, "/tmp/tr10-test-XXXXXX"));
+    CHECK(fd >= 0 && dprintf(fd, "%s%s\n", KEY, ctr) > 0);
+    close(fd);
+    return pep_open(path, sender);
+}
+
+static void test_pep(void) {
+    char path[2][32];
+    uint8_t head[32] = {0x80, 96}, data[1500], out[1600], first[1600], b[8];
+    pep_t *tx = key(path[0], "0000000000000000", true), *rx = key(path[1], "0000000000000000", false);
+    CHECK(tx && rx);
+    if (!tx || !rx) return;
+    CHECK(pep_block(b, tx) == 8 && get32(b) == 0x00110001 && get32(b + 4) == 0x07010200);
+    for (int i = 0; i < 1500; i++) data[i] = (uint8_t)i;
+    static const uint8_t want[] = {0x38, 0x9b, 0x91, 0xe2, 0x53, 0xc2, 0xeb, 0xb7, 0x9c, 0x43, 0xae, 0x2c, 0xc6, 0x20, 0x77, 0xfb, 0x14, 0xeb, 0x86, 0x3b};
+    size_t n = pep_seal(tx, true, head, 12, data, 20, 0, out);
+    CHECK(n == 52 && out[0] == 0x90 && get32(out + 12) == 0xbede0004 && get32(out + 16) == 0x1e000000 && get32(out + 24) == 0 && get32(out + 28) == 0);
+    CHECK(!memcmp(out + 32, want, 20));
+    CHECK(pep_unseal(rx, out, 12, out + 32, 20, 0) && !memcmp(out + 32, data, 20));
+    memcpy(first, out, n);
+    // A damaged counter must not spoil what comes after it.
+    memset(first + 24, 0xff, 8);
+    pep_unseal(rx, first, 12, first + 32, 20, 0);
+    n = pep_seal(tx, true, head, 12, data, 20, 0, out);
+    CHECK(pep_unseal(rx, out, 12, out + 32, 20, 0) && !memcmp(out + 32, data, 20));
+    // The payload header stays as it is, in the head or at the beginning of the data.
+    for (size_t in_head = 0; in_head < 8; in_head++)
+        for (size_t clear = 0; clear < 8; clear++) {
+            memset(head + 12, 0xa5, in_head);
+            n = pep_seal(tx, false, head, 12 + in_head, data, 100, clear, out);
+            uint8_t plain[128];
+            memcpy(plain, head + 12, in_head);
+            memcpy(plain + in_head, data, 100);
+            CHECK(n == 20 + in_head + 100 && get32(out + 12) == 0xbede0001 && !memcmp(out + 20, plain, clear) && memcmp(out + 20 + clear, plain + clear, 90));
+            CHECK(pep_unseal(rx, out, 12, out + 20, in_head + 100, clear) && !memcmp(out + 20, plain, in_head + 100));
+        }
+    CHECK(!pep_seal(tx, true, head, 12, data, 4, 4, out)); // nothing to encrypt
+    CHECK(!pep_unseal(rx, out, 0, out + 20, 100, 0));      // not encrypted
+    // Short counters after a gap mean nothing until a full one comes.
+    pep_gap(rx);
+    n = pep_seal(tx, false, head, 12, data, 100, 0, out);
+    CHECK(n && !pep_unseal(rx, out, 12, out + 20, 100, 0));
+    n = pep_seal(tx, true, head, 12, data, 100, 0, out);
+    CHECK(n && pep_unseal(rx, out, 12, out + 32, 100, 0) && !memcmp(out + 32, data, 100));
+    // Over the end of the short counter, with every tenth packet lost.
+    char other[32];
+    pep_t *long_tx = key(other, "0000000000fffe00", true), *long_rx = pep_open(other, false);
+    CHECK(long_tx && long_rx);
+    for (int i = 0; i < 3000; i++) {
+        n = pep_seal(long_tx, i % 1000 == 0, head, 12, data, 1200, 0, out);
+        int ext = i % 1000 ? 8 : 20;
+        if (i % 10 == 3) continue;
+        CHECK(n && pep_unseal(long_rx, out, 12, out + 12 + ext, 1200, 0) && !memcmp(out + 12 + ext, data, 1200));
+    }
+    // A new process goes on behind everything the last one used, and not too far (2^24).
+    FILE *f = fopen(other, "r");
+    char line[96] = "";
+    CHECK(f && fgets(line, sizeof line, f));
+    if (f) fclose(f);
+    unsigned long long kept = strtoull(line + 57, NULL, 16), used = 0xfffe00 + 3000 * 75;
+    CHECK(kept >= used && kept - used <= 1 << 22);
+    // Broken header extensions.
+    for (int i = 0; i < 200000; i++) {
+        for (int k = 12; k < 60; k++) out[k] = (uint8_t)rand();
+        put32(out + 12, 0xbede0000 | (uint32_t)(rand() % 12));
+        if (i & 1) out[16] = 0x1e;
+        pep_unseal(long_rx, out, 12, out + 64, 100, 0);
+    }
+    uint8_t raw[32] = {0};
+    CHECK(pep_clear("raw", raw, 32) == 8 && pep_clear("raw", raw, 7) == 7 && pep_clear("", raw, 9) == 0);
+    raw[6] = 0x80;
+    CHECK(pep_clear("raw", raw, 32) == 14 && pep_clear("raw", raw, 10) == 10);
+    unlink(path[0]); unlink(path[1]); unlink(other);
+}
 
 int main(void) {
     uint8_t b[512], m[128];
@@ -31,11 +111,11 @@ int main(void) {
             put32(both + 36, type << 16 | 1);
             put32(both + 40, 0);
             size_t len = build_report(r, 1, 0, 0, 0, 0, both, 44, "abc");
-            const char *p = protection(r, len);
+            const char *p = protection(r, len, false);
             CHECK((p != NULL) == (type == 0x10 || type == 0x11));
-            for (size_t cut = 0; cut < len; cut++) CHECK(!protection(r, cut) || cut >= 152);
+            for (size_t cut = 0; cut < len; cut++) CHECK(!protection(r, cut, false) || cut >= 152);
             put16(r + 114, 0xffff);
-            CHECK(!protection(r, len));
+            CHECK(!protection(r, len, false));
         }
     }
     size_t with = build_report(b, 1, 0, 0, 0, 0, m, 36, "abc");
@@ -66,6 +146,8 @@ int main(void) {
     put32(b, 0xfffffff0);
     CHECK(jxs_codestream(b, 80, &len) == NULL);
     CHECK(muldiv(-1, 1, 2) == -1 && muldiv(1700000000 * SEC, 90000, SEC) == 153000000000000);
+
+    if (pep_available()) test_pep();
 
     { // the colour formats FFmpeg delivers
         video_t c = {.input = "yuv422p", .w = 4, .h = 2};

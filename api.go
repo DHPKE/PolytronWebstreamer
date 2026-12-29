@@ -449,13 +449,13 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 		"requests": requests,
 		"settings": map[string]any{"inputIP": cfg.InputIP, "encoder": cfg.Encoder, "publicHost": cfg.PublicHost,
 			"multicastIP": cfg.MulticastIP, "multicastTTL": multicastTTL(cfg), "aes67": cfg.AES67, "ptpClock": cfg.PTPClock,
-			"ndiDiscovery": cfg.NDIDiscovery, "omtDiscovery": cfg.OMTDiscovery, "tr10": cfg.TR10},
+			"ndiDiscovery": cfg.NDIDiscovery, "omtDiscovery": cfg.OMTDiscovery, "tr10": cfg.TR10.view()},
 		"announced": s.announcer.sessionsView(),
 		"site":      cfg.Site.withDefaults(cfg.Channels),
 		"https":     https,
 		"machine": map[string]any{"ports": networkPorts(), "encoders": s.manager.encoders,
 			"ndi": ndiVersion, "ndiProblem": ndiProblem, "omt": omtVersion, "omtProblem": omtProblem,
-			"tr10": tr10Ready, "tr10JXS": tr10JXS, "tr10Problem": tr10Problem, "nmos": s.nmos.view(), "ptp": ptp.view()},
+			"tr10": tr10Ready, "tr10JXS": tr10JXS, "tr10PEP": tr10PEP, "tr10Problem": tr10Problem, "nmos": s.nmos.view(), "ptp": ptp.view()},
 		"outputs": map[string]int{"rtmp": portRTMP, "srt": portSRT, "rtsp": portRTSP},
 	})
 }
@@ -618,10 +618,20 @@ func (s *Server) changeChannel(w http.ResponseWriter, r *http.Request) {
 					n.Pushes[k].ID = randomHex(6)
 				}
 			}
-			if err := n.TR10In.refuseNew(c.Channels[i].TR10In); err != nil {
+			// What a controller set belongs to the description it brought.
+			if old := c.Channels[i].TR10In; n.TR10In.Video.SDP != old.Video.SDP {
+				n.TR10In.Video.Privacy = Privacy{}
+			}
+			if old := c.Channels[i].TR10In; n.TR10In.Audio.SDP != old.Audio.SDP {
+				n.TR10In.Audio.Privacy = Privacy{}
+			}
+			if err := n.TR10In.refuseNew(c.Channels[i].TR10In, c.TR10.keyIDs()); err != nil {
 				return err
 			}
 			c.Channels[i] = n
+			if err := checkKeys(c); err != nil {
+				return err
+			}
 			return checkChannels(c.Channels)
 		}
 		return errNoChannel
@@ -721,7 +731,13 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 			q.TR10.NodeID = c.TR10.NodeID
+			if err := q.TR10.newKeys(c.TR10.Keys); err != nil {
+				return err
+			}
 			c.TR10 = *q.TR10
+			if err := checkKeys(c); err != nil {
+				return err
+			}
 		}
 		return nil
 	})

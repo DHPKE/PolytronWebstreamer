@@ -2,7 +2,8 @@
 # Builds the helpers for TR-10 (tr10-bridge) and OMT (omt-bridge):
 #   sh tools/helpers.sh DIR       puts both programs into DIR
 #   sh tools/helpers.sh --stamp   tells what they are made of, to skip a build
-# Needs git, make, cmake, nasm, a C and a C++ compiler. The two libraries come
+# Needs git, make, cmake, nasm, a C and a C++ compiler, and for encrypted
+# streams the headers of OpenSSL (without them it builds without). The two libraries come
 # from GitHub at fixed commits, which Git itself checks.
 #   JXS=no                        builds without JPEG XS (patents, see README)
 set -eu
@@ -45,6 +46,11 @@ if [ "$jxs" = yes ]; then
 	quiet cmake -S "$work/svt" -B "$work/svt/b" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF -DBUILD_APPS=OFF
 	quiet cmake --build "$work/svt/b" -j "$jobs"
 	set -- "SVT=$work/svt"
+fi
+if echo '#include <openssl/evp.h>' | cc -E - >/dev/null 2>&1; then
+	set -- "$@" "PEP=-DHAVE_PEP -lcrypto"
+else
+	echo "tr10-bridge: without encryption, the headers of OpenSSL are missing" >&2
 fi
 quiet make -C "$work/tr10-bridge" -B "$@"
 quiet make -C "$work/tr10-bridge" test "$@"

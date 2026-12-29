@@ -53,6 +53,9 @@ func (b tr10Backend) Senders() []NMOSSender {
 		live := b.m.tr10.live(c.ID)
 		add := func(i *StreamInfo, kind string, off bool) {
 			if i != nil {
+				if i.Encrypted && cfg.TR10.secret(i.Privacy.KeyID) == "" {
+					return // it cannot be sent, and must not look like one that is not encrypted
+				}
 				list = append(list, NMOSSender{ID: b.sender(c, kind), Key: c.ID + "/" + kind, Label: c.Name, Role: tr10Roles[kind], Info: *i, On: !off, Input: live})
 			}
 		}
@@ -64,7 +67,8 @@ func (b tr10Backend) Senders() []NMOSSender {
 
 func (b tr10Backend) Receivers() []NMOSReceiver {
 	var list []NMOSReceiver
-	for _, c := range b.m.store.get().Channels {
+	cfg := b.m.store.get()
+	for _, c := range cfg.Channels {
 		if !c.Enabled || c.URL != tr10Scheme {
 			continue
 		}
@@ -75,6 +79,9 @@ func (b tr10Backend) Receivers() []NMOSReceiver {
 			}
 			r := NMOSReceiver{ID: b.receiver(c, kind), Label: c.Name, Kind: kind, Role: tr10Roles[kind],
 				On: !t.Off && (t.SDP != "" || t.Group != ""), SDP: t.SDP, Sender: t.Sender}
+			if c.TR10In.Encrypted {
+				r.Keys = cfg.TR10.keyIDs()
+			}
 			if s, err := t.stream(kind); err == nil {
 				r.Info, r.Group, r.Port, r.Source = &s, s.Group, s.Port, s.Source
 			} else if ip, port, err := splitGroup(t.Group, true); err == nil {

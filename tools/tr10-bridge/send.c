@@ -20,7 +20,7 @@
 enum { STALL = 15, FRAMES = 48, CODED = 6, TICKS = 16, BURST = 16 };
 // Payload of a full JPEG XS packet: a multiple of 8 (TR-08), and with the UDP,
 // RTP and payload headers at most 1,460 bytes (ST 2110-10).
-#define PACKET 1432
+static size_t packet_room = 1432;
 
 static struct {
     net_t net;
@@ -134,13 +134,13 @@ static void send_report(stream_t *s, int64_t tai, uint32_t rtp) {
 // How a picture is cut into packets. The size of a picture never changes, so
 // this is worked out once.
 static packet_t *cut_jxs(size_t size, int *count) {
-    int n = (int)((size + PACKET - 1) / PACKET);
+    int n = (int)((size + packet_room - 1) / packet_room);
     packet_t *p = calloc((size_t)n, sizeof *p);
     if (!p) return NULL;
     for (int i = 0; i < n; i++) {
         p[i].head_len = 16;
-        p[i].at = (uint32_t)i * PACKET;
-        p[i].len = (uint16_t)(i == n - 1 ? size - p[i].at : PACKET);
+        p[i].at = (uint32_t)((size_t)i * packet_room);
+        p[i].len = (uint16_t)(i == n - 1 ? size - p[i].at : packet_room);
         // RFC 9134 section 4.3: T=1, K=0, L on the last packet, I=0, frame counter (later), SEP and P counter.
         put32(p[i].head + 12, 0x80000000u | (i == n - 1 ? 1u << 29 : 0) | (uint32_t)(i / 2048) << 11 | (uint32_t)(i % 2048));
     }
@@ -152,7 +152,7 @@ static packet_t *cut_jxs(size_t size, int *count) {
 // a packet holds parts of up to two of them.
 static packet_t *cut_raw(const video_t *v, int *count) {
     int group = strcmp(v->sampling, "RGB") == 0 ? 3 : 5, pixels = group == 3 ? 1 : 2;
-    int line = v->w / pixels * group, room = (1460 - 8 - 12 - 2 - 12) / group * group;
+    int line = v->w / pixels * group, room = (1460 - 8 - 12 - 2 - 12 - (v->pep ? PEP_HEADER : 0)) / group * group;
     size_t size = (size_t)line * v->h, at = 0;
     packet_t *p = calloc(size / (size_t)(room < line ? room : line) + (size_t)v->h + 1, sizeof *p);
     if (!p) return NULL;
@@ -191,6 +191,7 @@ static void send_picture(stream_t *s, packet_t *p, int count, const uint8_t *dat
     int64_t last = s->level_time;
     struct mmsghdr m[BURST];
     struct iovec io[BURST][2];
+    static uint8_t sealed[BURST][1500];
     memset(m, 0, sizeof m);
     for (int i = 0; i < count;) {
         int64_t t = clock_tai();
@@ -229,6 +230,15 @@ static void send_picture(stream_t *s, packet_t *p, int count, const uint8_t *dat
             io[k][1] = (struct iovec){(void *)(data + q->at), q->len};
             m[k].msg_hdr.msg_iov = io[k];
             m[k].msg_hdr.msg_iovlen = 2;
+            if (tx.v.pep) {
+                // A full counter with every picture, and for H.264 and H.265 with every NAL unit.
+                bool nal = tx.coded && (q->head_len == 12 || q->head[q->head_len - 1] & 0x80);
+                size_t clear = pep_clear(tx.v.codec, tx.coded ? NULL : q->head + 12, q->head_len - 12);
+                size_t size = pep_seal(tx.v.pep, i + k == 0 || nal, q->head, q->head_len, data + q->at, q->len, clear, sealed[k]);
+                if (!size) { complain("the stream cannot be encrypted"); _exit(1); }
+                io[k][0] = (struct iovec){sealed[k], size};
+                m[k].msg_hdr.msg_iovlen = 1;
+            }
             s->octets += (uint32_t)(q->head_len - 12 + q->len);
         }
         for (int sent = 0; sent < n;) {
@@ -575,6 +585,7 @@ static void *send_coded(void *arg) {
         else if (waiting && u->key && coded_look(&tx.v, u->data, u->len, &info)) {
             size_t n = video_block(s->block, &tx.v, 0, 0);
             s->block_len = n + coded_block(s->block + n, &tx.v, &info);
+            s->block_len += pep_block(s->block + s->block_len, tx.v.pep);
             waiting = false;
             last = u->tick - 1;
             static bool told;
@@ -602,7 +613,7 @@ static void *send_coded(void *arg) {
             seen = late = 0;
         }
         if (free_at > start && free_at < start + SEC) start = free_at;
-        for (int i = 0; i < count; i++) bytes += vid.packets[i].len + vid.packets[i].head_len + 28;
+        for (int i = 0; i < count; i++) bytes += vid.packets[i].len + vid.packets[i].head_len + 28 + (tx.v.pep ? 10 : 0);
         int64_t length = muldiv(bytes * 8, SEC / 1000, cod.kbit);
         send_report(s, t, tick_rtp(u->tick));
         send_picture(s, vid.packets, count, u->data, tick_rtp(u->tick), 0, false, start, length, length);
@@ -687,7 +698,7 @@ static void *send_audio(void *arg) {
     realtime(21); // sound before picture: a late packet is heard at once
     int per = (int)((int64_t)AUDIO_CLOCK * tx.a.ptime_us / 1000000), ch = tx.a.channels, bytes = tx.a.bits / 8;
     int reports = 10000 / tx.a.ptime_us;
-    uint8_t packet[1500];
+    uint8_t packet[1500], sealed[1500];
     size_t size = 12 + (size_t)(per * ch * bytes);
     rtp_head(packet, tx.a.pt, s->ssrc);
     unsigned generation = clock_generation();
@@ -731,7 +742,9 @@ static void *send_audio(void *arg) {
         if (sent++ % reports == 0) send_report(s, t, rtp);
         put16(packet + 2, s->seq++);
         put32(packet + 4, rtp);
-        if (send(s->fd, packet, size, 0) < 0) atomic_fetch_add(&tx.errors, 1);
+        size_t n_out = size;
+        if (tx.a.pep && !(n_out = pep_seal(tx.a.pep, true, packet, size, NULL, 0, 0, sealed))) { complain("the stream cannot be encrypted"); _exit(1); }
+        if (send(s->fd, tx.a.pep ? sealed : packet, n_out, 0) < 0) atomic_fetch_add(&tx.errors, 1);
         s->packets++;
         s->octets += (uint32_t)(size - 12);
         atomic_fetch_add(&tx.audio_packets, 1);
@@ -802,6 +815,10 @@ int run_send(const net_t *n, video_t *v, audio_t *a, char **ffmpeg, char **encod
     tx.net = *n;
     if ((tx.has_video = v != NULL)) tx.v = *v;
     tx.coded = v && is_coded(v);
+    if (v && v->pep) {
+        packet_room = 1408;
+        coded_room -= PEP_HEADER;
+    }
     if ((tx.has_audio = a != NULL)) tx.a = *a;
     atomic_store(&tx.video_on, true);
     atomic_store(&tx.audio_on, true);
@@ -815,15 +832,17 @@ int run_send(const net_t *n, video_t *v, audio_t *a, char **ffmpeg, char **encod
     }
     if (v && !tx.coded) {
         vs.block_len = video_block(vs.block, v, enc.ppih, enc.plev);
+        vs.block_len += pep_block(vs.block + vs.block_len, v->pep);
         // Bit rate on the wire with IP, UDP and RTP, as the SDP wants it (ST 2110-22 section 7.3).
         int64_t bytes = 0;
-        for (int i = 0; i < vid.count; i++) bytes += vid.packets[i].len + vid.packets[i].head_len + 28;
+        for (int i = 0; i < vid.count; i++) bytes += vid.packets[i].len + vid.packets[i].head_len + 28 + (v->pep ? i ? 8 : 20 : 0);
         emit("{\"event\":\"started\",\"ppih\":\"%04x\",\"plev\":\"%04x\",\"bitrate_kbit\":%lld,\"packets\":%d}", enc.ppih, enc.plev,
              (long long)(muldiv(bytes * 8, v->rn, (int64_t)v->rd * 1000) + 1), vid.count);
     }
     if (a) {
         if (!(snd.ring = calloc(RING, (size_t)a->channels * 4)) || !open_stream(&as, &a->to, n->dscp_audio)) return 1;
         as.block_len = audio_block(as.block, a);
+        as.block_len += pep_block(as.block + as.block_len, a->pep);
     }
     signal(SIGPIPE, SIG_IGN); // a write to an encoder that ended then just fails
     int fds[2];

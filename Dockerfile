@@ -5,7 +5,7 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /streamserver .
 
 # The helpers for TR-10 (JPEG XS and more) and OMT, on the same Alpine as the last image.
 FROM bluenviron/mediamtx:1.23.0-ffmpeg AS helpers
-RUN apk add --no-cache git make cmake nasm gcc g++ musl-dev linux-headers coreutils
+RUN apk add --no-cache git make cmake nasm gcc g++ musl-dev linux-headers coreutils openssl-dev
 COPY tools /tools
 RUN sh /tools/helpers.sh /out
 
