@@ -103,7 +103,8 @@ func TestProcRestart(t *testing.T) {
 
 func TestProcMessages(t *testing.T) {
 	once := func(script string, out func(io.Reader) string) (string, string) {
-		return (&proc{}).once(context.Background(), procSpec{command: shell(script), onStdout: out})
+		msg, detail, _ := (&proc{}).once(context.Background(), procSpec{command: shell(script), onStdout: out})
+		return msg, detail
 	}
 	read := func(r io.Reader) string { io.Copy(io.Discard, r); return "" }
 	if msg, detail := once("echo first >&2; echo second >&2; exit 3", read); msg != "second" || detail != "exit status 3: first | second" {
@@ -114,6 +115,12 @@ func TestProcMessages(t *testing.T) {
 	}
 	if msg, _ := once("sleep 30", func(io.Reader) string { return "no new picture" }); msg != "no new picture" {
 		t.Errorf("%q", msg)
+	}
+	// The log gets a few lines, onExit all: the reason may be in the middle.
+	_, detail, full := (&proc{}).once(context.Background(), procSpec{onStdout: read, command: shell(
+		"for i in a b c '[h264_vaapi @ 0x5] broken' d e f g; do echo $i >&2; done; exit 1")})
+	if detail != "exit status 1: a | b | c | … | e | f | g" || !strings.Contains(full, "c | [h264_vaapi] broken | d") {
+		t.Errorf("%q %q", detail, full)
 	}
 	// A program that ignores the polite end is killed.
 	began := time.Now()
@@ -252,9 +259,37 @@ func TestGPUResult(t *testing.T) {
 	if r.pause != gpuPause {
 		t.Errorf("an input that stops must not make the pause longer: %v", r.pause)
 	}
+	for range 10 {
+		r.result(time.Second, "no new picture for 15s", "x")
+	}
+	if r.pause != gpuPauseQuiet {
+		t.Errorf("a chip that hangs each time must not be tried every few minutes: %v", r.pause)
+	}
 	r.result(time.Hour, "anything", "x")
-	if r.fails != 0 || r.pause != 0 {
+	if r.fails != 0 || r.pause != 0 || r.quiet != 0 {
 		t.Error("a long run makes everything good again")
+	}
+
+	r = &gpuGuard{}
+	for range 5 {
+		r.result(time.Second, "[vost#0:0/h264_nvenc @ 0x55d0] Error submitting a packet to the muxer: Broken pipe\n"+
+			"[enc:h264_vaapi @ 0x55d1] Could not open encoder before EOF\n[vist#0:0/mpeg2_cuvid @ 0x5] End of file", "x")
+	}
+	if r.fails != 0 {
+		t.Error("when the engine stops, the encoder's name in front of the message is no reason")
+	}
+	for range 3 {
+		r.result(time.Minute, "[vost#0:0/h264_vaapi @ 0x5] Error\n[AVHWFramesContext @ 0x6] Failed to sync surface", "x")
+	}
+	if !r.paused() {
+		t.Error("a chip that fails after a minute each time must hand over to the processor too")
+	}
+	r = &gpuGuard{}
+	for range 5 {
+		r.result(20*time.Minute, "exit status 134", "x")
+	}
+	if r.paused() {
+		t.Error("the chip worked for long enough")
 	}
 }
 

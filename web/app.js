@@ -677,6 +677,7 @@ function updateEdgeList() {
     const row = edgeRows.get(e.id);
     row.status.textContent = e.online ? `Online, ${e.viewers} watching` : "Offline, viewers go to other servers";
     row.status.className = "info " + (e.online ? "" : "bad");
+    row.follow(e.url);
   }
   if (!state.edges.length) list.replaceChildren(el("p", {className: "empty-note", textContent: "No edges yet. This server serves all viewers itself."}));
   else list.querySelector(".empty-note")?.remove();
@@ -684,6 +685,7 @@ function updateEdgeList() {
 
 function edgeRow(e) {
   const form = el("form", {className: "edge card"});
+  let saved = e.url;
   const name = el("input", {value: e.name, required: true, maxLength: 100, autocomplete: "off"});
   const url = el("input", {value: e.url, required: true, spellcheck: false, autocomplete: "off"});
   const status = el("p", {className: "info"});
@@ -698,7 +700,10 @@ function edgeRow(e) {
   form.onsubmit = ev => {
     ev.preventDefault();
     run(form, save, "", async () => {
-      await api("PUT", `/edges/${encodeURIComponent(e.id)}`, {name: name.value, url: url.value});
+      // Empty keeps the address: the server may have found a newer one meanwhile.
+      const typed = url.value;
+      await api("PUT", `/edges/${encodeURIComponent(e.id)}`, {name: name.value, url: typed === saved ? "" : typed});
+      saved = typed;
       form.querySelector("h3").textContent = name.value.trim();
       refresh();
     });
@@ -707,7 +712,11 @@ function edgeRow(e) {
     if (confirm(`Remove the edge "${name.value}"? Its viewers move to other servers.`))
       run(form, remove, "", async () => { await api("DELETE", `/edges/${encodeURIComponent(e.id)}`); refresh(); });
   };
-  return {root: form, status};
+  // Shows an address the server found, unless a person is changing it.
+  const follow = now => {
+    if (now !== saved && url.value === saved && document.activeElement !== url && !save.disabled) url.value = saved = now;
+  };
+  return {root: form, status, follow};
 }
 
 $("#open-edges").onclick = () => {

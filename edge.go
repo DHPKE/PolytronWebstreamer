@@ -801,12 +801,14 @@ func (s *Server) changeEdge(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		u, err := viewerURL(q.URL)
-		if err != nil {
-			return err
-		}
-		if u != e.URL {
-			e.URL, e.AutoIP, e.Manual = u, "", true
+		if q.URL != "" { // empty keeps the address, which may have changed while the dialog was open
+			u, err := viewerURL(q.URL)
+			if err != nil {
+				return err
+			}
+			if u != e.URL {
+				e.URL, e.AutoIP, e.Manual = u, "", true
+			}
 		}
 		e.Name = name
 		return nil

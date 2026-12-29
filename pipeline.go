@@ -63,33 +63,44 @@ type gpuGuard struct {
 	fails int
 	until time.Time // the processor works until then
 	pause time.Duration
-	onCPU bool // the running program would use the chip without the pause
+	quiet time.Duration // the last pause, when nothing named the chip as the reason
+	onCPU bool          // the running program would use the chip without the pause
 }
 
-const gpuPause, gpuPauseMax = 10 * time.Minute, 24 * time.Hour
+const (
+	gpuPause, gpuPauseMax = 10 * time.Minute, 24 * time.Hour
+	gpuPauseQuiet         = 6 * time.Hour    // the longest when only the picture stood still
+	gpuProven             = 10 * time.Minute // a run this long clears the chip in any case
+)
 
 // What FFmpeg says, or how it ends, when the graphics chip is the reason.
 var gpuTrouble = regexp.MustCompile(`(?i)vaapi|libva|cuda|nvenc|cuvid|qsv|hwdownload|hwupload|hwaccel|AVHW|` +
 	`signal: aborted|signal: segmentation|exit status 13[49]|double free`)
 
+// FFmpeg puts these in front of messages. They name the encoder whatever the
+// reason is, also when the engine closed the connection.
+var streamLabel = regexp.MustCompile(`\[(?:[va]?[io]st#|enc:|dec:)[^\]]*\]`)
+
 // result counts runs on the graphics chip that ended early because of it.
 func (g *gpuGuard) result(ran time.Duration, detail, label string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if ran > healthyRun+stallTime {
-		g.fails, g.pause = 0, 0
+	chip := gpuTrouble.MatchString(streamLabel.ReplaceAllString(detail, ""))
+	if ran > gpuProven || ran > healthyRun+stallTime && !chip {
+		g.fails, g.pause, g.quiet = 0, 0, 0
 		return
 	}
-	chip := gpuTrouble.MatchString(detail)
 	if !chip && !strings.Contains(detail, "no new picture") {
 		return
 	}
 	if g.fails++; g.fails >= 3 {
 		g.fails = 2 // one more failure after the pause is enough
 		if chip {
-			g.pause = min(max(2*g.pause, gpuPause), gpuPauseMax)
+			g.pause, g.quiet = min(max(2*g.pause, gpuPause), gpuPauseMax), 0
 		} else {
-			g.pause = gpuPause // perhaps only the input stopped, so do not wait longer each time
+			// Perhaps only the input stopped, so begin with a short pause again.
+			g.quiet = min(max(2*g.quiet, gpuPause), gpuPauseQuiet)
+			g.pause = g.quiet
 		}
 		g.until = time.Now().Add(g.pause)
 		log.Printf("%s: the graphics chip keeps failing, the processor works for the next %v", label, g.pause)

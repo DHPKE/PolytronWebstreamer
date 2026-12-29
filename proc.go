@@ -40,7 +40,8 @@ type procSpec struct {
 	// onStdout reads the program's output. Returning ends the program; the
 	// text says why, and is empty when the program itself ended.
 	onStdout func(r io.Reader) string
-	// onExit learns why the program ended, or gets nothing when the server ended it.
+	// onExit learns why the program ended, with all it printed in the last
+	// seconds, or gets nothing when the server ended it.
 	onExit func(detail string)
 	redact func(string) string
 	// floor is how much memory the program may always use, because its need
@@ -110,7 +111,7 @@ func (p *proc) loop(ctx context.Context, spec procSpec) {
 		p.mu.Lock()
 		p.end, p.why, p.started, p.pid, p.memory = end, "", time.Time{}, 0, 0
 		p.mu.Unlock()
-		msg, detail := p.once(runCtx, spec)
+		msg, detail, full := p.once(runCtx, spec)
 		end()
 		p.mu.Lock()
 		why, healthy := p.why, !p.started.IsZero() && time.Since(p.started) > healthyRun
@@ -120,7 +121,7 @@ func (p *proc) loop(ctx context.Context, spec procSpec) {
 			if ctx.Err() != nil || why != "" {
 				spec.onExit("")
 			} else {
-				spec.onExit(detail)
+				spec.onExit(full)
 			}
 		}
 		if ctx.Err() != nil {
@@ -150,11 +151,11 @@ func (p *proc) loop(ctx context.Context, spec procSpec) {
 }
 
 // once runs the program until it ends and returns why it ended: in one line
-// for the interface, and in full for the log.
-func (p *proc) once(ctx context.Context, spec procSpec) (msg, detail string) {
+// for the interface, in a few for the log, and in full.
+func (p *proc) once(ctx context.Context, spec procSpec) (msg, detail, full string) {
 	name, args, err := spec.command(ctx)
 	if err != nil {
-		return err.Error(), err.Error()
+		return err.Error(), err.Error(), err.Error()
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -166,11 +167,11 @@ func (p *proc) once(ctx context.Context, spec procSpec) (msg, detail string) {
 	var stdout io.ReadCloser
 	if spec.onStdout != nil {
 		if stdout, err = cmd.StdoutPipe(); err != nil {
-			return err.Error(), err.Error()
+			return err.Error(), err.Error(), err.Error()
 		}
 	}
 	if err := cmd.Start(); err != nil {
-		return err.Error(), err.Error()
+		return err.Error(), err.Error(), err.Error()
 	}
 	p.mu.Lock()
 	p.running, p.started, p.pid = true, time.Now(), cmd.Process.Pid
@@ -199,16 +200,17 @@ func (p *proc) once(ctx context.Context, spec procSpec) (msg, detail string) {
 	lines := tail.final()
 	switch {
 	case len(lines) == 0:
-		return ended, ended
+		return ended, ended, ended
 	case reason != "":
 		msg = reason
 	default:
 		msg = lines[len(lines)-1]
 	}
+	full = ended + ": " + strings.Join(lines, " | ")
 	if len(lines) > 6 {
 		lines = append(append(lines[:3:3], "…"), lines[len(lines)-3:]...)
 	}
-	return msg, fmt.Sprintf("%s: %s", ended, strings.Join(lines, " | "))
+	return msg, ended + ": " + strings.Join(lines, " | "), full
 }
 
 // tailWriter remembers the last lines a program printed, and when.

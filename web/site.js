@@ -26,6 +26,8 @@ function view() {
   return v;
 }
 
+let next;
+
 async function load() {
   try {
     const res = await fetch("/api/site", {cache: "no-store", signal: AbortSignal.timeout?.(30000)});
@@ -36,7 +38,8 @@ async function load() {
       closed();
     }
   } catch {}
-  setTimeout(load, 15000);
+  clearTimeout(next); // the editor calls this as well when it saves
+  next = setTimeout(load, 15000);
 }
 
 function closed() {

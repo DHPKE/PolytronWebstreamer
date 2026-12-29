@@ -23,10 +23,15 @@ export function play(box, id, formats, servers = [""]) {
   // A picture can stop, or never come, without any error, for example when the
   // server was restarted. Screens that show a channel for months must recover
   // by themselves: after 10 s without a new picture, 30 s without the first.
-  // Pictures are counted, because the time of a WebRTC stream runs on without them.
-  const pictures = () => video.getVideoPlaybackQuality?.().totalVideoFrames || video.currentTime;
-  const watch = setInterval(() => {
-    const now = pictures(), fine = playing ? video.paused || now !== seen : video.readyState > 2;
+  // Pictures are counted, because the time of a WebRTC stream runs on without
+  // them. Firefox counts those of WebRTC only in the connection's statistics.
+  let decoded = null;
+  const pictures = async () => await decoded?.().catch(() => null)
+    ?? (video.getVideoPlaybackQuality?.().totalVideoFrames || video.currentTime);
+  const watch = setInterval(async () => {
+    const connection = decoded, now = await pictures();
+    if (connection !== decoded) return;
+    const fine = playing ? video.paused || now !== seen : video.readyState > 2;
     seen = now;
     if (fine || off || document.hidden) still = 0;
     else if (++still >= (playing ? 5 : 15)) again();
@@ -85,7 +90,11 @@ export function play(box, id, formats, servers = [""]) {
   async function webrtc() {
     const pc = new RTCPeerConnection();
     let session;
+    decoded = async () => {
+      for (const s of (await pc.getStats()).values()) if (s.type === "inbound-rtp" && s.kind === "video") return s.framesDecoded;
+    };
     cleanup = () => {
+      decoded = null;
       pc.close();
       if (session) fetch(session, {method: "DELETE"}).catch(() => {});
       session = null;

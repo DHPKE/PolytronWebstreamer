@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -295,4 +296,72 @@ func TestKnownEdgeAsksAgain(t *testing.T) {
 	if !isNewRequest(cfg, &joinRequest{ID: "e1", Key: "new"}) || !isNewRequest(cfg, &joinRequest{ID: "e2", Key: "x"}) {
 		t.Error("a person must be asked")
 	}
+}
+
+// An edge's new address is kept only when the edge names it itself, and saving
+// the edge's dialog does not bring back the address it had when it was opened.
+func TestFollowEdge(t *testing.T) {
+	st, err := openStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, key := "0011223344556677", "00112233445566778899aabbccddeeff"
+	st.update(func(c *Config) error {
+		c.Role = "master"
+		c.Edges = []Edge{{ID: id, Name: "Edge", Key: key, URL: "http://10.0.0.5:8080", AutoIP: "10.0.0.5"}}
+		return nil
+	})
+	s := &Server{store: st, cluster: newCluster(st, nil, newManager(t.Context(), st, nil, ""), nil, "8080", "")}
+	sync := func(from, body string) {
+		t.Helper()
+		r := httptest.NewRequest("POST", "/api/edge/sync", strings.NewReader(body))
+		r.RemoteAddr = from + ":4000"
+		r.Header.Set("Authorization", "Bearer "+id+":"+key)
+		w := httptest.NewRecorder()
+		s.edgeSync(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatal(w.Code, w.Body)
+		}
+		// As if the edge had reported from there for a while.
+		s.cluster.edges[id].ipSince = time.Now().Add(-2 * time.Minute)
+	}
+	save := func(body string) {
+		t.Helper()
+		r := httptest.NewRequest("PUT", "/api/edges/"+id, strings.NewReader(body))
+		r.SetPathValue("id", id)
+		w := httptest.NewRecorder()
+		s.changeEdge(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatal(w.Code, w.Body)
+		}
+	}
+	want := func(u string, manual bool) {
+		t.Helper()
+		if e := st.get().Edges[0]; e.URL != u || e.Manual != manual {
+			t.Errorf("got %s %v, want %s %v", e.URL, e.Manual, u, manual)
+		}
+	}
+	for range 2 {
+		sync("10.0.0.66", `{"addresses": ["10.0.0.9"]}`) // somebody passes the connection on
+	}
+	want("http://10.0.0.5:8080", false)
+	for range 2 {
+		sync("10.0.0.66", `{}`)
+	}
+	want("http://10.0.0.5:8080", false)
+	for range 2 {
+		sync("10.0.0.9", `{"addresses": ["172.17.0.1", "10.0.0.9"]}`)
+	}
+	want("http://10.0.0.9:8080", false)
+
+	save(`{"name": "Hall", "url": ""}`)
+	want("http://10.0.0.9:8080", false)
+	if n := st.get().Edges[0].Name; n != "Hall" {
+		t.Error(n)
+	}
+	save(`{"name": "Hall", "url": "http://edge.example:8080"}`)
+	for range 2 {
+		sync("10.0.0.12", `{"addresses": ["10.0.0.12"]}`)
+	}
+	want("http://edge.example:8080", true)
 }
