@@ -228,7 +228,7 @@ function updateTile(t, c, s) {
     count.textContent = s?.viewers?.[key] || "";
     if (!t.busy && !t.error.textContent && problem && !["running", "waiting"].includes(problem)) t.error.textContent = `Cannot send ${name}: ${sentence(problem)}`;
   }
-  const sends = !!(c.tr10.video && !c.tr10.videoOff || c.tr10.audio && !c.tr10.audioOff), chosen = !!(c.tr10.video || c.tr10.audio);
+  const chosen = !!(c.tr10.video || c.tr10.audio), sends = !!(c.tr10.video && !c.tr10.videoOff || c.tr10.audio && !c.tr10.audioOff || chosen && c.tr10.data && !c.tr10.dataOff);
   t.tr10Label.hidden = !state.settings.tr10.enabled;
   t.tr10.disabled = !state.machine.tr10 && !sends;
   t.tr10Label.classList.toggle("off", !state.machine.tr10);
@@ -237,6 +237,7 @@ function updateTile(t, c, s) {
     : `${{...tr10Kinds, raw: "Uncompressed"}[c.tr10.video] ?? "Sound only"}${s?.tr10Kbit && c.tr10.video ? `, ${Math.round(s.tr10Kbit / 1000)} Mbit/s` : ""}`;
   if (!t.busy && !t.error.textContent && s?.tr10 && !["running", "waiting"].includes(s.tr10)) t.error.textContent = `Cannot send TR-10: ${sentence(s.tr10)}`;
   if (!t.busy && !t.error.textContent && s?.sound) t.error.textContent = `No sound: ${sentence(s.sound)}`;
+  if (!t.busy && !t.error.textContent && s?.noData) t.error.textContent = `Ancillary data is not passed on: ${sentence(s.noData)}`;
   for (const [paths, what] of [[s?.sentPaths, "output"], [s?.receivedPaths, "input"]])
     if (!t.busy && !t.error.textContent && paths && !paths.protected && paths.note) t.error.textContent = `The TR-10 ${what} has no protection now: ${sentence(paths.note)}`;
   if (!t.busy) for (const k of ["video", "audio"]) t.mcast[k].box.checked = c.multicast[k];
@@ -270,8 +271,8 @@ async function setTR10(id, box) {
     : {video: !state.machine.tr10JXS ? "raw" : state.machine.tr10JXSReceiver ? "h264" : "jxs", audio: true};
   t.busy++;
   try {
-    await api("PUT", `/channels/${encodeURIComponent(id)}`, {tr10: {...stream, videoOff: false, audioOff: false, videoPathOff: [false, false], audioPathOff: [false, false]}});
-    Object.assign(c.tr10, stream, {videoOff: false, audioOff: false});
+    await api("PUT", `/channels/${encodeURIComponent(id)}`, {tr10: {...stream, videoOff: false, audioOff: false, dataOff: false, videoPathOff: [false, false], audioPathOff: [false, false], dataPathOff: [false, false]}});
+    Object.assign(c.tr10, stream, {videoOff: false, audioOff: false, dataOff: false});
     t.error.textContent = "";
   } catch (e) {
     box.checked = !on;
@@ -340,8 +341,9 @@ function openLinks(id) {
     const ways = (first, second) => state.settings.tr10.secondIP && second ? `${first} and ${second}` : first;
     if (c.tr10.video) rows.push([true, `TR-10 picture (${tr10Kinds[c.tr10.video]})`, ways(c.tr10.videoGroup, c.tr10.videoGroup2)]);
     if (c.tr10.audio) rows.push([true, `TR-10 sound (${c.tr10.aes3 ? "AES3" : "L24"}, 48 kHz, stereo)`, ways(c.tr10.audioGroup, c.tr10.audioGroup2)]);
+    if (c.tr10.data) rows.push([true, "TR-10 ancillary data", ways(c.tr10.dataGroup, c.tr10.dataGroup2)]);
     api("GET", `/channels/${encodeURIComponent(id)}/tr10`).then(sdp => {
-      for (const [k, label] of [["video", "TR-10 picture, SDP"], ["audio", "TR-10 sound, SDP"]]) if (sdp[k]) $("#link-list").append(textRow(label, sdp[k]));
+      for (const [k, label] of [["video", "TR-10 picture, SDP"], ["audio", "TR-10 sound, SDP"], ["data", "TR-10 ancillary data, SDP"]]) if (sdp[k]) $("#link-list").append(textRow(label, sdp[k]));
     }).catch(() => {});
   }
   $("#links-tr10").hidden = !tr10;
@@ -415,11 +417,11 @@ function openChannel(id) {
     d.querySelector(".in-tr10").hidden = type !== "tr10";
     d.querySelector(".in-push").hidden = type !== "push";
     d.querySelector(".in-other").hidden = type !== "other";
+    for (const e of d.querySelectorAll(".tr10-data")) e.hidden = type !== "tr10" || !f.trData.checked || e.matches(".tr10-second") && !state.settings.tr10.secondIP;
     $("#in-hint").textContent = hints[type];
     if (type === "push") showPush();
   };
-  f.inType.onchange = showType;
-  showType();
+  f.inType.onchange = f.trData.onchange = showType;
   $("#in-source-find").onclick = () => run(form, $("#in-source-find"), "Searching…", async () => {
     const type = f.inType.value, {sources} = await api("GET", `/${type}/sources`);
     if (f.inType.value !== type) return;
@@ -429,6 +431,7 @@ function openChannel(id) {
     f.inSource.focus();
   });
   tr10Form(form, f, c);
+  showType();
   [f.mcHost.value, f.mcPort.value] = splitGroup(c.multicast.group);
   [f.acHost.value, f.acPort.value] = splitGroup(c.multicast.audioGroup);
   f.mcVideo.checked = c.multicast.video;
@@ -496,7 +499,10 @@ function tr10Form(form, f, c) {
   const second = !!settings.tr10.secondIP;
   [f.trvHost2.value, f.trvPort2.value] = splitGroup(o.videoGroup2 ?? "");
   [f.traHost2.value, f.traPort2.value] = splitGroup(o.audioGroup2 ?? "");
-  for (const row of form.querySelectorAll(".tr10-second")) row.hidden = !second;
+  f.trData.checked = !!o.data;
+  [f.trdHost.value, f.trdPort.value] = splitGroup(o.dataGroup ?? "");
+  [f.trdHost2.value, f.trdPort2.value] = splitGroup(o.dataGroup2 ?? "");
+  for (const row of form.querySelectorAll(".tr10-second:not(.tr10-data)")) row.hidden = !second;
   const need = () => {
     const kind = f.trVideo.value, coded = kind === "h264" || kind === "h265";
     f.trMbit.closest("label").hidden = !coded;
@@ -522,6 +528,7 @@ function tr10Form(form, f, c) {
   $("#tr10-in-encrypted").hidden = $("#tr10-in-encrypted-hint").hidden = !keys.length;
   f.trVideoSDP.value = c.tr10In.video.sdp;
   f.trAudioSDP.value = c.tr10In.audio.sdp;
+  f.trDataSDP.value = c.tr10In.data?.sdp ?? "";
   const map = c.soundMap ?? {}, sound = () => {
     const received = Number(/^a=rtpmap:\d+ (?:L|AM)\d+\/\d+(?:\/(\d+))?/m.exec(f.trAudioSDP.value)?.[1] ?? (f.trAudioSDP.value.trim() ? 1 : 2));
     soundChoice([f.trInLeft, f.trInRight], map.in, Array.from({length: received}, (_, i) => `Channel ${i + 1}`));
@@ -543,13 +550,14 @@ function tr10Form(form, f, c) {
   search.onclick = () => run(form, search, "Searching…", async () => {
     senders = await api("GET", "/tr10/senders");
     if (!senders.length) throw new Error("No TR-10 or ST 2110 senders with NMOS were found on the network.");
-    found.replaceChildren(option("", "Choose a sender"), ...senders.map(s => option(s.id, `${s.device ? s.device + ": " : ""}${s.label} (${s.format || s.kind})${s.active ? "" : ", off"}`)));
+    found.replaceChildren(option("", "Choose a sender"), ...senders.map(s => option(s.id, `${s.device ? s.device + ": " : ""}${s.label} (${s.kind === "data" ? "ancillary data" : s.format || s.kind})${s.active ? "" : ", off"}`)));
   });
   found.onchange = () => {
     const s = senders.find(s => s.id === found.value);
     if (s) run(form, search, "Fetching…", async () => {
       const {sdp} = await api("GET", `/tr10/senders/${encodeURIComponent(s.id)}`);
-      (s.kind === "audio" ? f.trAudioSDP : f.trVideoSDP).value = sdp;
+      ({audio: f.trAudioSDP, data: f.trDataSDP}[s.kind] ?? f.trVideoSDP).value = sdp;
+      if (s.kind === "data" && !f.trData.checked) f.trData.click();
       sound();
     });
   };
@@ -587,8 +595,10 @@ function tr10Values(f, c) {
   const v = {};
   if (state.settings.tr10.enabled) v.tr10 = {video: f.trVideo.value, format: f.trFormat.value, bpp: Number(f.trBPP.value), mbit: decimal(f.trMbit.value) || 0, audio: f.trAudio.checked,
     keyID: f.trKey.value, fec: f.trFEC.checked, aes3: f.trAES3.checked, videoGroup: group(f.trvHost, f.trvPort), audioGroup: group(f.traHost, f.traPort), videoGroup2: group(f.trvHost2, f.trvPort2), audioGroup2: group(f.traHost2, f.traPort2),
+    ...f.inType.value === "tr10" && f.trData.checked && {dataGroup: group(f.trdHost, f.trdPort), dataGroup2: group(f.trdHost2, f.trdPort2)},
     // What a controller switched off stays off, unless it is chosen anew here.
-    videoOff: !!c.tr10.videoOff && f.trVideo.value === c.tr10.video, audioOff: !!c.tr10.audioOff && f.trAudio.checked && c.tr10.audio};
+    videoOff: !!c.tr10.videoOff && f.trVideo.value === c.tr10.video, audioOff: !!c.tr10.audioOff && f.trAudio.checked && c.tr10.audio, dataOff: !!c.tr10.dataOff && f.trData.checked && !!c.tr10.data};
+  v.tr10 = {...v.tr10, data: f.inType.value === "tr10" && f.trData.checked}; // this switch is there also while TR-10 is off in the settings
   // A new description starts afresh; an unchanged one keeps what a controller set.
   const lines = s => s.replaceAll("\r", "").trim(), take = (box, old) => lines(box.value) === lines(old.sdp) ? old : {sdp: box.value.trim(), group: "", source: "", group2: "", source2: "", sender: "", off: false};
   // Only what was changed here: a controller may have switched the sound meanwhile.
@@ -596,7 +606,8 @@ function tr10Values(f, c) {
   for (const [way, ...sides] of [["in", f.trInLeft, f.trInRight], ["out", f.trOutLeft, f.trOutRight]]) {
     if (sides.some(box => box.value !== box.dataset.was)) v.soundMap[way] = sides.map(box => Number(box.value));
   }
-  if (f.inType.value === "tr10") v.tr10In = {video: take(f.trVideoSDP, c.tr10In.video), audio: take(f.trAudioSDP, c.tr10In.audio), encrypted: f.trEncrypted.checked};
+  if (f.inType.value === "tr10") v.tr10In = {video: take(f.trVideoSDP, c.tr10In.video), audio: take(f.trAudioSDP, c.tr10In.audio), encrypted: f.trEncrypted.checked,
+    ...f.trData.checked && {data: take(f.trDataSDP, c.tr10In.data ?? {sdp: ""})}};
   return v;
 }
 

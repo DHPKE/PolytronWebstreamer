@@ -182,14 +182,14 @@ func TestStreamHealth(t *testing.T) {
 	if _, _, n := h.look(in, now); n.Lost != 4 {
 		t.Errorf("%+v", n)
 	}
-	h.ended(inputPlace("c", ""), "", now) // this server starts it anew
+	h.ended(inputPlaces("c"), "", now) // this server starts it anew
 	if f, _, _ := h.look(in, now.Add(4*time.Second)); f.level != healthGood {
 		t.Error("a short pause is a fault")
 	}
 	if f, _, _ := h.look(in, now.Add(6*time.Second)); f.level != healthBad {
 		t.Error("a long pause is none")
 	}
-	h.ended(inputPlace("c", ""), "exit status 1: x | tr10-bridge: it broke | more", now)
+	h.ended(inputPlaces("c"), "exit status 1: x | tr10-bridge: it broke | more", now)
 	if f, _, _ := h.look(in, now); f != (verdict{healthBad, "it broke"}) {
 		t.Error(f)
 	}
@@ -218,7 +218,7 @@ func TestStreamHealth(t *testing.T) {
 	see(out, tr10Event{Packets: 300, tr10PathEvent: works, Late: 1, PathErrors: [2]int64{4, 0}}, 2, 1)
 	see(out, tr10Event{Packets: 400, Late: 1, PathErrors: [2]int64{4, 0}}, 3, 1)
 	see(out, tr10Event{Packets: 400, tr10PathEvent: works, Late: 1, PathErrors: [2]int64{4, 0}}, 3, 1)
-	h.ended(outputPlace("c", ""), "no new picture", now)
+	h.ended(outputPlaces("c"), "no new picture", now)
 	h.begin(out, [2]bool{false, true}, now) // the allowance for a start is not for one that failed
 	if f, _, _ := h.look(out, now); f.level != healthBad {
 		t.Error("a sender that failed is well again before it sends")
@@ -230,7 +230,7 @@ func TestStreamHealth(t *testing.T) {
 	if _, _, n := h.look(out, now); n.Path != [2]uint64{4, 7} || n.Paths != [2]bool{false, true} {
 		t.Errorf("%+v", n)
 	}
-	h.ended(outputPlace("c", ""), "rtsp://127.0.0.1/in/0123456789abcdef01234567: refused", now)
+	h.ended(outputPlaces("c"), "rtsp://127.0.0.1/in/0123456789abcdef01234567: refused", now)
 	if f, _, _ := h.look(out, now); strings.Contains(f.why, "0123") {
 		t.Error("a stream key:", f.why)
 	}

@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -313,11 +312,10 @@ func (w *pathWatch) sum(linked [2]bool) *PathStatus {
 	return s
 }
 
-// oneWay says it when a controller switched a path of a stream off. The other
-// stream alone would look protected.
-func (s *PathStatus) oneWay(off ...[2]bool) *PathStatus {
-	if s != nil && s.Protected && slices.ContainsFunc(off, func(o [2]bool) bool { return o[0] != o[1] }) {
+// oneWay notes that a controller switched a path of a stream off: the other
+// streams alone would look protected.
+func (s *PathStatus) oneWay(off [2]bool) {
+	if s != nil && s.Protected && off[0] != off[1] {
 		s.Protected, s.Note = false, "a controller switched one of the networks off"
 	}
-	return s
 }

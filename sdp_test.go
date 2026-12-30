@@ -21,7 +21,9 @@ func sampleStreams() map[string]StreamInfo {
 		Channels: 2, Rate: 48000, PtimeUS: 1000, RefClk: "ptp=IEEE1588-2008:EC-46-70-FF-FE-10-FF-B0:127", MediaClk: "direct=0", TR10: true, Payload: 97, SessionID: 7, SessionVersion: 9}
 	short := audio
 	short.PtimeUS, short.Channels, short.Codec = 125, 8, "L16"
-	return map[string]StreamInfo{"jxs": jxs, "raw": raw, "h264": h264, "h265": h265, "audio": audio, "short": short}
+	data := StreamInfo{Kind: "data", Codec: "smpte291", Name: "Studio 1", Origin: "10.1.1.60", Source: "10.1.1.60", Group: "239.3.1.60", Port: 5004, TTL: 16,
+		RateN: 60000, RateD: 1001, RefClk: "localmac=00-20-FC-32-2F-40", MediaClk: "direct=0", TR10: true, Payload: 98, SessionID: 7, SessionVersion: 9}
+	return map[string]StreamInfo{"data": data, "jxs": jxs, "raw": raw, "h264": h264, "h265": h265, "audio": audio, "short": short}
 }
 
 func TestSDPRoundTrip(t *testing.T) {

@@ -40,6 +40,7 @@ struct stream {
     const char *codec;
     void (*take)(const uint8_t *payload, int len, uint32_t rtp, bool marker);
     void (*lost)(void);
+    _Atomic double last; // when a packet came, 0: none did
     // Two paths or error correction, see receive_merged.
     path_t path[2];
     int paths;
@@ -70,12 +71,11 @@ typedef struct {
 static struct {
     video_t v;
     audio_t a;
-    bool has_video, has_audio, raw, rgb, coded; // coded: H.264 or H.265
+    bool has_video, has_audio, has_data, raw, rgb, coded; // coded: H.264 or H.265
     int outs; // channels of the sound FFmpeg gets
-    stream_t vs, as;
+    stream_t vs, as, ds;
     atomic_llong broken, skipped, frames, samples, good; // good: pictures that could be used
     atomic_llong min_offset, max_offset;
-    _Atomic double last_video, last_audio;
     int vfd, afd;
     // pictures from the network to the decoder
     pthread_mutex_t m;
@@ -98,7 +98,8 @@ static struct {
     atomic_bool placed;
     // Dolby inside of AES3
     char **decoder;
-    bool pass;
+    bool pass, pass_data;
+    _Atomic double data_shut; // until then ancillary data is protected
 } rx = {.m = PTHREAD_MUTEX_INITIALIZER, .ready = PTHREAD_COND_INITIALIZER, .sound_ready = PTHREAD_COND_INITIALIZER,
         .min_offset = INT64_MAX, .max_offset = INT64_MIN};
 
@@ -128,6 +129,10 @@ static void map_time(stream_t *s, uint32_t ssrc, int64_t tai, uint32_t rtp) {
 static void check_protection(const stream_t *s, const uint8_t *b, size_t n) {
     const char *how = protection(b, n, s->pep != NULL);
     if (!how) return;
+    if (s == &rx.ds) { // picture and sound go on, and this does too once no report says so any more
+        if (atomic_exchange(&rx.data_shut, now() + 10) < now()) complain("the ancillary data is protected with %s, which this server cannot receive", how);
+        return;
+    }
     complain("this stream is protected with %s, which this server cannot receive", how);
     _exit(1); // nothing of it may reach the decoder
 }
@@ -228,7 +233,7 @@ static void *receive_packets(void *arg) {
             if (errno != EINTR) usleep(100000);
             continue;
         }
-        atomic_store(s->video ? &rx.last_video : &rx.last_audio, now());
+        atomic_store(&s->last, now());
         for (int i = 0; i < n; i++)
             if (!(m[i].msg_hdr.msg_flags & MSG_TRUNC)) sort_in(s, data[i], (int)m[i].msg_len);
     }
@@ -349,7 +354,7 @@ static void *receive_merged(void *arg) {
                 int n = recvmmsg(s->fds[k][0], m, BATCH, MSG_DONTWAIT, NULL);
                 if (n <= 0) continue;
                 more |= n == BATCH;
-                atomic_store(s->video ? &rx.last_video : &rx.last_audio, now());
+                atomic_store(&s->last, now());
                 int64_t t = mono();
                 for (int i = 0; i < n; i++) {
                     if (m[i].msg_hdr.msg_flags & MSG_TRUNC) continue;
@@ -448,6 +453,7 @@ static void *report_health(void *arg) {
         sleep(1);
         if (rx.has_video) tell_health("video", &rx.vs);
         if (rx.has_audio) tell_health("audio", &rx.as);
+        if (rx.has_data) tell_health("data", &rx.ds);
     }
     return NULL;
 }
@@ -1088,6 +1094,30 @@ static void *write_audio(void *arg) {
     return NULL;
 }
 
+// ---- ancillary data ----
+
+// Only the sender around this program wants it. The picture never waits for
+// it: what that one does not read at once is lost.
+static anc_t anc;
+
+static void pass_data(const uint8_t *packet, int len) {
+    if (len) memcpy(anc.b, packet, (size_t)len);
+    anc.len = len;
+    if (write(DATA_FD, &anc, sizeof anc) < 0) return;
+}
+
+static void data_lost(void) {}
+
+static void take_data(const uint8_t *b, int len, uint32_t rtp, bool marker) {
+    (void)marker;
+    if (!rx.pass_data || !atomic_load(&rx.placed) || now() < atomic_load(&rx.data_shut)) return;
+    int64_t t = time_of(&rx.ds, rtp), newest = atomic_load(&rx.newest);
+    if (llabs(t - newest) > 2 * SEC) t = newest; // from a device with a clock of its own
+    else if (len >= ANC_HEAD && b[5] >> 6 == 3) t -= tick(1) / 2; // the second field belongs to the same picture
+    anc.at = t - atomic_load(&rx.origin);
+    if (!anc_take(b, len, pass_data)) pass_data(NULL, 0);
+}
+
 // ---- running ----
 
 static bool open_stream(stream_t *s, const path_t *path, int paths, int slots) {
@@ -1102,7 +1132,7 @@ static bool open_stream(stream_t *s, const path_t *path, int paths, int slots) {
            !pthread_create(&t, NULL, receive_reports, s) && !pthread_create(&t, NULL, receive_packets, s);
 }
 
-static bool open_streams(video_t *v, audio_t *a) {
+static bool open_streams(video_t *v, audio_t *a, data_t *d) {
     if (v) {
         rx.has_video = true;
         rx.v = *v;
@@ -1127,8 +1157,13 @@ static bool open_streams(video_t *v, audio_t *a) {
         if (!(rx.sound = calloc(SOUNDS, sizeof *rx.sound))) return false;
         rx.as = (stream_t){.clock = AUDIO_CLOCK, .patience = 8, .take = take_audio, .lost = audio_lost, .fec = a->fec, .pep = a->pep, .codec = ""};
     }
+    if (d) { // there is hardly more than a packet for each picture: do not wait long for a missing one
+        rx.has_data = true;
+        rx.ds = (stream_t){.clock = VIDEO_CLOCK, .patience = 1, .take = take_data, .lost = data_lost, .fec = d->fec, .pep = d->pep, .codec = "smpte291"};
+    }
     pthread_t t;
     return (!v || open_stream(&rx.vs, v->path, v->paths, video_slots(v))) && (!a || open_stream(&rx.as, a->path, a->paths, 512)) &&
+           (!d || open_stream(&rx.ds, d->path, d->paths, 512)) &&
            !pthread_create(&t, NULL, report_health, NULL);
 }
 
@@ -1145,6 +1180,7 @@ static void watch(void) {
          atomic_load(&rx.frames), atomic_load(&rx.samples), (long long)(low / 1000), (long long)(high / 1000));
     if (rx.has_video) tell_paths("video", &rx.vs);
     if (rx.has_audio) tell_paths("audio", &rx.as);
+    if (rx.has_data) tell_paths("data", &rx.ds);
 }
 
 // Waits for the first good picture; the second field of an interlaced one completes it.
@@ -1178,25 +1214,30 @@ static void no_signal(void) {
 }
 
 int run_probe(video_t *v, audio_t *a) {
-    if (!open_streams(v, a)) return 1;
+    if (!open_streams(v, a, NULL)) return 1;
     bool picture = v && (rx.coded ? first_unit(7) != NULL : first_picture(5) != NULL); // a start every 5 seconds
     double end = now() + (picture ? 1 : 3);
-    while (a && atomic_load(&rx.last_audio) == 0 && now() < end) usleep(50000);
-    bool sound = atomic_load(&rx.last_audio) != 0;
+    while (a && atomic_load(&rx.as.last) == 0 && now() < end) usleep(50000);
+    bool sound = atomic_load(&rx.as.last) != 0;
     if (!picture && (v || !sound)) { no_signal(); return 1; } // with a wrong key the sound arrives as noise
     emit("{\"video\":%s,\"audio\":%s}", picture ? "true" : "false", sound ? "true" : "false");
     return 0;
 }
 
-int run_receive(video_t *v, audio_t *a, const uint8_t *params, size_t params_len, char **decoder, bool pass, int argc, char **argv) {
+int run_receive(video_t *v, audio_t *a, data_t *d, const uint8_t *params, size_t params_len, char **decoder, bool pass, bool pass_data, int argc, char **argv) {
     if ((rx.pass = pass) && fcntl(BURST_FD, F_SETFD, FD_CLOEXEC)) { complain("--pass needs descriptor %d", BURST_FD); return 2; }
+    // A packet is so small that the pipe takes it as a whole or not at all.
+    if ((rx.pass_data = pass_data) && (fcntl(DATA_FD, F_SETFD, FD_CLOEXEC) || fcntl(DATA_FD, F_SETFL, O_NONBLOCK))) {
+        complain("--pass-data needs descriptor %d", DATA_FD);
+        return 2;
+    }
     rx.decoder = decoder;
     rx.params = params;
     rx.params_len = params_len;
-    if (!open_streams(v, a)) return 1;
+    if (!open_streams(v, a, d)) return 1;
     void *first = NULL;
     if (v && !(first = is_coded(v) ? (void *)first_unit(15) : first_picture(15))) { no_signal(); return 1; }
-    for (double end = now() + 15; !v && atomic_load(&rx.last_audio) == 0; usleep(20000))
+    for (double end = now() + 15; !v && atomic_load(&rx.as.last) == 0; usleep(20000))
         if (now() > end) { complain("no signal"); return 1; }
 
     char size[32], rate[32], chans[16];

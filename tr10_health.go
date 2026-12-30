@@ -71,6 +71,15 @@ func (h *tr10Health) get(place string) *streamHealth {
 func inputPlace(id, kind string) string  { return id + "/in/" + kind }
 func outputPlace(id, kind string) string { return id + "/out/" + kind }
 
+// inputPlaces are the streams the program of a channel's input reports about,
+// outputPlaces those of its sender.
+func inputPlaces(id string) []string {
+	return []string{inputPlace(id, "video"), inputPlace(id, "audio")}
+}
+func outputPlaces(id string) []string {
+	return []string{outputPlace(id, "video"), outputPlace(id, "audio"), outputPlace(id, "data"), inputPlace(id, "data")}
+}
+
 // begin says that a program starts to carry a stream over these paths. Its counters start at 0.
 func (h *tr10Health) begin(place string, paths [2]bool, now time.Time) {
 	h.mu.Lock()
@@ -82,7 +91,7 @@ func (h *tr10Health) begin(place string, paths [2]bool, now time.Time) {
 // ended says that there is no program any more, and why. Without a reason this
 // server ended it, usually to start it with other settings: a short moment
 // that is no fault.
-func (h *tr10Health) ended(prefix, why string, now time.Time) {
+func (h *tr10Health) ended(places []string, why string, now time.Time) {
 	if i := strings.Index(why, "tr10-bridge: "); i >= 0 {
 		why = why[i+len("tr10-bridge: "):]
 	}
@@ -90,8 +99,8 @@ func (h *tr10Health) ended(prefix, why string, now time.Time) {
 	why = keyPathPattern.ReplaceAllString(why, "in/***")
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for _, kind := range tr10Kinds {
-		s := h.get(prefix + kind)
+	for _, place := range places {
+		s := h.get(place)
 		s.trouble, s.began, s.failed = why, time.Time{}, s.failed || why != ""
 		if why != "" {
 			s.valid = time.Time{}
@@ -120,8 +129,8 @@ func (h *tr10Health) look(place string, now time.Time) (flow, essence verdict, t
 			return v, v, s.total
 		}
 		if why = "the program does not report"; s.reports == 0 {
-			if why = "the program is starting"; strings.HasSuffix(place, "/audio") {
-				why = "waiting for the picture" // a coded one is looked at first, without the sound
+			if why = "the program is starting"; !strings.HasSuffix(place, "/video") {
+				why = "waiting for the picture" // a coded one is looked at first, without the others
 			}
 		}
 	}
@@ -252,9 +261,9 @@ func (w *helperOutput) rest() []byte { return append(w.other, w.line...) }
 // paths are the ones a received stream comes over.
 func (s StreamInfo) paths() [2]bool { return [2]bool{s.Group != "", s.Path2.Group != ""} }
 
-// watchInput prepares for the reports about the streams a channel receives.
-func (m *Manager) watchInput(cfg Config, c Channel) {
-	for _, kind := range tr10Kinds {
+// watchInput prepares for the reports about streams a channel receives.
+func (m *Manager) watchInput(cfg Config, c Channel, kinds []string) {
+	for _, kind := range kinds {
 		t := c.TR10In.of(kind)
 		if s, err := t.use(cfg, kind); err == nil && !t.Off {
 			m.tr10.health.begin(inputPlace(c.ID, kind), s.paths(), time.Now())
@@ -264,7 +273,7 @@ func (m *Manager) watchInput(cfg Config, c Channel) {
 
 func (m *Manager) watchOutput(cfg Config, c Channel) {
 	second := tr10Second(cfg) != ""
-	for _, kind := range tr10Kinds {
+	for _, kind := range c.TR10.kinds() {
 		off := *c.TR10.of(kind).pathOff
 		paths := [2]bool{true, false}
 		if second {

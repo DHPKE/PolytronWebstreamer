@@ -92,8 +92,9 @@ static bool cipher(pep_t *p, uint8_t *out, const uint8_t *in, size_t n) {
 size_t pep_seal(pep_t *p, bool full, const uint8_t *head, size_t head_len, const uint8_t *data, size_t len, size_t clear, uint8_t *out) {
     uint8_t *o = out;
     size_t rest = head_len - 12, secret = rest + len - clear;
-    if (rest + len <= clear) return 0;
-    if (p->limit - p->ctr < (secret + 15) / 16) {
+    if (rest + len < clear) return 0;
+    uint64_t blocks = secret ? (secret + 15) / 16 : 1; // also one with nothing to hide has a counter of its own
+    if (p->limit - p->ctr < blocks) {
         char text[17];
         p->limit += RESERVE;
         snprintf(text, sizeof text, "%016llx", (unsigned long long)p->limit);
@@ -118,7 +119,7 @@ size_t pep_seal(pep_t *p, bool full, const uint8_t *head, size_t head_len, const
         o += 8;
     }
     if (!start(p, p->ctr)) return 0;
-    p->ctr += (secret + 15) / 16;
+    p->ctr += blocks;
     // The clear part is the payload header. It may lie in the head, or be the beginning of the data.
     size_t in_head = clear < rest ? clear : rest, in_data = clear - in_head;
     memcpy(o, head + 12, in_head);
@@ -199,6 +200,7 @@ size_t pep_clear(const char *codec, const uint8_t *payload, size_t len) {
     if (!strcmp(codec, "jxs")) return 4;
     if (!strcmp(codec, "h264")) return 1;
     if (!strcmp(codec, "h265")) return 2;
+    if (!strcmp(codec, "smpte291")) return ANC_HEAD;
     if (strcmp(codec, "raw")) return 0; // sound
     size_t at = 2;
     for (bool more = true; more; at += 6) {

@@ -6,9 +6,12 @@
 //   tr10-bridge receive [the same options]                                          --if ADDR -- ffmpeg ARGS... (with @TR10_INPUT@)
 //   tr10-bridge probe   [the same options]                                          --if ADDR
 //
+// Ancillary data (--data) is a third stream with the options of the others.
+//
 // FFmpeg writes (send) raw pictures to descriptor 3 and s32le sound with 48 kHz
 // to 4, or reads (receive) them from 5 and 6. With --bursts ts it also writes
-// undecoded AC-3 as MPEG-TS to 7. The server reads the JSON lines on
+// undecoded AC-3 as MPEG-TS to 7. Ancillary data only comes from a receiving
+// tr10-bridge around FFmpeg, on 8. The server reads the JSON lines on
 // stdout. For H.264 and H.265 a second FFmpeg encodes (send --encoder, see
 // send.c), and the receiving one gets MPEG-TS instead of raw pictures.
 // With --if2 and the options that end with 2 a stream takes a second path too,
@@ -22,7 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define BRIDGE_VERSION 9
+#define BRIDGE_VERSION 10
 
 static int usage(const char *wrong) {
     if (wrong) complain("wrong or missing: %s", wrong);
@@ -33,8 +36,10 @@ static int usage(const char *wrong) {
             "         [--sampling YCbCr-4:2:2|RGB] [--colorimetry BT709] [--tcs SDR] [--range NARROW] --video-group ADDR:PORT [--video-source ADDR] [--video-pt 96]\n"
             "         --audio L24|L16|AM824 [--channels 2] [--ptime 1000] [--order 'SMPTE2110.(ST)'] --audio-group ADDR:PORT [--audio-source ADDR] [--audio-pt 97]\n"
             "         [--kbit N --encoder COUNT ffmpeg ARGS...] [--params HEX] [--video-key FILE] [--audio-key FILE] [--video-fec] [--audio-fec] [--sound-map FILE] [-- ffmpeg ARGS...]\n"
+            "         --data smpte291 --data-group ADDR:PORT [--data-source ADDR] [--data-pt 98] [--data-key FILE] [--data-fec],\n"
+            "         with [--data-given] [--reshaped] when sending, [--pass-data] when receiving\n"
             "         AM824: [--bursts ts|helper] when sending, [--pass] [--decoder COUNT ffmpeg ARGS...] when receiving\n"
-            "         for a second path: --if2 ADDR, --video-group2, --video-source2, --video-pt2, --audio-group2, --audio-source2, --audio-pt2\n");
+            "         for a second path: --if2 ADDR, --video-group2, --video-source2, --video-pt2, --audio-group2, --audio-source2, --audio-pt2, and the same for data\n");
     return 2;
 }
 
@@ -86,6 +91,21 @@ static bool read_params(const char *s) {
     return params_len > 0;
 }
 
+// The streams, and what is set for each of them in the same way.
+enum { VIDEO, AUDIO, DATA, KINDS };
+static const char *kinds[KINDS] = {"video", "audio", "data"};
+
+// Of an option such as --audio-group the kind and the rest behind it, else KINDS.
+static int kind_of(const char *o, const char **rest) {
+    for (int k = 0; k < KINDS; k++) {
+        size_t n = strlen(kinds[k]);
+        if (strncmp(o, "--", 2) || strncmp(o + 2, kinds[k], n) || o[2 + n] != '-') continue;
+        *rest = o + 3 + n;
+        return k;
+    }
+    return KINDS;
+}
+
 #define TEXT(field, value) (snprintf(field, sizeof field, "%s", value) < (int)sizeof field)
 
 int main(int argc, char **argv) {
@@ -97,28 +117,37 @@ int main(int argc, char **argv) {
     }
     static video_t v = {.pt = VIDEO_PT, .input = "yuv420p", .bpp = 4, .sampling = "YCbCr-4:2:2", .colorimetry = "BT709", .tcs = "SDR", .range = "NARROW"};
     static audio_t a = {.pt = AUDIO_PT, .channels = 2, .ptime_us = 1000};
+    static data_t d = {0};
     static net_t n = {.ttl = 16, .dscp_video = 36, .dscp_audio = 34};
-    path_t vp[2] = {{.pt = VIDEO_PT}, {.pt = VIDEO_PT}}, ap[2] = {{.pt = AUDIO_PT}, {.pt = AUDIO_PT}};
+    path_t paths[KINDS][2] = {{{.pt = VIDEO_PT}, {.pt = VIDEO_PT}}, {{.pt = AUDIO_PT}, {.pt = AUDIO_PT}}, {{.pt = DATA_PT}, {.pt = DATA_PT}}};
+    pep_t **const keys[KINDS] = {&v.pep, &a.pep, &d.pep};
+    bool *const fec[KINDS] = {&v.fec, &a.fec, &d.fec};
     struct in_addr port[2] = {0};
     char **coder = NULL; // a second FFmpeg: the encoder of the pictures, or the decoder of the sound
     bursts_t bursts = NO_BURSTS;
-    bool pass = false;
+    bool pass = false, pass_data = false, data = false;
     const char *phc = NULL, *refclk = "localmac=00-00-00-00-00-00";
     int i = 2;
     for (; i < argc; i++) {
         const char *o = argv[i];
         if (strcmp(o, "--") == 0) { i++; break; }
         if (strcmp(o, "--interlaced") == 0) { v.interlaced = true; continue; }
-        if (strcmp(o, "--video-fec") == 0) { v.fec = true; continue; }
-        if (strcmp(o, "--audio-fec") == 0) { a.fec = true; continue; }
         if (strcmp(o, "--pass") == 0) { pass = true; continue; }
+        if (strcmp(o, "--pass-data") == 0) { pass_data = true; continue; }
+        if (strcmp(o, "--data-given") == 0) { d.given = true; continue; }
+        if (strcmp(o, "--reshaped") == 0) { d.reshaped = true; continue; }
+        const char *rest;
+        int kind = kind_of(o, &rest);
+        if (kind < KINDS && strcmp(rest, "fec") == 0) { *fec[kind] = true; continue; }
         const char *x = i + 1 < argc ? argv[++i] : "";
         bool ok = false;
-        size_t size = strlen(o);
         if (strcmp(o, "--if") == 0) ok = inet_pton(AF_INET, x, &port[0]) == 1;
         else if (strcmp(o, "--if2") == 0) ok = inet_pton(AF_INET, x, &port[1]) == 1;
-        else if (strncmp(o, "--video-", 8) == 0 && strcmp(o, "--video-key")) ok = path_option(o + 8, o[size - 1] == '2' ? &vp[1] : &vp[0], x);
-        else if (strncmp(o, "--audio-", 8) == 0 && strcmp(o, "--audio-key")) ok = path_option(o + 8, o[size - 1] == '2' ? &ap[1] : &ap[0], x);
+        else if (kind < KINDS && strcmp(rest, "key") == 0) {
+            if (!(*keys[kind] = pep_open(x, strcmp(cmd, "send") == 0))) return 1;
+            ok = true;
+        }
+        else if (kind < KINDS) ok = path_option(rest, &paths[kind][o[strlen(o) - 1] == '2'], x);
         else if (strcmp(o, "--ttl") == 0) ok = (n.ttl = atoi(x)) > 0 && n.ttl < 256;
         else if (strcmp(o, "--phc") == 0) { phc = x; ok = true; }
         else if (strcmp(o, "--refclk") == 0) { refclk = x; ok = *x && strlen(x) <= 64; }
@@ -148,6 +177,7 @@ int main(int argc, char **argv) {
             a.bits = !strcmp(x, "L24") || a.aes3 ? 24 : !strcmp(x, "L16") ? 16 : 0;
             ok = a.bits;
         }
+        else if (strcmp(o, "--data") == 0) ok = data = !strcmp(x, "smpte291");
         else if (strcmp(o, "--bursts") == 0) ok = (bursts = !strcmp(x, "ts") ? FROM_TS : !strcmp(x, "helper") ? FROM_HELPER : NO_BURSTS) != NO_BURSTS;
         else if (strcmp(o, "--channels") == 0) ok = (a.channels = atoi(x)) >= 1 && a.channels <= 64;
         else if (strcmp(o, "--ptime") == 0) ok = (a.ptime_us = atoi(x)) == 1000 || a.ptime_us == 125;
@@ -155,22 +185,22 @@ int main(int argc, char **argv) {
             if (!(ok = a.mapped = sound_map_open(x))) { complain("the sound map cannot be read"); return 1; }
         }
         else if (strcmp(o, "--order") == 0) ok = TEXT(a.order, x);
-        else if (strcmp(o, "--video-key") == 0 || strcmp(o, "--audio-key") == 0) {
-            pep_t **to = o[2] == 'v' ? &v.pep : &a.pep;
-            if (!(*to = pep_open(x, strcmp(cmd, "send") == 0))) return 1;
-            ok = true;
-        }
         if (!ok) return usage(o);
     }
     bool rgb = !strcmp(v.sampling, "RGB");
     v.depth = rgb || !strcmp(v.sampling, "YCbCr-4:2:0") ? 8 : 10;
     video_t *video = *v.codec ? &v : NULL;
     audio_t *audio = a.bits ? &a : NULL;
-    if ((v.paths = settle(vp, port, v.path)) < 0 || (a.paths = settle(ap, port, a.path)) < 0) return usage("--if or --if2");
+    if ((v.paths = settle(paths[VIDEO], port, v.path)) < 0 || (a.paths = settle(paths[AUDIO], port, a.path)) < 0 ||
+        (d.paths = settle(paths[DATA], port, d.path)) < 0) return usage("--if or --if2");
     n.two = port[1].s_addr != 0;
-    v.pt = vp[0].pt;
-    a.pt = ap[0].pt;
-    if (!video && !audio) return usage("--video or --audio");
+    v.pt = paths[VIDEO][0].pt;
+    a.pt = paths[AUDIO][0].pt;
+    d.pt = paths[DATA][0].pt;
+    d.rn = v.rn;
+    d.rd = v.rd;
+    if (!video && !audio && !(data && !strcmp(cmd, "send"))) return usage("--video or --audio");
+    if (data && (!v.rn || !d.paths || (!video && strcmp(cmd, "send")))) return usage("--rate, --data-group or --video for --data");
     if (video && (!v.w || !v.rn || !v.paths)) return usage("--size, --rate or --video-group");
     if (video && !strcmp(cmd, "send") && rgb != !strcmp(v.input, "gbrp")) return usage("--in for this --sampling");
     if (video && !strcmp(cmd, "send") && is_coded(video) && (!coder || !v.kbit || strcmp(v.input, "yuv420p"))) return usage("--encoder, --kbit or --in");
@@ -183,8 +213,8 @@ int main(int argc, char **argv) {
     if ((a.mapped || a.aes3) && !strcmp(cmd, "send") && a.channels != 2) return usage("--channels, which must be 2 for this");
     if (!clock_open(phc)) return 1;
     info_clock(refclk, NULL);
-    if (strcmp(cmd, "send") == 0 && i < argc) return run_send(&n, video, audio, bursts, argv + i, coder);
-    if (strcmp(cmd, "receive") == 0 && i < argc) return run_receive(video, audio, params, params_len, coder, pass, argc - i, argv + i);
+    if (strcmp(cmd, "send") == 0 && i < argc) return run_send(&n, video, audio, data ? &d : NULL, bursts, argv + i, coder);
+    if (strcmp(cmd, "receive") == 0 && i < argc) return run_receive(video, audio, data ? &d : NULL, params, params_len, coder, pass, pass_data, argc - i, argv + i);
     if (strcmp(cmd, "probe") == 0) return run_probe(video, audio);
     return usage("command");
 }

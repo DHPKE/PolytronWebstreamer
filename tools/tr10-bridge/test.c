@@ -50,7 +50,11 @@ static void test_pep(void) {
             CHECK(n == 20 + in_head + 100 && get32(out + 12) == 0xbede0001 && !memcmp(out + 20, plain, clear) && memcmp(out + 20 + clear, plain + clear, 90));
             CHECK(pep_unseal(rx, out, 12, out + 20, in_head + 100, clear) && !memcmp(out + 20, plain, in_head + 100));
         }
-    CHECK(!pep_seal(tx, true, head, 12, data, 4, 4, out)); // nothing to encrypt
+    CHECK(!pep_seal(tx, true, head, 12, data, 3, 4, out)); // shorter than its header
+    CHECK(pep_seal(tx, true, head, 12, data, 4, 4, out) == 36 && !memcmp(out + 32, data, 4)); // nothing to hide
+    uint64_t before = (uint64_t)get32(out + 24) << 32 | get32(out + 28);
+    CHECK(pep_unseal(rx, out, 12, out + 32, 4, 4) && pep_seal(tx, true, head, 12, data, 5, 4, out) == 37);
+    CHECK(((uint64_t)get32(out + 24) << 32 | get32(out + 28)) == before + 1 && pep_unseal(rx, out, 12, out + 32, 5, 4) && !memcmp(out + 32, data, 5));
     CHECK(!pep_unseal(rx, out, 0, out + 20, 100, 0));      // not encrypted
     // Short counters after a gap mean nothing until a full one comes.
     pep_gap(rx);
@@ -83,7 +87,7 @@ static void test_pep(void) {
         pep_unseal(long_rx, out, 12, out + 64, 100, 0);
     }
     uint8_t raw[32] = {0};
-    CHECK(pep_clear("raw", raw, 32) == 8 && pep_clear("raw", raw, 7) == 7 && pep_clear("", raw, 9) == 0);
+    CHECK(pep_clear("raw", raw, 32) == 8 && pep_clear("raw", raw, 7) == 7 && pep_clear("", raw, 9) == 0 && pep_clear("smpte291", raw, 3) == ANC_HEAD);
     raw[6] = 0x80;
     CHECK(pep_clear("raw", raw, 32) == 14 && pep_clear("raw", raw, 10) == 10);
     unlink(path[0]); unlink(path[1]); unlink(other);
@@ -535,8 +539,85 @@ static void test_aes3(void) {
     CHECK(frames > 100);
 }
 
+// ---- ancillary data ----
+
+static uint8_t ancs[8][ANC_MOST];
+static int anc_len[8], anc_count;
+static void catch_anc(const uint8_t *b, int len) {
+    if (anc_count < 8 && len <= ANC_MOST) memcpy(ancs[anc_count], b, (size_t)len), anc_len[anc_count] = len;
+    anc_count++;
+}
+
+// Writes a packet the way SMPTE ST 291-1 and RFC 8331 describe it, bit by bit.
+static int make_anc(uint8_t *b, uint32_t place, int did, int sdid, const uint8_t *data, int n) {
+    int size = 4 + (10 * (n + 4) + 31) / 32 * 4, bit = 32, sum = 0;
+    memset(b, 0, (size_t)size);
+    put32(b, place);
+    for (int i = 0; i < n + 4; i++) {
+        int x = i == 0 ? did : i == 1 ? sdid : i == 2 ? n : i < n + 3 ? data[i - 3] : sum & 0x1ff;
+        if (i < n + 3) x |= __builtin_parity((unsigned)x) << 8;
+        x |= (~x & 0x100) << 1;
+        sum += x & 0x1ff;
+        for (int k = 9; k >= 0; k--, bit++) b[bit / 8] |= (uint8_t)((x >> k & 1) << (7 - bit % 8));
+    }
+    return size;
+}
+
+static void test_anc(void) {
+    static const struct { int did, sdid, n; bool pass; } of[] = {
+        {0x61, 1, 73, true}, {0x43, 2, 255, true}, {0x41, 5, 8, true}, {0x60, 0x60, 16, true}, {0x5f, 0xdf, 0, true}, {0x41, 1, 4, false},
+        {0xe7, 1, 24, false}, {0xe0, 1, 11, false}, {0xa7, 1, 24, false}, {0xa0, 1, 11, false}, {0xff, 1, 100, false}, {0xef, 1, 18, false}, {0xf4, 0, 16, false}, {0x80, 0, 9, false}};
+    uint8_t data[255], b[1600];
+    for (int i = 0; i < 255; i++) data[i] = (uint8_t)(i * 37 + 5);
+    for (size_t i = 0; i < sizeof of / sizeof *of; i++) { // one alone, with the place it had
+        uint8_t want[ANC_MOST];
+        int n = make_anc(b + ANC_HEAD, 0x80a01f82, of[i].did, of[i].sdid, data, of[i].n);
+        make_anc(want, 0xffffff00, of[i].did, of[i].sdid, data, of[i].n);
+        anc_head(b, 7, 1, (size_t)n);
+        CHECK(get16(b) == 7 && get16(b + 2) == (uint32_t)n && get32(b + 4) == 1u << 24);
+        for (int field = 0; field < 4; field++) {
+            b[5] = (uint8_t)(field << 6);
+            anc_count = 0;
+            bool pass = of[i].pass && field != 1;
+            CHECK(anc_take(b, ANC_HEAD + n, catch_anc) == pass && anc_count == pass);
+            CHECK(!pass || (anc_len[0] == n && !memcmp(ancs[0], want, (size_t)n) && anc_shape(ancs[0]) == (of[i].did == 0x41)));
+        }
+        b[5] = 0;
+        for (int cut = 0; cut < ANC_HEAD + n; cut++) CHECK(anc_take(b, cut, catch_anc) == 0); // cut off
+        put16(b + 2, (uint32_t)n - 4); // the length says less
+        CHECK(anc_take(b, ANC_HEAD + n, catch_anc) == 0);
+        put16(b + 2, (uint32_t)n);
+        b[ANC_HEAD + 5] ^= 0x10; // damaged
+        CHECK(anc_take(b, ANC_HEAD + n, catch_anc) == 0);
+    }
+    // Several, with a damaged one and an unwanted one between them, and more announced than there are.
+    int len = make_anc(b + ANC_HEAD, 0x7fffff00, 0x61, 1, data, 20), second = len;
+    len += make_anc(b + ANC_HEAD + len, 0x7fffff00, 0x61, 2, data, 21);
+    int third = len;
+    len += make_anc(b + ANC_HEAD + len, 0x7fffff00, 0xe6, 1, data, 22);
+    len += make_anc(b + ANC_HEAD + len, 0x7fffff00, 0x43, 2, data, 23);
+    anc_head(b, 0, 9, (size_t)len);
+    b[ANC_HEAD + second + 12] ^= 1;
+    anc_count = 0;
+    CHECK(anc_take(b, (int)sizeof b, catch_anc) == 2 && anc_len[0] == second && anc_len[1] == len - third - (4 + (10 * 26 + 31) / 32 * 4));
+    CHECK(ancs[0][0] == 0x7f);
+    anc_head(b, 0, 0, 0);
+    CHECK(anc_take(b, ANC_HEAD, catch_anc) == 0);
+    srand(3); // whatever comes: the sanitizers watch
+    for (int i = 0; i < 300000; i++) {
+        int n = rand() % 200;
+        uint8_t *exact = malloc((size_t)n + 1);
+        for (int k = 0; k < n; k++) exact[k] = (uint8_t)rand();
+        if (n > 4) put16(exact + 2, (uint32_t)(rand() % 200));
+        if (n > 4) exact[4] = (uint8_t)(rand() % 6);
+        anc_take(exact, n, catch_anc);
+        free(exact);
+    }
+}
+
 int main(void) {
     test_aes3();
+    test_anc();
     uint8_t b[512], m[128];
     // TR-10-3 section 12
     audio_t a = {.bits = 24, .channels = 8, .ptime_us = 125, .order = "SMPTE2110.(U08)"};

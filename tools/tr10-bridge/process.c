@@ -68,7 +68,7 @@ bool write_full(int fd, const void *buf, size_t n) {
     return true;
 }
 
-// A sender uses 3 and 4 of its FFmpeg (and 7, BURST_FD), a receiver 5 and 6. So
+// A sender uses 3 and 4 of its FFmpeg (and BURST_FD, DATA_FD), a receiver 5 and 6. So
 // a program that receives can stand between a sender and its FFmpeg, which
 // then uses all of them.
 // The pipes would get these numbers themselves, so they are moved above 10

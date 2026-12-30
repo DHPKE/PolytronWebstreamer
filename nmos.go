@@ -34,7 +34,7 @@ type NMOSSender struct {
 	ID    string
 	Key   string // of flow and source, stays the same like the ID
 	Label string // the channel's name
-	Role  string // Video or Audio
+	Role  string // Video, Audio or Data
 	Info  StreamInfo
 	Off   [2]bool // paths that are switched off; only with two network ports
 	On    bool
@@ -47,7 +47,7 @@ type NMOSReceiver struct {
 	ID     string
 	Key    string // like that of a sender
 	Label  string
-	Kind   string // video or audio
+	Kind   string // video, audio or data
 	Role   string
 	JXS    bool // it can receive JPEG XS
 	On     bool
@@ -634,6 +634,8 @@ func mediaType(i StreamInfo) string {
 		return "video/H265"
 	case "raw":
 		return "video/raw"
+	case "smpte291":
+		return "video/smpte291"
 	}
 	return "audio/" + i.Codec
 }
@@ -667,6 +669,9 @@ func (n *NMOS) flow(s NMOSSender) obj {
 		return f
 	}
 	f["grain_rate"] = obj{"numerator": i.RateN, "denominator": i.RateD}
+	if i.Kind == "data" {
+		return f
+	}
 	f["frame_width"], f["frame_height"] = i.Width, i.Height
 	f["interlace_mode"], f["colorspace"], f["transfer_characteristic"] = "progressive", i.Colorimetry, i.TCS
 	f["components"] = components(i)
@@ -716,6 +721,9 @@ func receiverCaps(r NMOSReceiver) obj {
 }
 
 func receiverFormats(kind string, jxs bool) obj {
+	if kind == "data" {
+		return obj{"media_types": []string{"video/smpte291"}, "constraint_sets": []obj{{capFormat + "media_type": enum("video/smpte291")}}}
+	}
 	if kind == "audio" {
 		return obj{"media_types": []string{"audio/L24", "audio/L16", "audio/AM824"}, "constraint_sets": []obj{{
 			capFormat + "media_type": enum("audio/L24", "audio/L16"), capFormat + "channel_count": obj{"minimum": 1, "maximum": 64},
@@ -778,6 +786,9 @@ func (n *NMOS) versioned(id string, caps obj) obj {
 // senderCaps says which formats IS-11 can ask for.
 func (n *NMOS) senderCaps(s NMOSSender) obj {
 	i := s.Info
+	if i.Kind == "data" {
+		return obj{"constraint_sets": []obj{{capFormat + "media_type": enum(mediaType(i))}}}
+	}
 	if i.Kind == "audio" {
 		set := obj{capFormat + "media_type": enum(mediaType(i)), capFormat + "channel_count": enum(i.Channels),
 			capFormat + "sample_rate": enum(rational(i.Rate, 1)), capTransport + "packet_time": enum(float64(i.PtimeUS) / 1000)}
@@ -814,6 +825,9 @@ func (n *NMOS) senderCaps(s NMOSSender) obj {
 // parameters gives the values a stream has for the constraints this server knows.
 func parameters(i StreamInfo) map[string]any {
 	p := map[string]any{capFormat + "media_type": mediaType(i), capTransport + "hkep": i.HDCP, capTransport + "privacy": i.Encrypted}
+	if i.Kind == "data" {
+		return p
+	}
 	if i.Kind == "audio" {
 		p[capFormat+"channel_count"], p[capFormat+"sample_rate"] = float64(i.Channels), float64(i.Rate)
 		p[capTransport+"packet_time"] = float64(i.PtimeUS) / 1000
@@ -850,6 +864,9 @@ func parameters(i StreamInfo) map[string]any {
 // constraintNames lists what a sender's constraints may be about.
 func constraintNames(kind string) []string {
 	list := []string{capMeta + "label", capMeta + "preference", capMeta + "enabled", capFormat + "media_type"}
+	if kind == "data" {
+		return list
+	}
 	if kind == "audio" {
 		return append(list, capFormat+"channel_count", capFormat+"sample_rate", capFormat+"sample_depth", capTransport+"packet_time")
 	}

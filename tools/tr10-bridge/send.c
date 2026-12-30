@@ -27,12 +27,13 @@ static struct {
     net_t net;
     video_t v;
     audio_t a;
-    bool has_video, has_audio, coded; // coded: H.264 or H.265
+    data_t d;
+    bool has_video, has_audio, has_data, coded; // coded: H.264 or H.265
     atomic_bool video_on, audio_on;
     char cname[64];
-    int video_fd, audio_fd, burst_fd; // pipes from FFmpeg
+    int video_fd, audio_fd, burst_fd, data_fd; // pipes from FFmpeg
     bursts_t bursts;
-    atomic_llong frames, repeated, dropped, late, video_packets, audio_packets, silent;
+    atomic_llong frames, repeated, dropped, late, video_packets, audio_packets, data_packets, silent;
     _Atomic double last_input;
 } tx;
 
@@ -213,6 +214,18 @@ static void correct(stream_t *s, int sent) {
         struct mmsghdr m = {.msg_hdr = {.msg_iov = &io, .msg_iovlen = 1}};
         transmit(s, &m, 1, true);
     }
+}
+
+// Sends a packet of a stream that has only a few, and its copy a moment later.
+static void send_one(stream_t *s, struct iovec io, int64_t later) {
+    struct mmsghdr m = {.msg_hdr = {.msg_iov = &io, .msg_iovlen = 1}};
+    transmit(s, &m, 1, false);
+    s->packets++;
+    if (!s->fec) return;
+    fec_tx_add(s->fec, &io, 1);
+    sleep_until(clock_tai() + (later > COPY_LATER ? later : COPY_LATER));
+    correct(s, 1);
+    fec_tx_end(s->fec);
 }
 
 static void rtp_head(uint8_t *h, int pt, uint32_t ssrc) {
@@ -487,17 +500,21 @@ typedef struct {
     bool fixed;
 } choice_t;
 
-// The picture for tick n, whose media time is given. NULL: nothing new, the
-// last one again. The caller holds vid.m.
-static frame_t *choose(choice_t *c, int64_t n, int64_t media) {
-    // The nearest picture. Near the middle between two the choice stays as
-    // it was, so jitter does not repeat and drop pictures in turn.
+// The number of the picture for tick n, whose media time is given: the nearest.
+// Near the middle between two the choice stays as it was, so jitter does not
+// repeat and drop pictures in turn.
+static int64_t nearest(choice_t *c, int64_t n, int64_t media) {
     double exact = (double)media * tx.v.rn / ((double)SEC * tx.v.rd), off = (double)(n - c->offset) - exact;
     if (!c->fixed || off > 0.75 || off < -0.75) {
         c->offset = n - (int64_t)(exact + 0.5);
         c->fixed = true;
     }
-    int64_t want = n - c->offset;
+    return n - c->offset;
+}
+
+// That picture. NULL: nothing new, the last one again. The caller holds vid.m.
+static frame_t *choose(choice_t *c, int64_t n, int64_t media) {
+    int64_t want = nearest(c, n, media);
     frame_t *best = NULL; // the newest that is not younger than wanted, else the oldest there is
     for (int i = 0; i < FRAMES; i++) {
         frame_t *f = &vid.in[i];
@@ -948,18 +965,88 @@ static void *send_audio(void *arg) {
         put32(packet + 4, rtp);
         size_t n_out = size;
         if (tx.a.pep && !(n_out = pep_seal(tx.a.pep, true, packet, size, NULL, 0, 0, sealed))) { complain("the stream cannot be encrypted"); _exit(1); }
-        struct iovec io = {tx.a.pep ? sealed : packet, n_out};
-        struct mmsghdr m = {.msg_hdr = {.msg_iov = &io, .msg_iovlen = 1}};
-        transmit(s, &m, 1, false);
-        s->packets++;
         s->octets += (uint32_t)(size - 12);
         atomic_fetch_add(&tx.audio_packets, 1);
-        if (s->fec) { // half a packet later, but not at once
-            fec_tx_add(s->fec, &io, 1);
-            int64_t later = tx.a.ptime_us * 500LL;
-            sleep_until(clock_tai() + (later > COPY_LATER ? later : COPY_LATER));
-            correct(s, 1);
-            fec_tx_end(s->fec);
+        send_one(s, (struct iovec){tx.a.pep ? sealed : packet, n_out}, tx.a.ptime_us * 500LL); // its copy half a packet later
+    }
+    return NULL;
+}
+
+// ---- ancillary data ----
+
+// The packets of the source with the time of their picture, from 'taken' to
+// 'put'. Each goes out once, with the picture it came with or the next one.
+enum { ANCS = 2048, MOST_AT_ONCE = 32 }; // the latter: RTP packets for one picture
+static struct {
+    anc_t *of;
+    atomic_uint put, taken;
+} anc;
+
+static void *read_data(void *arg) {
+    static anc_t a;
+    (void)arg;
+    while (read_full(tx.data_fd, &a, sizeof a) && a.len >= 0 && a.len <= ANC_MOST) {
+        if (!tx.has_video && !tx.has_audio) arrived(a.at, 0); // nothing else tells the time
+        if (!a.len || anc.put - anc.taken == ANCS) continue;
+        anc.of[anc.put % ANCS] = a;
+        anc.put++;
+    }
+    if (!atomic_load(&stopping)) complain("no more ancillary data");
+    close(tx.data_fd);
+    return NULL;
+}
+
+// The next packet that belongs to this picture or to one before it. NULL: there is none.
+static const anc_t *next_anc(int64_t picture) {
+    int64_t t = tick_time(picture);
+    for (; anc.taken != anc.put; anc.taken++) {
+        const anc_t *a = &anc.of[anc.taken % ANCS];
+        if (a->at < t - SEC || a->at > t + 5 * SEC || (tx.d.reshaped && anc_shape(a->b))) continue; // the clock of the source jumped
+        int64_t of = (muldiv(2 * a->at, tx.v.rn, SEC * (int64_t)tx.v.rd) + 1) >> 1;
+        return of <= picture ? a : NULL;
+    }
+    return NULL;
+}
+
+// A packet for every picture, an empty one when there is no data (ST 2110-40 section 5.5).
+static void *send_data(void *arg) {
+    stream_t *s = arg;
+    realtime(20);
+    uint8_t packet[1500], sealed[1500], *out = packet + 12 + ANC_HEAD;
+    size_t room = 1460 - 8 - 12 - ANC_HEAD - (tx.d.pep ? PEP_HEADER : 0) - (s->fec ? FEC_HEADER : 0);
+    choice_t c = {0};
+    unsigned generation = clock_generation();
+    for (int64_t n = tick_after(clock_tai()); !atomic_load(&stopping); n++) {
+        if (generation != clock_generation() || tick_time(n) < clock_tai() - tick_time(1)) {
+            generation = clock_generation();
+            n = tick_after(clock_tai());
+            c.fixed = false;
+        }
+        int64_t t = tick_time(n), media;
+        sleep_until(t);
+        bool on = media_at(t, &media);
+        int64_t picture = on ? nearest(&c, n, media) : 0;
+        send_report(s, t, tick_rtp(n));
+        bool more = true;
+        for (int k = 1; more; k++) {
+            size_t len = 0, size;
+            int count = 0;
+            for (const anc_t *a; on && count < 255 && (a = next_anc(picture)) && len + (size_t)a->len <= room; count++) {
+                memcpy(out + len, a->b, (size_t)a->len);
+                len += (size_t)a->len;
+                anc.taken++;
+            }
+            more = on && k < MOST_AT_ONCE && next_anc(picture);
+            rtp_head(packet, tx.d.pt | (more ? 0 : 0x80), s->ssrc);
+            put16(packet + 2, s->seq);
+            put32(packet + 4, tick_rtp(n));
+            anc_head(packet + 12, s->high, count, len);
+            if (!++s->seq) s->high = (s->high + 1) & 0xffff;
+            size = 12 + ANC_HEAD + len;
+            s->octets += (uint32_t)(ANC_HEAD + len);
+            if (tx.d.pep && !(size = pep_seal(tx.d.pep, true, packet, size, NULL, 0, ANC_HEAD, sealed))) { complain("the stream cannot be encrypted"); _exit(1); }
+            atomic_fetch_add(&tx.data_packets, 1);
+            send_one(s, (struct iovec){tx.d.pep ? sealed : packet, size}, 0);
         }
     }
     return NULL;
@@ -992,7 +1079,7 @@ static void read_commands(void) {
 }
 
 static bool stalled;
-static stream_t vs, as;
+static stream_t vs, as, ds;
 
 static void tell_paths(const char *kind, stream_t *s) {
     if (s->ways < 2) return;
@@ -1021,7 +1108,7 @@ static void watch(void) {
     static double told, health;
     read_commands();
     double t = now();
-    if (t - atomic_load(&tx.last_input) > STALL) {
+    if ((tx.has_video || tx.has_audio) && t - atomic_load(&tx.last_input) > STALL) {
         complain("no new %s for %d seconds", tx.has_video ? "picture" : "sound", STALL);
         stalled = true;
         stop_ffmpeg();
@@ -1042,18 +1129,20 @@ static void watch(void) {
         health = t;
         if (tx.has_video) tell_health("video", &vs, atomic_load(&tx.video_packets), atomic_load(&tx.late));
         if (tx.has_audio) tell_health("audio", &as, atomic_load(&tx.audio_packets), 0);
+        if (tx.has_data) tell_health("data", &ds, atomic_load(&tx.data_packets), 0);
     }
     if (t - told < 5) return;
     told = t;
     emit("{\"event\":\"stats\",\"frames\":%lld,\"repeated\":%lld,\"dropped\":%lld,\"late\":%lld,"
          "\"video_packets\":%lld,\"audio_packets\":%lld,\"silent\":%lld,\"errors\":%lld}",
          atomic_load(&tx.frames), atomic_load(&tx.repeated), atomic_load(&tx.dropped), atomic_load(&tx.late),
-         atomic_load(&tx.video_packets), atomic_load(&tx.audio_packets), atomic_load(&tx.silent), errors_of(&vs) + errors_of(&as));
+         atomic_load(&tx.video_packets), atomic_load(&tx.audio_packets), atomic_load(&tx.silent), errors_of(&vs) + errors_of(&as) + errors_of(&ds));
     tell_paths("video", &vs);
     tell_paths("audio", &as);
+    tell_paths("data", &ds);
 }
 
-int run_send(const net_t *n, video_t *v, audio_t *a, bursts_t bursts, char **ffmpeg, char **encoder) {
+int run_send(const net_t *n, video_t *v, audio_t *a, data_t *d, bursts_t bursts, char **ffmpeg, char **encoder) {
     uint32_t r[3];
     bool any = false; // a stream has a path that works
     tx.net = *n;
@@ -1066,6 +1155,11 @@ int run_send(const net_t *n, video_t *v, audio_t *a, bursts_t bursts, char **ffm
         coded_room -= more;
     }
     if ((tx.has_audio = a != NULL)) tx.a = *a;
+    if ((tx.has_data = d != NULL)) {
+        tx.d = *d;
+        tx.v.rn = d->rn; // also without a picture
+        tx.v.rd = d->rd;
+    }
     atomic_store(&tx.video_on, true);
     atomic_store(&tx.audio_on, true);
     // One name for both streams of a source; random, so it tells nothing (RFC 7022).
@@ -1098,15 +1192,25 @@ int run_send(const net_t *n, video_t *v, audio_t *a, bursts_t bursts, char **ffm
         as.block_len = audio_block(as.block, a);
         as.block_len += pep_block(as.block + as.block_len, a->pep);
     }
+    if (d) {
+        if (!(anc.of = calloc(ANCS, sizeof *anc.of)) || (d->fec && !(ds.fec = fec_tx_open(true)))) return 1;
+        bool ok = open_stream(&ds, d->path, d->paths, n->dscp_video);
+        if (!ok && !n->two) return 1;
+        any |= ok;
+        ds.block_len = pep_block(ds.block, d->pep); // nothing about the data itself (TR-10-4 section 10)
+    }
     if (!any) { complain("neither of the two network ports can send"); return 1; }
     signal(SIGPIPE, SIG_IGN); // a write to an encoder that ended then just fails
-    int fds[3];
-    if (!start_ffmpeg(ffmpeg, false, (const int[]){3, 4, BURST_FD}, fds, bursts ? 3 : 2)) return 1;
+    int theirs[4] = {3, 4}, fds[4], count = 2;
+    if (bursts) theirs[count++] = BURST_FD;
+    if (d && d->given) theirs[count++] = DATA_FD;
+    if (!start_ffmpeg(ffmpeg, false, theirs, fds, count)) return 1;
     tx.video_fd = fds[0];
     tx.audio_fd = fds[1];
     tx.burst_fd = fds[2];
+    tx.data_fd = fds[count - 1];
     atomic_store(&tx.last_input, now());
-    pthread_t t[7];
+    pthread_t t[9];
     int k = 0, bad = 0;
     if (v) {
         bad |= pthread_create(&t[k++], NULL, read_video, NULL);
@@ -1118,6 +1222,10 @@ int run_send(const net_t *n, video_t *v, audio_t *a, bursts_t bursts, char **ffm
         bad |= pthread_create(&t[k++], NULL, read_audio, NULL);
         if (bursts) bad |= pthread_create(&t[k++], NULL, read_bursts, NULL);
         bad |= pthread_create(&t[k++], NULL, send_audio, &as);
+    }
+    if (d) {
+        if (d->given) bad |= pthread_create(&t[k++], NULL, read_data, NULL);
+        bad |= pthread_create(&t[k++], NULL, send_data, &ds);
     }
     if (bad) { complain("cannot start a thread"); return 1; }
     int code = wait_ffmpeg(watch);

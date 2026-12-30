@@ -43,7 +43,7 @@ func (b tr10Backend) receiver(c Channel, kind string) string {
 	return nmosID(b.id, "receiver/"+c.ID+"/"+kind)
 }
 
-var tr10Roles = map[string]string{"video": "Video", "audio": "Audio"}
+var tr10Roles = map[string]string{"video": "Video", "audio": "Audio", "data": "Data"}
 
 func (b tr10Backend) Senders() []NMOSSender {
 	cfg := b.m.store.get()
@@ -78,7 +78,7 @@ func (b tr10Backend) Receivers() []NMOSReceiver {
 		if !c.Enabled || c.URL != tr10Scheme {
 			continue
 		}
-		for _, kind := range tr10Kinds {
+		for _, kind := range c.TR10.kinds() {
 			t := c.TR10In.of(kind)
 			r := NMOSReceiver{ID: b.receiver(c, kind), Key: c.ID + "/" + kind, Label: c.Name, Kind: kind, Role: tr10Roles[kind], JXS: tr10JXS && !sendsJXS,
 				On: !t.Off && (t.SDP != "" || t.Group != "" || two && t.Group2 != ""), SDP: t.SDP, Sender: t.Sender, Route: c.routeIn()}
@@ -175,10 +175,12 @@ func (b tr10Backend) SetSender(id string, places []NMOSPlace, on bool) error {
 
 func (b tr10Backend) SetReceiver(id string, r TR10Receive) error {
 	kind := ""
-	return b.change(func(c Channel) bool {
+	match := func(c Channel) bool {
 		kind = kindOf(c, id, b.receiver)
 		return kind != ""
-	}, true, !r.Off, func(c *Channel) error {
+	}
+	slices.ContainsFunc(b.m.store.get().Channels, match)
+	return b.change(match, slices.Contains(tr10Main, kind), !r.Off, func(c *Channel) error {
 		*c.TR10In.of(kind) = r
 		return nil
 	})
@@ -232,7 +234,7 @@ func (b tr10Backend) Health(key string, sender bool, now time.Time) (h NMOSHealt
 func (b tr10Backend) Adapt(id, kind, format string) error {
 	_, c, ok := b.find(id)
 	if !ok {
-		return nil // sound has one format
+		return nil // sound and ancillary data have one format
 	}
 	b.m.tr10.mu.Lock()
 	s := b.m.tr10.get(c.ID)

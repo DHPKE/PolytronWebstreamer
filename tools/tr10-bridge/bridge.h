@@ -14,6 +14,7 @@
 #define SEC 1000000000LL
 #define VIDEO_PT 96
 #define AUDIO_PT 97
+#define DATA_PT 98
 #define VIDEO_CLOCK 90000
 #define AUDIO_CLOCK 48000
 
@@ -52,6 +53,16 @@ typedef struct {
     bool fec, mapped; // mapped: two channels are chosen, see sound.c
     pep_t *pep;
 } audio_t;
+
+typedef struct {
+    int rn, rd, pt; // rate of the pictures it belongs to
+    path_t path[2];
+    int paths;
+    bool given;     // the packets come on descriptor DATA_FD; else the stream stays empty
+    bool reshaped;  // the picture has not the shape of the source's
+    bool fec;
+    pep_t *pep;
+} data_t; // ancillary data, see anc.c
 
 typedef struct {
     int ttl, dscp_video, dscp_audio;
@@ -240,6 +251,19 @@ size_t burst_bytes(const burst_t *t, uint8_t *out, size_t cap);
 int burst_samples(const burst_t *t); // 0: this kind cannot be decoded here
 bool ts_take(ts_t *s, const uint8_t *packet, void (*frame)(int64_t pts, const uint8_t *b, size_t n)); // 188 bytes; false: out of step
 
+// ---- ancillary data (anc.c) ----
+enum { ANC_HEAD = 8, ANC_MOST = 328 }; // the payload header; the most one packet needs
+typedef struct {
+    int64_t at; // when its picture plays
+    int len;    // 0: a packet arrived without any
+    uint8_t b[ANC_MOST];
+} anc_t;
+#define DATA_FD 8
+// Gives each packet of a payload that is to be passed on, without the place it had. Returns their number.
+int anc_take(const uint8_t *b, int len, void (*give)(const uint8_t *packet, int len));
+bool anc_shape(const uint8_t *packet); // it tells where in the picture its content is (AFD, bar data)
+void anc_head(uint8_t *b, uint32_t high, int count, size_t len); // high: the upper half of the sequence number
+
 // ---- which sound goes where (sound.c) ----
 bool sound_map_open(const char *path);
 void sound_map(int channels, int from[2]); // the channel for the left and the right now, -1: silence
@@ -260,9 +284,9 @@ void emit(const char *format, ...) __attribute__((format(printf, 1, 2))); // one
 void complain(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
 typedef enum { NO_BURSTS, FROM_TS, FROM_HELPER } bursts_t; // on descriptor BURST_FD
-int run_send(const net_t *n, video_t *v, audio_t *a, bursts_t bursts, char **ffmpeg, char **encoder);
+int run_send(const net_t *n, video_t *v, audio_t *a, data_t *d, bursts_t bursts, char **ffmpeg, char **encoder);
 // params: parameter sets from the description, with start codes.
-// decoder: for Dolby inside of AES3. pass: bursts also go to descriptor BURST_FD.
-int run_receive(video_t *v, audio_t *a, const uint8_t *params, size_t params_len, char **decoder, bool pass, int argc, char **ffmpeg);
+// decoder: for Dolby inside of AES3. pass, pass_data: bursts and ancillary data also go to descriptors BURST_FD and DATA_FD.
+int run_receive(video_t *v, audio_t *a, data_t *d, const uint8_t *params, size_t params_len, char **decoder, bool pass, bool pass_data, int argc, char **ffmpeg);
 int run_probe(video_t *v, audio_t *a);
 #endif

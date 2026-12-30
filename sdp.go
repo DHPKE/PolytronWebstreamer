@@ -16,10 +16,10 @@ import (
 	"strings"
 )
 
-// StreamInfo describes one RTP stream, picture or sound.
+// StreamInfo describes one RTP stream: picture, sound or ancillary data.
 type StreamInfo struct {
-	Kind   string // "video" or "audio"
-	Codec  string // jxs, raw, h264, h265, L24, L16, AM824
+	Kind   string // "video", "audio" or "data"
+	Codec  string // jxs, raw, h264, h265, L24, L16, AM824, smpte291
 	Name   string
 	Origin string // address the description comes from (o=), usually the sender's
 	Source string // the only address whose packets count (source-filter), if any
@@ -93,6 +93,7 @@ func (s StreamInfo) without(off [2]bool) StreamInfo {
 const (
 	videoPayload = 96
 	audioPayload = 97
+	dataPayload  = 98
 	maxSDP       = 64 << 10
 )
 
@@ -119,14 +120,12 @@ func buildSDP(s StreamInfo) string {
 
 func mediaSDP(b *strings.Builder, s StreamInfo) {
 	line := func(format string, a ...any) { fmt.Fprintf(b, format+"\r\n", a...) }
-	pt := s.Payload
-	if pt == 0 {
-		pt = videoPayload
-		if s.Kind == "audio" {
-			pt = audioPayload
-		}
+	pt := cmp.Or(s.Payload, map[string]int{"video": videoPayload, "audio": audioPayload, "data": dataPayload}[s.Kind])
+	media := s.Kind
+	if media == "data" {
+		media = "video" // RFC 8331 section 4
 	}
-	line("m=%s %d RTP/AVP %d", s.Kind, s.Port, pt)
+	line("m=%s %d RTP/AVP %d", media, s.Port, pt)
 	line("c=IN IP4 %s/%d", s.Group, s.TTL)
 	if s.Kind == "video" && s.Codec != "raw" {
 		line("b=AS:%d", s.BitrateKbit)
@@ -138,7 +137,8 @@ func mediaSDP(b *strings.Builder, s StreamInfo) {
 			f = append(f, name+"="+value)
 		}
 	}
-	if s.Kind == "audio" {
+	switch s.Kind {
+	case "audio":
 		line("a=rtpmap:%d %s/%d/%d", pt, s.Codec, s.Rate, s.Channels)
 		add("channel-order", "SMPTE2110.("+channelOrder(s)+")")
 		add("FECPROFILE", fecProfile(s))
@@ -148,7 +148,16 @@ func mediaSDP(b *strings.Builder, s StreamInfo) {
 		}
 		line("a=fmtp:%d %s", pt, strings.Join(f, "; "))
 		line("a=ptime:%s", ptimeText(s.PtimeUS))
-	} else {
+	case "data": // no VPID_Code: the packets do not say on which line their data was
+		line("a=rtpmap:%d smpte291/90000", pt)
+		f = append(f, "SSN=ST2110-40:2018")
+		add("exactframerate", rateText(s.RateN, s.RateD))
+		add("FECPROFILE", fecProfile(s))
+		if s.TR10 {
+			f = append(f, "IPMX")
+		}
+		line("a=fmtp:%d %s", pt, strings.Join(f, "; "))
+	default:
 		name := map[string]string{"jxs": "jxsv", "raw": "raw", "h264": "H264", "h265": "H265"}[s.Codec]
 		line("a=rtpmap:%d %s/90000", pt, name)
 		ssn := "ST2110-22:2022"
@@ -425,25 +434,40 @@ func (s *StreamInfo) join(c StreamInfo) {
 	s.Path2, s.FEC = StreamPath{c.Group, c.Source, c.Port, c.TTL, c.Payload}, s.FEC || c.FEC
 }
 
+func whole(v string, low, high int) (int, bool) {
+	n, err := strconv.Atoi(v)
+	return n, err == nil && n >= low && n <= high
+}
+
+// exactRate reads "50" or "60000/1001".
+func exactRate(v string) (n, d int, ok bool) {
+	num, den, frac := strings.Cut(v, "/")
+	if !frac {
+		den = "1"
+	}
+	n, ok = whole(num, 1, 1_000_000)
+	d, okD := whole(den, 1, 10_000)
+	if !ok || !okD || n > 300*d || n < d {
+		return 0, 0, false
+	}
+	return n, d, true
+}
+
 func parseMedia(m string, get func(string) string) (StreamInfo, error) {
 	var s StreamInfo
 	bad := func(what string) (StreamInfo, error) {
 		return s, fmt.Errorf("the description (SDP) has no valid %s", what)
 	}
-	number := func(v string, low, high int) (int, bool) {
-		n, err := strconv.Atoi(v)
-		return n, err == nil && n >= low && n <= high
-	}
 	f := strings.Fields(m)
 	if len(f) < 4 || (f[0] != "video" && f[0] != "audio") || f[2] != "RTP/AVP" {
-		return s, errors.New("the description (SDP) has no picture or sound over RTP")
+		return s, errors.New("the description (SDP) has no picture, sound or ancillary data over RTP")
 	}
 	var ok bool
 	s.Kind = f[0]
-	if s.Port, ok = number(f[1], 1, 65534); !ok {
+	if s.Port, ok = whole(f[1], 1, 65534); !ok {
 		return bad("port")
 	}
-	if s.Payload, ok = number(f[3], 0, 127); !ok {
+	if s.Payload, ok = whole(f[3], 0, 127); !ok {
 		return bad("payload type")
 	}
 	c := strings.Fields(get("c="))
@@ -457,7 +481,7 @@ func parseMedia(m string, get func(string) string) (StreamInfo, error) {
 	}
 	s.Group = ip.String()
 	if len(addr) > 1 {
-		s.TTL, _ = number(addr[1], 0, 255)
+		s.TTL, _ = whole(addr[1], 0, 255)
 	}
 	// "incl IN IP4 GROUP SOURCE": the only sender whose packets count.
 	if v := strings.Fields(get("a=source-filter:")); len(v) >= 5 && v[0] == "incl" && v[1] == "IN" && (v[3] == "*" || v[3] == s.Group) {
@@ -470,7 +494,7 @@ func parseMedia(m string, get func(string) string) (StreamInfo, error) {
 	if len(enc) < 2 {
 		return bad("stream format")
 	}
-	rate, ok := number(enc[1], 1, 1_000_000)
+	rate, ok := whole(enc[1], 1, 1_000_000)
 	if !ok {
 		return bad("clock rate")
 	}
@@ -481,8 +505,8 @@ func parseMedia(m string, get func(string) string) (StreamInfo, error) {
 			par[strings.ToLower(k)] = strings.TrimSpace(v)
 		}
 	}
-	for k, v := range par {
-		if k != "channel-order" && (len(v) > 2048 || !tokenPattern.MatchString(v)) {
+	for k, v := range par { // two are not used and have brackets, did_sdid also comes several times
+		if k != "channel-order" && k != "did_sdid" && (len(v) > 2048 || !tokenPattern.MatchString(v)) {
 			return bad(k)
 		}
 	}
@@ -495,7 +519,7 @@ func parseMedia(m string, get func(string) string) (StreamInfo, error) {
 		s.MediaClk = ""
 	}
 	if v, isAS := strings.CutPrefix(get("b="), "AS:"); isAS {
-		s.BitrateKbit, _ = number(v, 0, 100_000_000)
+		s.BitrateKbit, _ = whole(v, 0, 100_000_000)
 	}
 
 	if s.Kind == "audio" {
@@ -507,7 +531,7 @@ func parseMedia(m string, get func(string) string) (StreamInfo, error) {
 		}
 		s.Channels = 1
 		if len(enc) > 2 {
-			if s.Channels, ok = number(enc[2], 1, 64); !ok {
+			if s.Channels, ok = whole(enc[2], 1, 64); !ok {
 				return bad("number of sound channels")
 			}
 		}
@@ -527,6 +551,14 @@ func parseMedia(m string, get func(string) string) (StreamInfo, error) {
 	if rate != 90000 {
 		return bad("clock rate")
 	}
+	if strings.EqualFold(enc[0], "smpte291") {
+		s.Kind, s.Codec = "data", "smpte291"
+		s.RateN, s.RateD, ok = exactRate(par["exactframerate"])
+		if par["exactframerate"] != "" && !ok {
+			return bad("frame rate")
+		}
+		return s, nil
+	}
 	switch strings.ToLower(enc[0]) {
 	case "jxsv":
 		s.Codec = "jxs"
@@ -545,9 +577,9 @@ func parseMedia(m string, get func(string) string) (StreamInfo, error) {
 		}
 	case "h265":
 		s.Codec, s.SpropVPS, s.SpropSPS, s.SpropPPS = "h265", par["sprop-vps"], par["sprop-sps"], par["sprop-pps"]
-		s.ProfileID, _ = number(par["profile-id"], 1, 31)
-		s.LevelID, _ = number(par["level-id"], 1, 255)
-		s.Tier, _ = number(par["tier-flag"], 0, 1)
+		s.ProfileID, _ = whole(par["profile-id"], 1, 31)
+		s.LevelID, _ = whole(par["level-id"], 1, 255)
+		s.Tier, _ = whole(par["tier-flag"], 0, 1)
 		s.Constraints, s.Compat = par["interop-constraints"], par["profile-compatibility-indicator"]
 		if tx := par["tx-mode"]; tx != "" && tx != "SRST" {
 			return s, errors.New("H.265 in several streams (tx-mode) cannot be received")
@@ -564,27 +596,17 @@ func parseMedia(m string, get func(string) string) (StreamInfo, error) {
 		low, high int
 	}{{"width", &s.Width, 16, 8192}, {"height", &s.Height, 16, 8192}} {
 		if v := par[q.name]; v != "" || needed {
-			if *q.to, ok = number(v, q.low, q.high); !ok {
+			if *q.to, ok = whole(v, q.low, q.high); !ok {
 				return bad(q.name)
 			}
 		}
 	}
 	if v := par["exactframerate"]; v != "" || needed {
-		n, d, frac := strings.Cut(v, "/")
-		s.RateD = 1
-		if s.RateN, ok = number(n, 1, 1_000_000); !ok {
-			return bad("frame rate")
-		}
-		if frac {
-			if s.RateD, ok = number(d, 1, 10_000); !ok {
-				return bad("frame rate")
-			}
-		}
-		if s.RateN > 300*s.RateD || s.RateN < s.RateD {
+		if s.RateN, s.RateD, ok = exactRate(v); !ok {
 			return bad("frame rate")
 		}
 	}
-	if s.Depth, ok = number(par["depth"], 8, 16); !ok && s.Codec == "raw" {
+	if s.Depth, ok = whole(par["depth"], 8, 16); !ok && s.Codec == "raw" {
 		return bad("bit depth")
 	}
 	s.Sampling, s.Colorimetry, s.TCS, s.Range = par["sampling"], par["colorimetry"], par["tcs"], par["range"]

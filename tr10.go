@@ -2,8 +2,8 @@ package main
 
 // Pictures and sound over IP for professional receivers and senders, as the
 // Video Services Forum describes them in TR-10 (built on SMPTE ST 2110):
-// JPEG XS, uncompressed, H.264 or H.265 pictures and PCM sound, each a multicast stream of
-// its own. The helper tools/tr10-bridge does the packets, the clock and JPEG
+// JPEG XS, uncompressed, H.264 or H.265 pictures, PCM sound and ancillary data
+// such as subtitles, each a multicast stream of its own. The helper tools/tr10-bridge does the packets, the clock and JPEG
 // XS; this file decides what is sent and received. NMOS (nmos.go) lets
 // controllers of the network find and connect the streams.
 //
@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -66,19 +67,25 @@ type TR10Output struct {
 	VideoGroup string  `json:"videoGroup"`
 	Audio      bool    `json:"audio"`
 	AudioGroup string  `json:"audioGroup"`
-	KeyID      string  `json:"keyID,omitempty"` // of the key both streams are encrypted with, empty: not encrypted
-	FEC        bool    `json:"fec,omitempty"`   // both with error correction (TR-10-6), see fec.c
+	KeyID      string  `json:"keyID,omitempty"` // of the key all streams are encrypted with, empty: not encrypted
+	FEC        bool    `json:"fec,omitempty"`   // all with error correction (TR-10-6), see fec.c
 	AES3       bool    `json:"aes3,omitempty"`  // the sound as AES3 (TR-10-12), which can carry undecoded Dolby, see tr10_aes3.go
+	// Ancillary data such as subtitles (TR-10-4), passed on from the channel's TR-10 input, see passesData.
+	Data      bool   `json:"data,omitempty"`
+	DataGroup string `json:"dataGroup,omitempty"`
 	// A controller switched the stream off over NMOS.
 	VideoOff bool `json:"videoOff,omitempty"`
 	AudioOff bool `json:"audioOff,omitempty"`
+	DataOff  bool `json:"dataOff,omitempty"`
 
 	// The way over the second network port, and which of the two a controller
-	// switched off. Both off is the same as VideoOff or AudioOff.
+	// switched off. Both off is the same as VideoOff and so on.
 	VideoGroup2  string  `json:"videoGroup2,omitempty"`
 	AudioGroup2  string  `json:"audioGroup2,omitempty"`
+	DataGroup2   string  `json:"dataGroup2,omitempty"`
 	VideoPathOff [2]bool `json:"videoPathOff,omitzero"`
 	AudioPathOff [2]bool `json:"audioPathOff,omitzero"`
+	DataPathOff  [2]bool `json:"dataPathOff,omitzero"`
 }
 
 func (o TR10Output) any() bool { return o.Video != "" || o.Audio }
@@ -87,6 +94,7 @@ func (o TR10Output) any() bool { return o.Video != "" || o.Audio }
 type TR10Input struct {
 	Video TR10Receive `json:"video"`
 	Audio TR10Receive `json:"audio"`
+	Data  TR10Receive `json:"data,omitzero"` // only received when it is passed on
 	// Only encrypted streams are received. What they show leaves this server
 	// in clear through the other outputs, so a person has to switch it on.
 	Encrypted bool `json:"encrypted,omitempty"`
@@ -108,6 +116,9 @@ type TR10Receive struct {
 	Source2 string  `json:"source2,omitempty"`
 	PathOff [2]bool `json:"pathOff,omitzero"`
 }
+
+// on tells whether there is something to receive.
+func (t TR10Receive) on() bool { return t.SDP != "" && !t.Off }
 
 // stream describes what to receive.
 func (t TR10Receive) stream(kind string) (StreamInfo, error) {
@@ -181,7 +192,7 @@ func detectTR10(ctx context.Context) {
 		JXS     bool
 		PEP     bool
 	}
-	if err != nil || json.Unmarshal(jsonLine(out), &q) != nil || q.Version != 9 {
+	if err != nil || json.Unmarshal(jsonLine(out), &q) != nil || q.Version != 10 {
 		tr10Problem = "the tr10-bridge helper does not work or is of another version; build it again, see the README"
 		log.Printf("TR-10: %s", tr10Problem)
 		return
@@ -311,6 +322,9 @@ func jxsPacket(encrypted, fec bool) (room, size int) {
 // checkTR10 checks what one channel sends and receives over TR-10.
 func checkTR10(c *Channel) error {
 	o := &c.TR10
+	if c.URL != tr10Scheme {
+		o.Data = false // nothing else has any
+	}
 	if o.Video != "" && o.Video != "jxs" && o.Video != "raw" && !isCoded(o.Video) {
 		return errors.New("unknown TR-10 picture format")
 	}
@@ -381,6 +395,7 @@ func tr10Stream(sdp, kind string) (StreamInfo, error) {
 			if s.PtimeUS != 1000 && s.PtimeUS != 125 {
 				return s, errors.New("sound packets must hold 1 ms or 0.125 ms")
 			}
+		case kind == "data":
 		case isCoded(s.Codec): // FFmpeg reads every kind
 			_, err := tr10Params(s)
 			return s, err
@@ -389,7 +404,7 @@ func tr10Stream(sdp, kind string) (StreamInfo, error) {
 		}
 		return s, nil
 	}
-	return StreamInfo{}, fmt.Errorf("it describes no %s stream", kind)
+	return StreamInfo{}, fmt.Errorf("it describes no %s stream", map[string]string{"video": "video", "audio": "audio", "data": "ancillary data"}[kind])
 }
 
 // tr10Groups lists the groups a channel receives over TR-10, as "address:port".
@@ -398,7 +413,7 @@ func tr10Groups(c Channel) []string {
 		return nil
 	}
 	var list []string
-	for _, kind := range tr10Kinds {
+	for _, kind := range c.TR10.kinds() {
 		if s, err := c.TR10In.of(kind).stream(kind); err == nil {
 			if s.Group != "" {
 				list = append(list, net.JoinHostPort(s.Group, strconv.Itoa(s.Port)))
@@ -681,17 +696,21 @@ func tr10Describe(cfg Config, c Channel, f tr10Format, x tr10Facts) map[string]*
 		s := stream("audio", c.TR10.audioCodec(), audioPayload)
 		s.Channels, s.Rate, s.PtimeUS = 2, 48000, 1000
 	}
+	if c.TR10.passesData() {
+		s := stream("data", "smpte291", dataPayload)
+		s.RateN, s.RateD = f.N, f.D // packets for every picture, also without any
+	}
 	return list
 }
 
 func (m *Manager) applyTR10(cfg Config, c Channel, r *running) {
 	c.TR10 = m.tr10.output(c)
 	key := ""
-	if o := c.TR10; cfg.TR10.Enabled && tr10Ready && (o.of("video").on() || o.of("audio").on()) {
+	if o := c.TR10; cfg.TR10.Enabled && tr10Ready && slices.ContainsFunc(o.kinds(), func(kind string) bool { return o.of(kind).on() }) {
 		// Only the settings of the second port count, not whether it works: a
 		// new start would interrupt the path that still does.
 		key = fmt.Sprintf("tr10|%v|%s|%+v|%s|%s|%d|%s|%s|%d|%+v|%s|%s", ptp.now(), cfg.Encoder, o, tr10IP(cfg), cfg.TR10.SecondIP, multicastTTL(cfg), c.Name,
-			c.URL, c.Program, c.TR10In, cfg.InputIP, cfg.NDIDiscovery) + m.tr10.sendMark(cfg, c) + inputKeys(cfg, c)
+			c.URL, c.Program, c.TR10In, cfg.InputIP, cfg.NDIDiscovery) + m.tr10.sendMark(cfg, c) + inputKeys(cfg, c, c.TR10.kinds())
 	}
 	if r.tr10 != nil && r.tr10.key != key {
 		r.tr10.stop()
@@ -819,9 +838,12 @@ func (m *Manager) tr10Spec(key string, cfg Config, c Channel, r *running) procSp
 			if clock := ptp.now(); clock.Device != "" {
 				args = append(args, "--phc", clock.Device)
 			}
-			picture, sound := o.of("video").on(), o.of("audio").on()
+			picture, sound, data := o.of("video").on(), o.of("audio").on(), o.of("data").on()
 			if sound && !r.hasAudio() && !picture {
-				return "", nil, errors.New("the channel has no sound")
+				if !data {
+					return "", nil, errors.New("the channel has no sound")
+				}
+				sound = false // without a picture the helper cannot fill in silence
 			}
 			ff := []string{"-v", "error", "-nostdin"}
 			began, chip = time.Time{}, time.Time{}
@@ -834,6 +856,9 @@ func (m *Manager) tr10Spec(key string, cfg Config, c Channel, r *running) procSp
 			} else {
 				ff = append(ff, "-fflags", "nobuffer", "-analyzeduration", "1000000")
 			}
+			if picture || data {
+				args = append(args, "--rate", fmt.Sprintf("%d/%d", format.N, format.D))
+			}
 			if picture {
 				if o.Video == "jxs" && !tr10JXS {
 					return "", nil, errors.New("the tr10-bridge helper was built without JPEG XS, see the README")
@@ -841,8 +866,7 @@ func (m *Manager) tr10Spec(key string, cfg Config, c Channel, r *running) procSp
 				if need := tr10PortKbit(o, format) / 1000; speed > 0 && need > speed*95/100 {
 					return "", nil, fmt.Errorf("this picture needs about %d Mbit/s, the network port has %d", need, speed)
 				}
-				args = append(args, "--video", o.Video, "--size", fmt.Sprintf("%dx%d", format.W, format.H),
-					"--rate", fmt.Sprintf("%d/%d", format.N, format.D), "--bpp", fmt.Sprint(o.bpp()))
+				args = append(args, "--video", o.Video, "--size", fmt.Sprintf("%dx%d", format.W, format.H), "--bpp", fmt.Sprint(o.bpp()))
 				args = append(args, tr10SendTo(cfg, "video", o)...)
 				colorimetry, tcs := tr10Colorimetry(*info)
 				args = append(args, "--colorimetry", colorimetry, "--tcs", tcs)
@@ -898,12 +922,32 @@ func (m *Manager) tr10Spec(key string, cfg Config, c Channel, r *running) procSp
 						"-c:a", "pcm_s32le", "-f", "s32le", "pipe:4")
 				}
 			}
+			dataIn, noData := tr10DataArgs(cfg, c) // when that fails, picture and sound go on without it
+			if dataIn != nil && !direct {
+				dataIn, noData = nil, errors.New("the input cannot be read a second time")
+			}
+			if data {
+				args = append(append(args, "--data", "smpte291"), tr10SendTo(cfg, "data", o)...)
+				if dataIn != nil {
+					args = append(args, "--data-given")
+					if info.Width*format.H != info.Height*format.W {
+						args = append(args, "--reshaped")
+					}
+				}
+				if o.FEC {
+					args = append(args, "--data-fec")
+				}
+			}
+			if !picture && !(sound && r.hasAudio()) { // FFmpeg has nothing to do, but keeps the input going
+				ff = append(ff, "-map", mapV, "-c", "copy", "-f", "null", "-")
+			}
 			keys, err := m.tr10.sendKeys(cfg, c)
 			if err != nil {
 				return "", nil, err
 			}
 			args = append(append(args, keys...), "--")
 			m.watchOutput(cfg, c)
+			m.watchData(cfg, c, r, noData)
 			path := *ffmpegPath
 			if direct && c.URL == tr10Scheme {
 				_, in, err := tr10ReceiveArgs(cfg, c, sound)
@@ -912,6 +956,9 @@ func (m *Manager) tr10Spec(key string, cfg Config, c Channel, r *running) procSp
 				}
 				if sound && o.AES3 && c.sendsBursts(*info) != "" {
 					in = append(in, "--pass")
+				}
+				if in = append(in, dataIn...); data && dataIn != nil {
+					in = append(in, "--pass-data")
 				}
 				path = *tr10BridgePath
 				ff = append(append(append([]string{"receive"}, in...), "--", *ffmpegPath), ff...)
@@ -927,6 +974,9 @@ func (m *Manager) tr10Spec(key string, cfg Config, c Channel, r *running) procSp
 			return watchTR10(rd, r.isLive, func(e tr10Event) {
 				if e.Event == "sent_health" {
 					m.tr10.health.report(outputPlace(c.ID, e.Kind), e, time.Now())
+				}
+				if e.Event == "received_health" && e.Kind == "data" { // from the helper inside, the input reports about the others
+					m.tr10.health.report(inputPlace(c.ID, e.Kind), e, time.Now())
 				}
 				if e.Event == "sent_paths" {
 					r.sent.note(c.ID+" TR-10 output", e, tr10Linked(cfg))
@@ -950,7 +1000,10 @@ func (m *Manager) tr10Spec(key string, cfg Config, c Channel, r *running) procSp
 		},
 		onExit: func(detail string) {
 			r.sent.clear()
-			m.tr10.health.ended(outputPlace(c.ID, ""), detail, time.Now())
+			r.mu.Lock()
+			r.noData = ""
+			r.mu.Unlock()
+			m.tr10.health.ended(outputPlaces(c.ID), detail, time.Now())
 			r.tr10GPU.setCPU(false)
 			if !chip.IsZero() {
 				r.tr10GPU.result(time.Since(chip), detail, c.ID+" TR-10")
@@ -1048,8 +1101,11 @@ func tr10StreamArgs(s StreamInfo) []string {
 	if s.FEC {
 		args = append(args, "--"+s.Kind+"-fec")
 	}
-	if s.Kind == "audio" {
+	switch s.Kind {
+	case "audio":
 		return append(args, "--channels", strconv.Itoa(s.Channels), "--ptime", strconv.Itoa(s.PtimeUS))
+	case "data":
+		return args
 	}
 	if isCoded(s.Codec) {
 		// The stream itself tells its format; the rate is for gaps in the sound only.
@@ -1085,7 +1141,7 @@ func tr10ReceiveArgs(cfg Config, c Channel, sound bool) (v StreamInfo, args []st
 		return v, nil, errors.New("TR-10 is switched off in the settings")
 	case !tr10Ready:
 		return v, nil, errors.New(tr10Problem)
-	case c.TR10In.Video.SDP == "" || c.TR10In.Video.Off:
+	case !c.TR10In.Video.on():
 		return v, nil, errors.New("waiting for a connection: paste the sender's SDP or connect it with an NMOS controller")
 	}
 	if v, err = c.TR10In.Video.use(cfg, "video"); err == nil {
@@ -1100,25 +1156,56 @@ func tr10ReceiveArgs(cfg Config, c Channel, sound bool) (v StreamInfo, args []st
 	if v.Codec == "jxs" && !tr10JXS {
 		return v, nil, errors.New("the tr10-bridge helper was built without JPEG XS, see the README")
 	}
-	if sound && c.TR10In.Audio.SDP != "" && !c.TR10In.Audio.Off {
-		a, err := c.TR10In.Audio.use(cfg, "audio")
-		if err == nil {
-			err = a.refused(c.TR10In.Encrypted, cfg.TR10.keyIDs())
-		}
-		var key []string
-		if err == nil {
-			key, err = receiveKey(cfg, a)
-		}
+	if sound && c.TR10In.Audio.on() {
+		a, more, err := tr10MoreArgs(cfg, c, "audio")
 		if err != nil {
 			return v, nil, err
 		}
-		args = append(append(args, tr10StreamArgs(a)...), key...)
-		args = append(args, "--sound-map", sounds.path(c.ID, "in"))
+		args = append(append(args, more...), "--sound-map", sounds.path(c.ID, "in"))
 		if a.aes3() {
 			args = append(append(args, "--decoder", strconv.Itoa(len(tr10Decoder)+1), *ffmpegPath), tr10Decoder...)
 		}
 	}
 	return v, args, nil
+}
+
+// tr10MoreArgs are the options for a stream that comes besides the picture.
+func tr10MoreArgs(cfg Config, c Channel, kind string) (s StreamInfo, args []string, err error) {
+	if s, err = c.TR10In.of(kind).use(cfg, kind); err == nil {
+		err = s.refused(c.TR10In.Encrypted, cfg.TR10.keyIDs())
+	}
+	var key []string
+	if err == nil {
+		key, err = receiveKey(cfg, s)
+	}
+	if err != nil {
+		return s, nil, err
+	}
+	return s, append(tr10StreamArgs(s), key...), nil
+}
+
+// tr10DataArgs are those for ancillary data, nil when none is connected.
+func tr10DataArgs(cfg Config, c Channel) ([]string, error) {
+	if !c.TR10.passesData() || !c.TR10In.Data.on() {
+		return nil, nil
+	}
+	_, args, err := tr10MoreArgs(cfg, c, "data")
+	return args, err
+}
+
+// watchData prepares for the reports about ancillary data, or says why there is none.
+func (m *Manager) watchData(cfg Config, c Channel, r *running, problem error) {
+	text := ""
+	if problem == nil {
+		m.watchInput(cfg, c, c.TR10.kinds()[len(tr10Main):])
+	} else {
+		text = problem.Error()
+		m.tr10.health.ended([]string{inputPlace(c.ID, "data")}, text, time.Now())
+		calmLog.print(c.ID+" TR-10", "ancillary data is not passed on: "+text)
+	}
+	r.mu.Lock()
+	r.noData = text
+	r.mu.Unlock()
 }
 
 // tr10Receive looks whether the streams of a channel arrive, and returns
@@ -1181,7 +1268,7 @@ func tr10VideoArgs(cfg Config, v StreamInfo) ([]string, error) {
 
 // tr10Sound: a channel has sound also when it is silent now, because the helper fills in silence.
 func tr10Sound(c Channel, p *Program) {
-	if c.TR10In.Audio.SDP != "" && !c.TR10In.Audio.Off {
+	if c.TR10In.Audio.on() {
 		p.Audio, p.audioIndex = "pcm_s32le", 1
 	}
 }

@@ -560,7 +560,7 @@ type FoundSender struct {
 	ID       string `json:"id"`
 	Label    string `json:"label"`
 	Device   string `json:"device"`
-	Kind     string `json:"kind"`   // video or audio
+	Kind     string `json:"kind"`   // video, audio or data
 	Format   string `json:"format"` // such as "JPEG XS 1920x1080 50p"
 	Active   bool   `json:"active"`
 	Manifest string `json:"manifest"`

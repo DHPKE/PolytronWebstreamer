@@ -264,7 +264,7 @@ func checkKeys(cfg *Config) error {
 		if len(cfg.TR10.Keys) == 0 {
 			return fmt.Errorf("%s: receiving encrypted streams needs a key, add one in the settings under TR-10", c.Name)
 		}
-		for _, kind := range tr10Kinds {
+		for _, kind := range c.TR10.kinds() {
 			x := c.TR10In.of(kind)
 			if s, err := x.stream(kind); err == nil && s.Encrypted && !x.Off && cfg.TR10.secret(s.Privacy.KeyID) == "" {
 				return fmt.Errorf("%s: it receives a stream with the key %s", c.Name, s.Privacy.KeyID)
@@ -443,12 +443,12 @@ func (cfg Config) keyMark(ids ...string) string {
 }
 
 // inputKeys marks the keys of what a channel receives over TR-10.
-func inputKeys(cfg Config, c Channel) string {
+func inputKeys(cfg Config, c Channel, kinds []string) string {
 	if !c.TR10In.Encrypted {
 		return ""
 	}
 	var ids []string
-	for _, kind := range tr10Kinds {
+	for _, kind := range kinds {
 		s, _ := c.TR10In.of(kind).stream(kind)
 		ids = append(ids, s.Privacy.KeyID)
 	}
@@ -591,7 +591,7 @@ func (t *tr10Senders) sendMark(cfg Config, c Channel) string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	mark := ""
-	for _, kind := range tr10Kinds {
+	for _, kind := range c.TR10.kinds() {
 		p, _ := t.privacy(cfg, c, kind)
 		mark += p.KeyVersion
 	}

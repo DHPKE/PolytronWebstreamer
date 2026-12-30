@@ -54,6 +54,7 @@ type running struct {
 	converted bool
 	problem   string
 	sound     string    // why there is none although a stream arrives, see tr10_aes3.go
+	noData    string    // why the ancillary data that is connected is not passed on
 	watched   time.Time // when somebody last watched, see care.go
 	// NDI and OMT receivers that are connected.
 	receivers, omtReceivers int
@@ -290,6 +291,20 @@ func needsStream(cfg Config, c Channel) bool {
 	return false
 }
 
+// ingestKey is everything that makes the program of a channel's input start anew when it changes.
+func ingestKey(cfg Config, c Channel, avoidB bool) string {
+	key := fmt.Sprint(c.URL, "|", c.Program, "|", c.Convert, "|", c.Height, "|", needsStream(cfg, c), "|", avoidB, "|", cfg.InputIP, "|", cfg.Encoder)
+	if strings.HasPrefix(c.URL, ndiScheme) {
+		key += "|" + cfg.NDIDiscovery // the receiver finds its source through the Discovery Server
+	}
+	if c.URL == tr10Scheme {
+		in := c.TR10In
+		in.Data = TR10Receive{} // the sender receives it
+		key += fmt.Sprintf("|%v|%+v|%s|%s", cfg.TR10.Enabled, in, tr10IP(cfg), cfg.TR10.SecondIP) + inputKeys(cfg, c, tr10Main)
+	}
+	return key
+}
+
 func (m *Manager) applyChannel(cfg Config, c Channel) {
 	r := m.channels[c.ID]
 	if r == nil {
@@ -301,13 +316,7 @@ func (m *Manager) applyChannel(cfg Config, c Channel) {
 	r.mu.Lock()
 	avoidB := c.Outputs.WebRTC && r.info != nil && r.info.BFrames && c.Convert == "auto" && r.info.Video == "h264" && !r.info.Interlaced
 	r.mu.Unlock()
-	key := fmt.Sprint(c.URL, "|", c.Program, "|", c.Convert, "|", c.Height, "|", needsStream(cfg, c), "|", avoidB, "|", cfg.InputIP, "|", cfg.Encoder)
-	if strings.HasPrefix(c.URL, ndiScheme) {
-		key += "|" + cfg.NDIDiscovery // the receiver finds its source through the Discovery Server
-	}
-	if c.URL == tr10Scheme {
-		key += fmt.Sprintf("|%v|%+v|%s|%s", cfg.TR10.Enabled, c.TR10In, tr10IP(cfg), cfg.TR10.SecondIP) + inputKeys(cfg, c)
-	}
+	key := ingestKey(cfg, c, avoidB)
 	if r.ingest == nil || r.ingest.key != key {
 		if r.ingest != nil {
 			r.ingest.stop()
@@ -490,7 +499,7 @@ func (m *Manager) ingestSpec(key string, cfg Config, c Channel, r *running) proc
 				if name := m.jxsSender(cfg); name != "" && c.TR10In.Video.jxs() {
 					err = errJXSSent(name)
 				} else {
-					m.watchInput(cfg, c)
+					m.watchInput(cfg, c, tr10Main)
 					p, receive, err = tr10Receive(ctx, cfg, c, func(e tr10Event) {
 						if e.Event == "received_health" {
 							m.tr10.health.report(inputPlace(c.ID, e.Kind), e, time.Now())
@@ -498,7 +507,7 @@ func (m *Manager) ingestSpec(key string, cfg Config, c Channel, r *running) proc
 					})
 				}
 				if err != nil {
-					m.tr10.health.ended(inputPlace(c.ID, ""), err.Error(), time.Now())
+					m.tr10.health.ended(inputPlaces(c.ID), err.Error(), time.Now())
 				}
 				list = []Program{p}
 			} else {
@@ -550,7 +559,7 @@ func (m *Manager) ingestSpec(key string, cfg Config, c Channel, r *running) proc
 			}
 			args := m.ingestArgs(cfg, c, src, p, convert)
 			if receive != nil {
-				m.watchInput(cfg, c)
+				m.watchInput(cfg, c, tr10Main)
 				receive = append(append([]string{"receive"}, receive...), "--", *ffmpegPath)
 				return *tr10BridgePath, append(receive, args...), nil
 			}
@@ -589,7 +598,7 @@ func (m *Manager) ingestSpec(key string, cfg Config, c Channel, r *running) proc
 			r.mu.Unlock()
 			r.received.clear()
 			m.tr10Lost(c.ID)
-			m.tr10.health.ended(inputPlace(c.ID, ""), detail, time.Now())
+			m.tr10.health.ended(inputPlaces(c.ID), detail, time.Now())
 			r.gpu.setCPU(false) // the next run may wait for its input for days
 			if !began.IsZero() {
 				r.gpu.result(time.Since(began), detail, c.ID+" input")
@@ -895,7 +904,8 @@ func (m *Manager) pickEncoder(setting string) string {
 type Status struct {
 	State     string            `json:"state"` // off, starting, live, nosignal
 	Problem   string            `json:"problem"`
-	Sound     string            `json:"sound,omitempty"` // why the channel is silent
+	Sound     string            `json:"sound,omitempty"`  // why the channel is silent
+	NoData    string            `json:"noData,omitempty"` // why its TR-10 output has no ancillary data
 	Input     *Program          `json:"input"`
 	Converted bool              `json:"converted"`
 	Viewers   map[string]int    `json:"viewers"`
@@ -956,7 +966,7 @@ func (m *Manager) newStatus() map[string]Status {
 	for id, r := range m.channels {
 		_, procErr := r.ingest.status()
 		r.mu.Lock()
-		s := Status{State: "starting", Problem: r.problem, Sound: r.sound, Input: r.info, Converted: r.converted, Viewers: viewers[id],
+		s := Status{State: "starting", Problem: r.problem, Sound: r.sound, NoData: r.noData, Input: r.info, Converted: r.converted, Viewers: viewers[id],
 			Pushes: map[string]string{}, Multicast: map[string]string{}}
 		for kind, n := range map[string]int{"ndi": r.receivers, "omt": r.omtReceivers} {
 			if n > 0 {
@@ -993,11 +1003,14 @@ func (m *Manager) newStatus() map[string]Status {
 			s.TR10 = outputState(r.tr10, live)
 			out := m.tr10.output(channel[id])
 			s.TR10Kbit = withFEC(m.tr10.kbit(id), out)
-			o := channel[id].TR10
-			s.Sent = r.sent.view(linked).oneWay(o.VideoPathOff, o.AudioPathOff)
+			s.Sent = r.sent.view(linked)
 		}
-		in := channel[id].TR10In
-		s.Received = r.received.view([2]bool{true, true}).oneWay(in.Video.PathOff, in.Audio.PathOff)
+		s.Received = r.received.view([2]bool{true, true})
+		o, in := channel[id].TR10, channel[id].TR10In
+		for _, kind := range o.kinds() {
+			s.Sent.oneWay(*o.of(kind).pathOff)
+			s.Received.oneWay(in.of(kind).PathOff)
+		}
 		res[id] = s
 	}
 	return res

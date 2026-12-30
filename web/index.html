@@ -279,6 +279,11 @@
       <label>Description of the picture (SDP) <textarea name="trVideoSDP" rows="4" spellcheck="false" class="mono"></textarea></label>
       <label>Description of the sound (SDP), empty: no sound <textarea name="trAudioSDP" rows="3" spellcheck="false" class="mono"></textarea></label>
       <div class="row" id="tr10-in-sound"><label class="grow">Left sound <select name="trInLeft"></select></label><label class="grow">Right sound <select name="trInRight"></select></label></div>
+      <label class="switch"><input type="checkbox" name="trData"> Pass on ancillary data such as subtitles</label>
+      <div class="tr10-data stack">
+        <label>Description of the ancillary data (SDP) <textarea name="trDataSDP" rows="3" spellcheck="false" class="mono"></textarea></label>
+        <p class="hint">It goes out unchanged with the picture or sound of this channel's TR-10 output. The other outputs cannot carry it.</p>
+      </div>
       <label class="switch" id="tr10-in-encrypted"><input type="checkbox" name="trEncrypted"> Receive encrypted streams</label>
       <p class="hint" id="tr10-in-encrypted-hint">This channel then takes only encrypted streams, decrypted with the keys in the settings. Its other outputs, the website included, show the content without that protection.</p>
     </div>
@@ -329,6 +334,16 @@
         <p class="hint">For receivers that decode Dolby Digital themselves, such as AV receivers: when the input has it, it goes out unchanged, otherwise the usual sound does. Many devices take only the usual format; leave this off for them.</p>
       </div>
       <div class="row" id="tr10-out-sound"><label class="grow">Left sound <select name="trOutLeft"></select></label><label class="grow">Right sound <select name="trOutRight"></select></label></div>
+      <div class="addr tr10-data">
+        <span class="label">Ancillary data goes to</span>
+        <label>Multicast address <input name="trdHost" placeholder="Automatic" autocomplete="off" spellcheck="false"></label>
+        <label>Port <input name="trdPort" inputmode="numeric" placeholder="5004" autocomplete="off"></label>
+      </div>
+      <div class="addr tr10-data tr10-second">
+        <span class="label">and over the second port to</span>
+        <label>Multicast address <input name="trdHost2" placeholder="Automatic" autocomplete="off" spellcheck="false"></label>
+        <label>Port <input name="trdPort2" inputmode="numeric" placeholder="5004" autocomplete="off"></label>
+      </div>
       <label id="tr10-key">Encryption <select name="trKey"></select></label>
       <label class="switch"><input type="checkbox" name="trFEC"> Error correction</label>
       <p class="hint">Receivers that know VSF TR-10-6 repair single lost packets, others leave it out. It uses the port two above each stream. Uncompressed video and large JPEG XS pictures need 6 % more bandwidth, everything else twice as much.</p>

@@ -414,11 +414,12 @@ func TestPathWatch(t *testing.T) {
 	if s := out.view([2]bool{true, false}); s.Protected || s.OK != [2]bool{true, false} {
 		t.Errorf("a pulled cable: %+v", s)
 	}
-	if s := out.view(both).oneWay([2]bool{true, false}, [2]bool{}); s.Protected || s.Note == "" {
-		t.Errorf("one path of the picture is off: %+v", s)
-	}
-	if s := out.view(both).oneWay([2]bool{}, [2]bool{}); !s.Protected {
+	s := out.view(both)
+	if s.oneWay([2]bool{}); !s.Protected {
 		t.Errorf("%+v", s)
+	}
+	if s.oneWay([2]bool{true, false}); s.Protected || s.Note == "" {
+		t.Errorf("one path of the picture is off: %+v", s)
 	}
 	w.note("t", read(`{"event":"received_paths","kind":"video","path_received":[5,5],"path_lost":[0,0],"quiet_ms":[0,0],"apart_us":4000,"late":9,"foreign":0,"protected":false}`), both)
 	if s := w.view(both); s.Protected || s.Note == "" {
