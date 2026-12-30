@@ -382,15 +382,14 @@ func (t *nmosTicket) send(req *http.Request, v any) (code string, err error) {
 	defer res.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(res.Body, 256<<10))
 	if !good(res.StatusCode) {
+		if res.StatusCode >= 500 { // out of order, or something in front of it is
+			return "", away{lost{fmt.Errorf("the sign-in server answered %s", res.Status)}}
+		}
 		var e struct{ Error string }
 		if json.Unmarshal(b, &e); e.Error != "" && len(e.Error) < 100 && visible(e.Error) {
 			return e.Error, fmt.Errorf("the sign-in server refused it (%s)", e.Error)
 		}
-		err := fmt.Errorf("the sign-in server answered %s", res.Status)
-		if res.StatusCode >= 500 {
-			return "", lost{err}
-		}
-		return "", err
+		return "", fmt.Errorf("the sign-in server answered %s", res.Status)
 	}
 	if json.Unmarshal(b, v) != nil {
 		return "", lost{errors.New("the answer of the sign-in server cannot be read")}

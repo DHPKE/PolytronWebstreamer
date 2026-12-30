@@ -742,6 +742,154 @@ func TestSecretStaysWithOne(t *testing.T) {
 	}
 }
 
+// A sign-in server that is out of order is not asked for one client after the
+// other, whatever it writes, and the next one is asked.
+func TestSignInServerOutOfOrder(t *testing.T) {
+	ca, certs := newTestCA(t, "Test CA"), testCerts(t)
+	certs.setTrust(ca.pem())
+	b := newAuthNet(t, ca)
+	b.approved = true
+	reached, code := map[string]int{}, 500
+	broken := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached[r.URL.Path]++
+		w.WriteHeader(code)
+		io.WriteString(w, `{"error":"server_error"}`)
+	}))
+	broken.TLS = &tls.Config{Certificates: []tls.Certificate{must(tls.X509KeyPair(func() ([]byte, []byte) { c, k := ca.sign(testKey, time.Hour, "localhost"); return []byte(c), []byte(k) }()))}}
+	broken.StartTLS()
+	defer broken.Close()
+	at := strings.Replace(broken.URL, "127.0.0.1", "localhost", 1)
+	ctx, login := context.Background(), loadLogin(t.TempDir())
+	n, _ := testNMOS(t)
+	n.cfg.Security, n.cfg.Host = "auth", "node.example.com"
+	n.secure(certs, login)
+	a := authServer{issuer: at, tokenURL: at + "/token", registerURL: at + "/register"}
+	n.auth.servers = []authServer{a}
+	for range 3 {
+		if _, err := n.ticket.get(ctx, false); err == nil || !strings.Contains(err.Error(), "500") {
+			t.Error(err)
+		}
+	}
+	if reached["/register"] != 1 {
+		t.Error("registered again at once: ", reached)
+	}
+	// It has a client there, but gets no token: the next server is asked.
+	login.change(func(d *loginData) {
+		d.Own = map[string]loginClient{at: {ID: "x", Secret: "y"}, b.issuer: {ID: "typed", Secret: "s:e&c ret"}}
+	})
+	n.auth.servers = append(n.auth.servers, must(n.auth.load(ctx, b.issuer)))
+	if tok, err := n.ticket.get(ctx, false); err != nil || !b.tokens[tok] || reached["/token"] != 1 {
+		t.Error(err, reached)
+	}
+}
+
+// The sign-in is saved with the settings, or not at all.
+func TestSettingsWithLogin(t *testing.T) {
+	_, m := testNMOS(t)
+	m.engine = &Engine{store: m.store, hosts: "[]"}
+	login := loadLogin(t.TempDir())
+	s := &Server{store: m.store, manager: m, certs: testCerts(t), nmos: newNMOSService(m, testCerts(t), login)}
+	save := func(tr10, more string) int {
+		w := httptest.NewRecorder()
+		s.settings(w, httptest.NewRequest("PUT", "/api/settings", strings.NewReader(`{"encoder":"auto","tr10":`+tr10+more+`}`)))
+		return w.Code
+	}
+	// TR-10 stays off here, so no certificate is needed.
+	a, b := `{"security":"auth","issuer":"https://a.example.com"}`, `{"security":"auth","issuer":"https://b.example.com"}`
+	want := func(what string, count int, c loginClient) {
+		t.Helper()
+		if login.count() != count || login.get().Typed != c {
+			t.Errorf("%s: %d %+v", what, login.count(), login.get().Typed)
+		}
+	}
+	first := loginClient{ID: "one", Secret: "s1", Issuer: "https://a.example.com"}
+	save(a, `,"nmosLogin":{"clientID":"one","secret":"s1"}`)
+	want("saved", 1, first)
+	save(a, "")
+	want("without it", 1, first)
+	if save(b, `,"multicastTTL":999,"nmosLogin":{"clientID":"two","secret":"s2"}`) != 400 || m.store.get().TR10.Issuer != "https://a.example.com" {
+		t.Error("the settings were not refused")
+	}
+	want("settings refused", 1, first)
+	if save(b, `,"nmosLogin":{"clientID":"two"}`) != 400 || m.store.get().TR10.Issuer != "https://a.example.com" {
+		t.Error("the sign-in was not refused")
+	}
+	want("sign-in refused", 1, first)
+	save(b, `,"nmosLogin":{"clientID":"two","secret":"s2"}`)
+	want("changed", 2, loginClient{ID: "two", Secret: "s2", Issuer: "https://b.example.com"})
+}
+
+// After a failure at one registry the next one gets everything, and what went
+// is taken back there.
+func TestRegisterFailureLeavesNothingBehind(t *testing.T) {
+	n, m := testNMOS(t)
+	bad, got, order := false, map[string]string{}, []string{}
+	reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var q struct {
+			Type string
+			Data struct{ ID, Version string }
+		}
+		json.NewDecoder(r.Body).Decode(&q)
+		p := strings.Split(r.URL.Path, "/")
+		switch {
+		case r.Method == "DELETE":
+			delete(got, p[len(p)-1])
+			order = append(order, p[len(p)-2])
+			w.WriteHeader(204)
+		case strings.Contains(r.URL.Path, "/health/"):
+		case bad && q.Type != "node":
+			w.WriteHeader(500)
+		case bad:
+			w.WriteHeader(201)
+		case got[q.Data.ID] != "":
+			got[q.Data.ID] = q.Data.Version
+			w.WriteHeader(200)
+		default:
+			got[q.Data.ID] = q.Data.Version
+			w.WriteHeader(201)
+		}
+	}))
+	defer reg.Close()
+	ctx := context.Background()
+	c := &client{n: n, base: reg.URL + "/x-nmos/registration/v1.3", registered: &registered{sent: map[string]string{}}}
+	same := func(what string) {
+		t.Helper()
+		list := n.snapshot()
+		for _, r := range list {
+			if got[r.id] != r.version {
+				t.Errorf("%s: %s is %q, not %q", what, r.kind, got[r.id], r.version)
+			}
+		}
+		if len(got) != len(list) || len(c.order) != len(list) {
+			t.Errorf("%s: %d there, %d noted, %d wanted", what, len(got), len(c.order), len(list))
+		}
+	}
+	if !c.register(ctx) {
+		t.Fatal("not registered")
+	}
+	same("first")
+	// A sender goes, and another registry takes only the new node.
+	m.store.update(func(c *Config) error { c.Channels[0].TR10.Audio = false; return nil })
+	n.refresh()
+	if bad = true; c.register(ctx) {
+		t.Fatal("registered at the broken one")
+	}
+	if bad = false; !c.sync(ctx) {
+		t.Fatal("not sent")
+	}
+	same("back at the first")
+	for range 3 { // it knows the node, so it is taken back and sent again
+		if !c.register(ctx) {
+			t.Fatal("not registered again")
+		}
+	}
+	same("again")
+	order = nil
+	if c.leave(); len(got) != 0 || order[len(order)-1] != "nodes" {
+		t.Error("the node must go last: ", order)
+	}
+}
+
 // Whatever a registry did not take is sent again, and what it did not give back is taken back again.
 func TestRegistryFailsHalfway(t *testing.T) {
 	ca, certs := newTestCA(t, "Test CA"), testCerts(t)

@@ -415,11 +415,14 @@ func good(code int) bool { return code >= 200 && code < 300 }
 
 // register sends everything, as a node the registry has not seen. What another
 // registry got stays noted without its version, so that sync takes back there
-// what went meanwhile.
-func (c *client) register(ctx context.Context) bool {
-	for key := range c.sent {
-		c.sent[key] = ""
-	}
+// what went meanwhile. After a failure nothing counts as up to date.
+func (c *client) register(ctx context.Context) (ok bool) {
+	c.stale()
+	defer func() {
+		if !ok {
+			c.stale()
+		}
+	}()
 	list := c.n.snapshot()
 	code := c.post(ctx, list[0])
 	if code == http.StatusOK { // it still knows us from before, perhaps with old streams
@@ -435,9 +438,16 @@ func (c *client) register(ctx context.Context) bool {
 	return c.sync(ctx)
 }
 
+// stale keeps what was sent, but not that it is the present version.
+func (c *client) stale() {
+	for key := range c.sent {
+		c.sent[key] = ""
+	}
+}
+
 func (c *client) note(r resource) {
 	key := r.kind + "/" + r.id
-	if _, ok := c.sent[key]; !ok {
+	if !slices.Contains(c.order, key) {
 		c.order = append(c.order, key)
 	}
 	c.sent[key] = r.version
