@@ -121,7 +121,7 @@ func (p *proc) loop(ctx context.Context, spec procSpec) {
 			if ctx.Err() != nil || why != "" {
 				spec.onExit("")
 			} else {
-				spec.onExit(full)
+				spec.onExit(spec.clean(full))
 			}
 		}
 		if ctx.Err() != nil {

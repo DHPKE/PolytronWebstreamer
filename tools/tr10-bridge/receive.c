@@ -45,6 +45,7 @@ struct stream {
     fec_rx_t *fix[2]; // of each path
     int fds[2][3];    // packets, reports and error correction of each path
     struct { bool known; uint32_t ssrc, rtp; int64_t tai; } coming; // the report of a sender whose packets are not here yet
+    atomic_llong received, lost_packets, repaired, late; // packets; late: they came when their turn was over
 };
 
 typedef struct {
@@ -68,7 +69,7 @@ static struct {
     audio_t a;
     bool has_video, has_audio, raw, rgb, coded; // coded: H.264 or H.265
     stream_t vs, as;
-    atomic_llong received, lost, repaired, broken, skipped, frames, samples;
+    atomic_llong broken, skipped, frames, samples, good; // good: pictures that could be used
     atomic_llong min_offset, max_offset;
     _Atomic double last_video, last_audio;
     int vfd, afd;
@@ -149,7 +150,7 @@ static void give(stream_t *s, uint8_t *b, int len) {
     }
     if (b[0] & 0x20 && end > 0) end -= b[end - 1];
     if (s->pep && at <= end && !pep_unseal(s->pep, b, ext, b + at, (size_t)(end - at), pep_clear(s->codec, b + at, (size_t)(end - at)))) {
-        atomic_fetch_add(&rx.lost, 1);
+        atomic_fetch_add(&s->lost_packets, 1);
         s->lost();
         end = -1; // never as it came
     }
@@ -167,10 +168,13 @@ static void sort_in(stream_t *s, const uint8_t *b, int len) {
     }
     int d = (int16_t)(seq - s->next);
     if (d < 0 || d >= SLOTS) {
-        if (++s->strange < 20 && d < 0) return; // a late or doubled packet
+        if (++s->strange < 20 && d < 0) { // a late or doubled packet
+            atomic_fetch_add(&s->late, 1);
+            return;
+        }
         if (d >= SLOTS || s->strange >= 20) {   // a long gap, or the sender started again
             for (int i = 0; i < SLOTS; i++) s->slots[i].len = 0;
-            if (d >= SLOTS) atomic_fetch_add(&rx.lost, d);
+            if (d >= SLOTS) atomic_fetch_add(&s->lost_packets, d);
             s->ahead = 0;
             s->next = seq;
             pep_gap(s->pep);
@@ -183,7 +187,7 @@ static void sort_in(stream_t *s, const uint8_t *b, int len) {
     memcpy(q->b, b, (size_t)len);
     q->len = len;
     s->ahead++;
-    atomic_fetch_add(&rx.received, 1);
+    atomic_fetch_add(&s->received, 1);
     for (;;) {
         q = &s->slots[s->next % SLOTS];
         if (q->len) {
@@ -191,7 +195,7 @@ static void sort_in(stream_t *s, const uint8_t *b, int len) {
             q->len = 0;
             s->ahead--;
         } else if (s->ahead > s->patience) {
-            atomic_fetch_add(&rx.lost, 1);
+            atomic_fetch_add(&s->lost_packets, 1);
             s->lost();
         } else break;
         s->next++;
@@ -227,13 +231,14 @@ static void *receive_packets(void *arg) {
 // ---- two paths, error correction ----
 
 static void merged(void *ctx, uint8_t *packet, int len) {
-    atomic_fetch_add(&rx.received, 1);
-    give(ctx, packet, len);
+    stream_t *s = ctx;
+    atomic_fetch_add(&s->received, 1);
+    give(s, packet, len);
 }
 
 static void merge_lost(void *ctx, int count) {
     stream_t *s = ctx;
-    atomic_fetch_add(&rx.lost, count);
+    atomic_fetch_add(&s->lost_packets, count);
     if (count >= SLOTS) pep_gap(s->pep);
     s->lost();
 }
@@ -350,7 +355,7 @@ static void *receive_merged(void *arg) {
         }
         int64_t t = mono();
         for (int k = 0; s->fec && !more && k < s->paths; k++)
-            atomic_fetch_add(&rx.repaired, fec_rx_repair(s->fix[k], t, repaired, &(arrival_t){s, k, t}));
+            atomic_fetch_add(&s->repaired, fec_rx_repair(s->fix[k], t, repaired, &(arrival_t){s, k, t}));
         merge_tick(s->merge, t);
         for (int k = 0; k < s->paths; k++) {
             bool open = s->fds[k][0] >= 0;
@@ -410,6 +415,34 @@ static void tell_paths(const char *kind, stream_t *s) {
          "\"apart_us\":%lld,\"late\":%lld,\"foreign\":%lld,\"protected\":%s}",
          kind, atomic_load(&q->received[0]), atomic_load(&q->received[1]), atomic_load(&q->lost[0]), atomic_load(&q->lost[1]),
          quiet[0], quiet[1], pairs ? apart / pairs / 1000 : 0, late, foreign, safe ? "true" : "false");
+}
+
+// Every second from the start on, also while waiting for the first picture:
+// NMOS tells controllers how each stream is doing (nmos_monitor.go).
+static void tell_health(const char *kind, stream_t *s) {
+    long long came[2] = {atomic_load(&s->received), 0}, lost[2] = {atomic_load(&s->lost_packets), 0}, late = atomic_load(&s->late);
+    if (s->merge) {
+        merge_stats_t *q = merge_stats(s->merge);
+        for (int k = 0; k < 2; k++) {
+            came[k] = atomic_load(&q->received[k]);
+            lost[k] = atomic_load(&q->lost[k]);
+        }
+        late = atomic_load(&q->missed);
+    }
+    emit("{\"event\":\"received_health\",\"kind\":\"%s\",\"packets\":%lld,\"lost\":%lld,\"repaired\":%lld,\"late\":%lld,\"good\":%lld,\"broken\":%lld,"
+         "\"path_packets\":[%lld,%lld],\"path_lost\":[%lld,%lld]}",
+         kind, atomic_load(&s->received), atomic_load(&s->lost_packets), atomic_load(&s->repaired), late,
+         s->video ? atomic_load(&rx.good) : 0, s->video ? atomic_load(&rx.broken) : 0, came[0], came[1], lost[0], lost[1]);
+}
+
+static void *report_health(void *arg) {
+    (void)arg;
+    for (;;) {
+        sleep(1);
+        if (rx.has_video) tell_health("video", &rx.vs);
+        if (rx.has_audio) tell_health("audio", &rx.as);
+    }
+    return NULL;
 }
 
 static void offset_seen(stream_t *s, uint32_t rtp) {
@@ -643,6 +676,7 @@ static void *write_video(void *arg) {
             free_picture(p);
             if (changed) break;
             if (!ok) { atomic_fetch_add(&rx.broken, 1); continue; }
+            atomic_fetch_add(&rx.good, 1);
             if (field == 2) { field_time = t; continue; } // the second field completes the picture
             if (field == 3 && field_time) t = field_time;
             field_time = 0;
@@ -695,6 +729,7 @@ static void *write_coded(void *arg) {
             ok = write_full(rx.vfd, out, n);
             last = at;
             atomic_fetch_add(&rx.frames, 1);
+            atomic_fetch_add(&rx.good, 1);
         }
         first = false;
         free_picture(p);
@@ -878,7 +913,9 @@ static bool open_streams(video_t *v, audio_t *a) {
         if (!(rx.sound = calloc(SOUNDS, sizeof *rx.sound))) return false;
         rx.as = (stream_t){.clock = AUDIO_CLOCK, .patience = 8, .take = take_audio, .lost = audio_lost, .fec = a->fec, .pep = a->pep, .codec = ""};
     }
-    return (!v || open_stream(&rx.vs, v->path, v->paths, video_slots(v))) && (!a || open_stream(&rx.as, a->path, a->paths, 512));
+    pthread_t t;
+    return (!v || open_stream(&rx.vs, v->path, v->paths, video_slots(v))) && (!a || open_stream(&rx.as, a->path, a->paths, 512)) &&
+           !pthread_create(&t, NULL, report_health, NULL);
 }
 
 static void watch(void) {
@@ -889,7 +926,8 @@ static void watch(void) {
     if (low > high) low = high = 0;
     emit("{\"event\":\"stats\",\"received\":%lld,\"lost\":%lld,\"repaired\":%lld,\"broken\":%lld,\"skipped\":%lld,\"frames\":%lld,\"samples\":%lld,"
          "\"min_offset_us\":%lld,\"max_offset_us\":%lld}",
-         atomic_load(&rx.received), atomic_load(&rx.lost), atomic_load(&rx.repaired), atomic_load(&rx.broken), atomic_load(&rx.skipped),
+         atomic_load(&rx.vs.received) + atomic_load(&rx.as.received), atomic_load(&rx.vs.lost_packets) + atomic_load(&rx.as.lost_packets),
+         atomic_load(&rx.vs.repaired) + atomic_load(&rx.as.repaired), atomic_load(&rx.broken), atomic_load(&rx.skipped),
          atomic_load(&rx.frames), atomic_load(&rx.samples), (long long)(low / 1000), (long long)(high / 1000));
     if (rx.has_video) tell_paths("video", &rx.vs);
     if (rx.has_audio) tell_paths("audio", &rx.as);
@@ -909,6 +947,7 @@ static uint8_t *first_picture(double seconds) {
         free_picture(p);
         if (changed) break;
         if (!ok) continue;
+        atomic_fetch_add(&rx.good, 1);
         if (field == 2) { t = at; continue; }
         if (field == 3 && !t) continue;
         atomic_store(&rx.origin, field == 3 ? t : at);
@@ -920,7 +959,7 @@ static uint8_t *first_picture(double seconds) {
 }
 
 static void no_signal(void) {
-    bool sealed = rx.vs.pep && atomic_load(&rx.received) > 0;
+    bool sealed = rx.vs.pep && atomic_load(&rx.vs.received) > 0;
     complain(sealed ? "the pictures arrive but cannot be decrypted, the key may be another one" : "no signal");
 }
 

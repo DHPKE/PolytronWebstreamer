@@ -185,7 +185,7 @@ func detectTR10(ctx context.Context) {
 		JXS     bool
 		PEP     bool
 	}
-	if err != nil || json.Unmarshal(jsonLine(out), &q) != nil || q.Version != 6 {
+	if err != nil || json.Unmarshal(jsonLine(out), &q) != nil || q.Version != 7 {
 		tr10Problem = "the tr10-bridge helper does not work or is of another version; build it again, see the README"
 		log.Printf("TR-10: %s", tr10Problem)
 		return
@@ -473,6 +473,8 @@ type tr10Senders struct {
 	mu   sync.Mutex
 	list map[string]*tr10Sender
 	now  func() Config // the settings as they are; nil in tests
+
+	health tr10Health // has a lock of its own
 }
 
 type tr10Sender struct {
@@ -903,6 +905,7 @@ func (m *Manager) tr10Spec(key string, cfg Config, c Channel, r *running) procSp
 				return "", nil, err
 			}
 			args = append(append(args, keys...), "--")
+			m.watchOutput(cfg, c)
 			path := *ffmpegPath
 			if direct && c.URL == tr10Scheme {
 				_, in, err := tr10ReceiveArgs(cfg, c, sound)
@@ -921,6 +924,9 @@ func (m *Manager) tr10Spec(key string, cfg Config, c Channel, r *running) procSp
 		},
 		onStdout: func(rd io.Reader) string {
 			return watchTR10(rd, r.isLive, func(e tr10Event) {
+				if e.Event == "sent_health" {
+					m.tr10.health.report(outputPlace(c.ID, e.Kind), e, time.Now())
+				}
 				if e.Event == "sent_paths" {
 					r.sent.note(c.ID+" TR-10 output", e, tr10Linked(cfg))
 				}
@@ -943,6 +949,7 @@ func (m *Manager) tr10Spec(key string, cfg Config, c Channel, r *running) procSp
 		},
 		onExit: func(detail string) {
 			r.sent.clear()
+			m.tr10.health.ended(outputPlace(c.ID, ""), detail, time.Now())
 			r.tr10GPU.setCPU(false)
 			if !chip.IsZero() {
 				r.tr10GPU.result(time.Since(chip), detail, c.ID+" TR-10")
@@ -975,6 +982,12 @@ type tr10Event struct {
 	Broken   int64
 	Repaired int64 // by the error correction
 	Frames   int64
+
+	// sent_health, received_health: every second for each stream
+	Packets, Good int64    // Good: pictures that could be decoded
+	PathPackets   [2]int64 `json:"path_packets"`
+	PathLost      [2]int64 `json:"path_lost"`
+	PathErrors    [2]int64 `json:"path_errors"`
 
 	tr10PathEvent // sent_paths, received_paths
 }
@@ -1101,7 +1114,7 @@ func tr10ReceiveArgs(cfg Config, c Channel, sound bool) (v StreamInfo, args []st
 
 // tr10Receive looks whether the streams of a channel arrive, and returns
 // their description and the helper's options.
-func tr10Receive(ctx context.Context, cfg Config, c Channel) (p Program, args []string, err error) {
+func tr10Receive(ctx context.Context, cfg Config, c Channel, on func(tr10Event)) (p Program, args []string, err error) {
 	v, args, err := tr10ReceiveArgs(cfg, c, true)
 	if err != nil {
 		return p, nil, err
@@ -1113,7 +1126,7 @@ func tr10Receive(ctx context.Context, cfg Config, c Channel) (p Program, args []
 		if err != nil {
 			return p, nil, err
 		}
-		if p, err = tr10CodedProgram(ctx, only); err != nil {
+		if p, err = tr10CodedProgram(ctx, only, on); err != nil {
 			return p, nil, err
 		}
 		p.Name, p.audioIndex, p.split = v.Name, -1, true
@@ -1128,12 +1141,13 @@ func tr10Receive(ctx context.Context, cfg Config, c Channel) (p Program, args []
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	var out, errOut bytes.Buffer
+	var errOut bytes.Buffer
+	out := helperOutput{on: on}
 	cmd := exec.CommandContext(ctx, *tr10BridgePath, append([]string{"probe"}, args...)...)
 	cmd.Stdout, cmd.Stderr, cmd.WaitDelay = &out, &errOut, 3*time.Second
 	runErr := cmd.Run()
 	var q struct{ Video, Audio bool }
-	if runErr != nil || json.Unmarshal(jsonLine(out.Bytes()), &q) != nil || !q.Video {
+	if runErr != nil || json.Unmarshal(jsonLine(out.rest()), &q) != nil || !q.Video {
 		msg := "no signal"
 		for sc := bufio.NewScanner(&errOut); sc.Scan(); {
 			if l, ok := strings.CutPrefix(sc.Text(), "tr10-bridge: "); ok && l != "no signal" {

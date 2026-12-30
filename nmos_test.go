@@ -26,7 +26,7 @@ func testNMOS(t *testing.T) (*NMOS, *Manager) {
 	m.tr10Source("cam", Program{Height: 1080, FPS: 50})
 	node := "3b8b2a4e-6f0e-4c39-9a53-0c8a0a6f2d11"
 	b := tr10Backend{m, node}
-	return newNMOS(NMOSConfig{NodeID: node, Label: "host", IP: "192.0.2.1", Port: 8060, MAC: "00-11-22-33-44-55", PortName: "eth0"}, quietBackend{b}), m
+	return newNMOS(NMOSConfig{NodeID: node, Label: "host", IP: "192.0.2.1", Port: 8060, MAC: "00-11-22-33-44-55", PortName: "eth0"}, quietBackend{b}, nil), m
 }
 
 var canceled = func() context.Context {
@@ -170,6 +170,11 @@ func TestNMOSAtOnce(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+	n.mu.Lock() // no planned activation may write to the folder of the test when it is gone
+	defer n.mu.Unlock()
+	for _, e := range n.ends {
+		e.stop()
+	}
 }
 
 func TestNMOSConstraints(t *testing.T) {

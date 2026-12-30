@@ -70,13 +70,19 @@ func (n *NMOS) Handler() http.Handler {
 			return
 		}
 		path := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+		var rights *ncRights // only of the control protocol
 		if n.asks() {
 			// One reading of the path for the permission and for the answer.
 			path = strings.Split(strings.Trim(pathpkg.Clean("/"+r.URL.Path), "/"), "/")
-			if err := n.permit(r, path); err != nil {
+			var err error
+			if rights, err = n.permit(r, path); err != nil {
 				n.deny(w, err)
 				return
 			}
+		}
+		if isControl(path) {
+			n.control.serve(w, r, rights)
+			return
 		}
 		if path[0] == "" {
 			if n.secured() && r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -117,6 +123,9 @@ type heldAnswer struct {
 func (a *heldAnswer) Header() http.Header         { return a.header }
 func (a *heldAnswer) WriteHeader(code int)        { a.code = code }
 func (a *heldAnswer) Write(b []byte) (int, error) { return a.body.Write(b) }
+
+// isControl tells whether a path is that of the control protocol (IS-12).
+func isControl(p []string) bool { return "/"+strings.Join(p, "/") == nmosControl }
 
 var errNotFound = nmosError{http.StatusNotFound, "Not Found"}
 
@@ -705,6 +714,8 @@ func (n *NMOS) activate(id string, e *endpoint, plan activation) error {
 	// Take over what became of it, "auto" is now a value.
 	e.active, e.activeAct, e.touched = c, plan, true
 	n.settle(id, e)
+	e.again = true
+	n.monitor()
 	return nil
 }
 

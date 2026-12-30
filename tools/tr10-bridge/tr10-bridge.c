@@ -21,7 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define BRIDGE_VERSION 6
+#define BRIDGE_VERSION 7
 
 static int usage(const char *wrong) {
     if (wrong) complain("wrong or missing: %s", wrong);

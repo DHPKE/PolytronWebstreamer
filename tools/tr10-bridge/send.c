@@ -31,7 +31,7 @@ static struct {
     atomic_bool video_on, audio_on;
     char cname[64];
     int video_fd, audio_fd; // pipes from FFmpeg
-    atomic_llong frames, repeated, dropped, late, video_packets, audio_packets, silent, errors;
+    atomic_llong frames, repeated, dropped, late, video_packets, audio_packets, silent;
     _Atomic double last_input;
 } tx;
 
@@ -175,7 +175,6 @@ static void failed(way_t *w, int packets) {
         atomic_store(&w->works, false);
     }
     atomic_fetch_add(&w->errors, packets);
-    atomic_fetch_add(&tx.errors, packets);
 }
 
 // Sends the same packets on every path. With two, no path may hold up the
@@ -187,7 +186,7 @@ static void transmit(stream_t *s, struct mmsghdr *m, int n, bool fec) {
             int r = sendmmsg(fec ? s->way[0].fec_fd : s->way[0].fd, m + sent, (unsigned)(n - sent), 0);
             if (r > 0) { sent += r; continue; }
             if (errno == EINTR) continue;
-            atomic_fetch_add(&tx.errors, 1); // a cable pulled: the clock goes on
+            atomic_fetch_add(&s->way[0].errors, 1); // a cable pulled: the clock goes on
             sent++;
         }
         return;
@@ -230,7 +229,7 @@ static void send_report(stream_t *s, int64_t tai, uint32_t rtp) {
         if (w->broken) continue;
         if (send(w->report_fd, b, n, tx.net.two ? MSG_DONTWAIT : 0) >= 0) continue;
         if (tx.net.two) failed(w, 1);
-        else atomic_fetch_add(&tx.errors, 1);
+        else atomic_fetch_add(&w->errors, 1);
     }
 }
 
@@ -918,8 +917,17 @@ static void tell_paths(const char *kind, stream_t *s) {
          works[0] && works[1] ? "true" : "false");
 }
 
+static long long errors_of(const stream_t *s) { return atomic_load(&s->way[0].errors) + atomic_load(&s->way[1].errors); }
+
+// How each stream is doing, for NMOS (nmos_monitor.go).
+static void tell_health(const char *kind, const stream_t *s, long long packets, long long late) {
+    emit("{\"event\":\"sent_health\",\"kind\":\"%s\",\"packets\":%lld,\"late\":%lld,\"path_errors\":[%lld,%lld],\"works\":[%s,%s]}", kind, packets, late,
+         atomic_load(&s->way[0].errors), atomic_load(&s->way[1].errors),
+         atomic_load(&s->way[0].works) ? "true" : "false", atomic_load(&s->way[1].works) ? "true" : "false");
+}
+
 static void watch(void) {
-    static double told;
+    static double told, health;
     read_commands();
     double t = now();
     if (t - atomic_load(&tx.last_input) > STALL) {
@@ -939,12 +947,17 @@ static void watch(void) {
             return;
         }
     }
+    if (t - health >= 1) {
+        health = t;
+        if (tx.has_video) tell_health("video", &vs, atomic_load(&tx.video_packets), atomic_load(&tx.late));
+        if (tx.has_audio) tell_health("audio", &as, atomic_load(&tx.audio_packets), 0);
+    }
     if (t - told < 5) return;
     told = t;
     emit("{\"event\":\"stats\",\"frames\":%lld,\"repeated\":%lld,\"dropped\":%lld,\"late\":%lld,"
          "\"video_packets\":%lld,\"audio_packets\":%lld,\"silent\":%lld,\"errors\":%lld}",
          atomic_load(&tx.frames), atomic_load(&tx.repeated), atomic_load(&tx.dropped), atomic_load(&tx.late),
-         atomic_load(&tx.video_packets), atomic_load(&tx.audio_packets), atomic_load(&tx.silent), atomic_load(&tx.errors));
+         atomic_load(&tx.video_packets), atomic_load(&tx.audio_packets), atomic_load(&tx.silent), errors_of(&vs) + errors_of(&as));
     tell_paths("video", &vs);
     tell_paths("audio", &as);
 }

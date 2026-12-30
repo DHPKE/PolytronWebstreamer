@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -84,7 +85,7 @@ func (b tr10Backend) Receivers() []NMOSReceiver {
 			if kind == "audio" {
 				t = c.TR10In.Audio
 			}
-			r := NMOSReceiver{ID: b.receiver(c, kind), Label: c.Name, Kind: kind, Role: tr10Roles[kind], JXS: tr10JXS && !sendsJXS,
+			r := NMOSReceiver{ID: b.receiver(c, kind), Key: c.ID + "/" + kind, Label: c.Name, Kind: kind, Role: tr10Roles[kind], JXS: tr10JXS && !sendsJXS,
 				On: !t.Off && (t.SDP != "" || t.Group != "" || two && t.Group2 != ""), SDP: t.SDP, Sender: t.Sender}
 			if c.TR10In.Encrypted {
 				r.Keys = cfg.TR10.keyIDs()
@@ -221,6 +222,16 @@ func (b tr10Backend) Adapted(id string) bool {
 	return ok && b.m.tr10.output(c) != c.TR10
 }
 
+func (b tr10Backend) Health(key string, sender bool, now time.Time) (h NMOSHealth) {
+	id, kind, _ := strings.Cut(key, "/")
+	place := inputPlace(id, kind)
+	if sender {
+		place = outputPlace(id, kind)
+	}
+	h.Flow, h.Essence, h.Total = b.m.tr10.health.look(place, now)
+	return h
+}
+
 func (b tr10Backend) Adapt(id, kind, format string) error {
 	_, c, ok := b.find(id)
 	if !ok {
@@ -281,6 +292,8 @@ type nmosService struct {
 	certs *Certs
 	login *nmosLogin
 	wake  chan struct{}
+	// The device model lives longer than a node.
+	control *control
 
 	mu      sync.Mutex
 	nmos    *NMOS
@@ -288,7 +301,8 @@ type nmosService struct {
 }
 
 func newNMOSService(m *Manager, certs *Certs, login *nmosLogin) *nmosService {
-	s := &nmosService{m: m, certs: certs, login: login, wake: make(chan struct{}, 1)}
+	s := &nmosService{m: m, certs: certs, login: login, wake: make(chan struct{}, 1),
+		control: newControl(filepath.Join(filepath.Dir(m.store.path), "nmos-control.json"))}
 	m.tr10Notify = func() {
 		s.mu.Lock()
 		n := s.nmos
@@ -361,7 +375,7 @@ func (s *nmosService) config() (NMOSConfig, bool) {
 		issuer, login = cfg.TR10.Issuer, logins
 	}
 	return NMOSConfig{NodeID: cfg.TR10.NodeID, Label: hostName(), IP: ip, Port: port, Registry: cfg.TR10.Registry, Browse: cfg.TR10.Browse,
-		MAC: mac, PortName: name, Clock: ptp.now(), IP2: second, MAC2: mac2, PortName2: port2,
+		MAC: mac, PortName: name, IP2: second, MAC2: mac2, PortName2: port2,
 		Security: cfg.TR10.Security, Host: cfg.TR10.Host, Trust: trust, Issuer: issuer, Login: login}, name != ""
 }
 
@@ -376,6 +390,9 @@ func (s *nmosService) unfit(c NMOSConfig) error {
 }
 
 func (s *nmosService) run(ctx context.Context) {
+	kept := make(chan struct{})
+	go func() { s.control.run(ctx); close(kept) }()
+	defer func() { <-kept }()
 	var before *NMOS
 	for ctx.Err() == nil {
 		want, on := s.config()
@@ -392,7 +409,7 @@ func (s *nmosService) run(ctx context.Context) {
 			continue
 		}
 		run, stop := context.WithCancel(ctx)
-		n := newNMOS(want, tr10Backend{s.m, want.NodeID})
+		n := newNMOS(want, tr10Backend{s.m, want.NodeID}, s.control)
 		if n.secured() {
 			n.secure(s.certs, s.login)
 			n.inherit(before)

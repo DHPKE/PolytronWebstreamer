@@ -243,23 +243,19 @@ func tr10Params(s StreamInfo) (string, error) {
 }
 
 // tr10CodedProgram looks at a stream that arrives as H.264 or H.265.
-func tr10CodedProgram(ctx context.Context, args []string) (Program, error) {
+func tr10CodedProgram(ctx context.Context, args []string, on func(tr10Event)) (Program, error) {
 	cmd := exec.CommandContext(ctx, *tr10BridgePath, append(append([]string{"receive"}, args...), "--", *ffprobePath,
 		"-v", "error", "-of", "json=compact=1", "-show_streams", tr10Input)...)
 	cmd.WaitDelay = 3 * time.Second
 	tail := &tailWriter{}
 	cmd.Stderr = tail
-	out, _ := cmd.Output()
-	var lines []string // without those of the helper
-	for _, l := range strings.Split(string(out), "\n") {
-		if !strings.HasPrefix(l, `{"event"`) {
-			lines = append(lines, l)
-		}
-	}
+	out := helperOutput{on: on}
+	cmd.Stdout = &out
+	cmd.Run()
 	var res struct {
 		Streams []probeStream `json:"streams"`
 	}
-	json.Unmarshal([]byte(strings.Join(lines, "\n")), &res)
+	json.Unmarshal(out.rest(), &res)
 	p, ok := describe(res.Streams)
 	if !ok || p.Width == 0 {
 		msg := strings.TrimPrefix(tail.last(), "tr10-bridge: ")

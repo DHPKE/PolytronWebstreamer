@@ -8,6 +8,7 @@ package main
 // port's clock. Without a clock on the network the streams follow this machine.
 
 import (
+	"cmp"
 	"context"
 	"log"
 	"os"
@@ -40,6 +41,9 @@ type ptpFollower struct {
 	mu      sync.Mutex
 	state   ptpState
 	problem string
+	heard   ptpState // the last answer; the state changes only when it lasts
+	port    string
+	used    bool // there was a clock with the present settings
 }
 
 var ptp ptpFollower
@@ -48,6 +52,20 @@ func (f *ptpFollower) now() ptpState {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.state
+}
+
+// sync says for the NMOS monitors whether the clock is there now, and which it
+// is. Without one from the start this server's own clock is meant.
+func (f *ptpFollower) sync() (verdict, *string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	switch {
+	case !f.used:
+		return verdict{}, ptr("internal")
+	case f.heard.GM == "":
+		return verdict{healthBad, "the PTP clock is gone"}, nil
+	}
+	return verdict{level: healthGood}, ptr(strings.ToLower(strings.ReplaceAll(f.heard.GM, "-", ":")) + " on " + f.port)
 }
 
 // view says how it is going, for the settings page.
@@ -88,7 +106,7 @@ func ptpDevice(port string) string {
 // a clock that is gone counts for half a minute more: every change starts the
 // streams anew, and the port's clock runs on well without its master.
 func (f *ptpFollower) run(ctx context.Context, m *Manager, dataDir string) {
-	request, asked := filepath.Join(dataDir, "ptp-port"), "?"
+	request, asked, followed := filepath.Join(dataDir, "ptp-port"), "?", ""
 	var last ptpState
 	same := 0
 	for {
@@ -128,7 +146,15 @@ func (f *ptpFollower) run(ctx context.Context, m *Manager, dataDir string) {
 			}
 		}
 		f.mu.Lock()
-		f.problem = problem
+		f.problem, f.heard = problem, now
+		if want != "" && want != followed {
+			f.used, followed = false, want // another port or domain, where there may never have been a clock
+		}
+		if f.port = cmp.Or(name, f.port); now.GM != "" {
+			f.used = true
+		} else if name != "" && device == "" || !cfg.TR10.Enabled {
+			f.used = false // a port without a clock
+		}
 		changed := now != f.state && (now.GM != "" && same >= 2 || same >= patience || ended)
 		if changed {
 			f.state = now

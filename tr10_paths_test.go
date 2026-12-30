@@ -224,7 +224,7 @@ func testTwoPaths(t *testing.T) (*NMOS, *Manager) {
 	}
 	cfg := n.cfg
 	cfg.IP2, cfg.MAC2, cfg.PortName2 = "198.51.100.1", "00-11-22-33-44-66", "eth1"
-	return newNMOS(cfg, n.backend), m
+	return newNMOS(cfg, n.backend, nil), m
 }
 
 func TestTwoPathsNMOS(t *testing.T) {

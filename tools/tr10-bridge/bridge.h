@@ -104,6 +104,7 @@ typedef struct {
     atomic_llong pairs, apart; // packets that came over both, and the time between the two, added up
     atomic_llong late;         // of the pairs: the second copy came too late to help
     atomic_llong foreign;      // of another sender
+    atomic_llong missed;       // packets that came when they had been given up, never set back
 } merge_stats_t;
 merge_t *merge_open(int slots, const int pt[2], merge_out_t out); // slots: a power of 2, at most 16384
 void merge_close(merge_t *m);

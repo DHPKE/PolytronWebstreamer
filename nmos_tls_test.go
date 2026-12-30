@@ -214,7 +214,7 @@ func secureNode(t *testing.T, change func(*NMOSConfig)) (*NMOS, *testCA, *http.C
 	if change != nil {
 		change(&cfg)
 	}
-	n = newNMOS(cfg, n.backend)
+	n = newNMOS(cfg, n.backend, nil)
 	n.secure(certs, loadLogin(t.TempDir()))
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)

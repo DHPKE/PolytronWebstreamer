@@ -561,18 +561,36 @@ func (t *token) allows(method string, p []string) bool {
 	})
 }
 
-// permit decides about a request. Path is the cleaned one, in parts.
-func (n *NMOS) permit(r *http.Request, p []string) error {
+// control gives the paths of the device model a token is good for (BCP-003-02, IS-12).
+func (t *token) control() (*ncRights, error) {
+	r := &ncRights{until: time.Unix(int64(min(t.expires, 1<<40)), 0)}
+	raw, there := t.claims["x-nmos-control"]
+	rights, err := jsonObject(raw)
+	if there && err == nil {
+		if r.read, _, err = claim[[]string](rights, "read"); err == nil {
+			r.write, _, err = claim[[]string](rights, "write")
+		}
+	}
+	if !there || err != nil || len(r.read)+len(r.write) == 0 {
+		return nil, noAccess{http.StatusForbidden, "insufficient_scope", "the token does not allow this"}
+	}
+	return r, nil
+}
+
+// permit decides about a request. Path is the cleaned one, in parts. The
+// control protocol gets the rights of the token, for every command.
+func (n *NMOS) permit(r *http.Request, p []string) (rights *ncRights, err error) {
 	reads := r.Method == http.MethodGet || r.Method == http.MethodHead
 	if reads && (p[0] == "" || p[0] == "x-nmos" && len(p) == 1) {
-		return nil // says only which interfaces there are
+		return nil, nil // says only which interfaces there are
 	}
 	var t token
-	var err error
 	head := r.Header.Values("Authorization")
 	kind, value := "", ""
 	if len(head) == 1 {
 		kind, value, _ = strings.Cut(head[0], " ")
+	} else if q := r.URL.Query()["access_token"]; len(head) == 0 && len(q) == 1 && isControl(p) {
+		kind, value = "Bearer", q[0] // a browser cannot send the header with a WebSocket (IS-10)
 	}
 	switch {
 	case n.auth == nil:
@@ -582,7 +600,9 @@ func (n *NMOS) permit(r *http.Request, p []string) error {
 	case !strings.EqualFold(kind, "Bearer"):
 		err = noAccess{http.StatusUnauthorized, "", "sign in first: this needs an access token"}
 	default:
-		if t, err = n.auth.verify(strings.TrimSpace(value)); err == nil && !t.allows(r.Method, p) {
+		if t, err = n.auth.verify(strings.TrimSpace(value)); err == nil && isControl(p) {
+			rights, err = t.control()
+		} else if err == nil && !t.allows(r.Method, p) {
 			err = noAccess{http.StatusForbidden, "insufficient_scope", "the token does not allow this"}
 		}
 	}
@@ -602,7 +622,7 @@ func (n *NMOS) permit(r *http.Request, p []string) error {
 		who += ", until " + time.Unix(int64(min(t.expires, 1<<40)), 0).UTC().Format(time.RFC3339)
 	}
 	log.Printf("NMOS access: %.20q %.300q by %s: %s%s", r.Method, r.URL.Path, r.RemoteAddr, what, who)
-	return err
+	return rights, err
 }
 
 // deny answers a refused request (RFC 6750 section 3).

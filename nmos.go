@@ -44,6 +44,7 @@ type NMOSSender struct {
 // NMOSReceiver is an input that waits for a stream or receives one.
 type NMOSReceiver struct {
 	ID     string
+	Key    string // like that of a sender
 	Label  string
 	Kind   string // video or audio
 	Role   string
@@ -81,6 +82,8 @@ type NMOSBackend interface {
 	Adapt(id, kind, format string) error
 	Formats(id string) []StreamInfo // what Adapt could give, the present one first
 	Adapted(id string) bool
+	// Health tells how a stream is doing; only Flow, Essence and Total.
+	Health(key string, sender bool, now time.Time) NMOSHealth
 }
 
 // NMOSPlace is where a path of a stream goes. An empty group asks for an automatic one.
@@ -96,7 +99,6 @@ type NMOSConfig struct {
 	Registry          string // host:port, empty: look for one
 	Browse            string // "", dns or mdns
 	MAC, PortName     string
-	Clock             ptpState
 	// The second network port, for redundant streams. NMOS itself stays on the first.
 	IP2, MAC2, PortName2 string
 	// For HTTPS, see nmos_tls.go. Trust changes with the root certificate.
@@ -146,6 +148,7 @@ type endpoint struct {
 	timer          *time.Timer
 	seen           string // the backend's settings the active ones came from
 	touched        bool   // an activation needs a new version, also when nothing changed
+	again          bool   // it was activated or connected anew, for its monitor
 
 	constraints []obj // IS-11, of senders
 }
@@ -185,10 +188,15 @@ type NMOS struct {
 	order     []string // of resources, parents first
 	last      time.Time
 	caps      map[string][2]string // of the senders: content and version
+	clock     ptpState
+	links     [2]bool // a cable is in the network ports
+	linksAt   time.Time
 
 	reg  registration
 	dns  *mdns
 	look *lookout
+
+	control *control // outlives the node
 
 	web   *http.Client
 	certs *Certs // only with HTTPS
@@ -198,8 +206,15 @@ type NMOS struct {
 	ticket *nmosTicket
 }
 
-func newNMOS(cfg NMOSConfig, b NMOSBackend) *NMOS {
-	n := &NMOS{cfg: cfg, backend: b, web: &nmosClient, changed: make(chan struct{}, 1),
+// newNMOS makes a node. Without a control it gets one that keeps nothing.
+func newNMOS(cfg NMOSConfig, b NMOSBackend, c *control) *NMOS {
+	if c == nil {
+		c = newControl("")
+	}
+	c.mu.Lock()
+	c.serial = cfg.NodeID
+	c.mu.Unlock()
+	n := &NMOS{cfg: cfg, backend: b, control: c, web: &nmosClient, changed: make(chan struct{}, 1),
 		ends: map[string]*endpoint{}, resources: map[string]*resource{}, caps: map[string][2]string{}}
 	n.refresh()
 	return n
@@ -245,6 +260,7 @@ func (n *NMOS) refresh() {
 	n.mu.Lock() // also while asking: an older state must not come after a newer one
 	defer n.mu.Unlock()
 	senders, receivers := n.backend.Senders(), n.backend.Receivers()
+	n.clock = ptp.now()
 	n.senders, n.receivers = map[string]NMOSSender{}, map[string]NMOSReceiver{}
 	have := map[string]bool{}
 	for _, s := range senders {
@@ -263,8 +279,73 @@ func (n *NMOS) refresh() {
 			delete(n.ends, id)
 		}
 	}
+	n.monitor()
 	n.publish()
 	n.reg.wake()
+}
+
+// monitor tells the monitors which streams there are and which are switched on.
+func (n *NMOS) monitor() {
+	var list []ncStream
+	for _, id := range slices.Sorted(maps.Keys(n.ends)) {
+		e := n.ends[id]
+		s := ncStream{id: id, sender: e.kind == "sender", active: e.active.Enable, again: e.again}
+		if s.label = n.receivers[id].Label + " " + n.receivers[id].Role; s.sender {
+			s.label = n.senders[id].Label + " " + n.senders[id].Role
+		}
+		e.again = false
+		list = append(list, s)
+	}
+	n.control.follow(list, time.Now())
+}
+
+// watch looks at the streams, the cables and the clock for the monitors.
+func (n *NMOS) watch(now time.Time) {
+	n.mu.Lock() // the streams must not be switched meanwhile
+	defer n.mu.Unlock()
+	ips, names := n.cfg.ips(), []string{n.cfg.PortName, n.cfg.PortName2}
+	if now.Sub(n.linksAt) >= time.Second {
+		n.linksAt = now
+		for i, ip := range ips {
+			n.links[i] = portLinked(ip)
+		}
+	}
+	link := verdict{level: healthGood}
+	var down []string
+	for i := range ips {
+		if !n.links[i] {
+			down = append(down, names[i])
+		}
+	}
+	switch {
+	case len(down) == len(ips):
+		link = verdict{healthBad, strings.Join(down, ", ") + map[bool]string{true: " is down", false: " are down"}[len(down) == 1]}
+	case down != nil:
+		link = verdict{healthPartly, down[0] + " is down"}
+	}
+	clock, source := ptp.sync()
+	n.control.look(now, func(id string) NMOSHealth {
+		s, sends := n.senders[id]
+		r := n.receivers[id]
+		h := n.backend.Health(map[bool]string{true: s.Key, false: r.Key}[sends], sends, now)
+		if e := n.ends[id]; e != nil && e.active.Enable {
+			fault := ""
+			switch {
+			case !e.active.flows():
+				fault = "every network path is switched off"
+			case sends && !s.Input:
+				fault = "the channel has no signal"
+			case !sends && r.Info == nil:
+				fault = "there is no description (SDP) of the stream"
+			}
+			if fault != "" {
+				h.Flow = verdict{healthBad, fault}
+				h.Essence = h.Flow
+			}
+		}
+		h.Link, h.Sync, h.Source = link, clock, source
+		return h
+	})
 }
 
 func (n *NMOS) followSender(s NMOSSender) {
@@ -341,6 +422,7 @@ func (n *NMOS) follow(id, kind string, on bool, params []obj, sdp *string, peer 
 			}
 		}
 	}
+	e.again = e.seen != "" && on
 	changed := e.active.Params != nil && takeAllPrivacy(e.active.Params, c.Params)
 	e.seen, e.active = string(text), c
 	if changed && e.staged.Params != nil && (kind == "sender" || e.timer == nil) { // a planned activation brings its own
@@ -428,7 +510,7 @@ func (n *NMOS) publish() {
 	add("node", obj{"id": c.NodeID, "label": c.Label, "description": "Polytron Webstreamer", "tags": tags(nil),
 		"href": n.base() + "/", "hostname": hostLabel(c.Label), "caps": obj{}, "services": []obj{},
 		"api":        obj{"versions": []string{"v1.3"}, "endpoints": []obj{{"host": n.host(), "port": c.Port, "protocol": n.proto(), "authorization": n.asks()}}},
-		"clocks":     []obj{nmosClock(c.Clock)},
+		"clocks":     []obj{nmosClock(n.clock)},
 		"interfaces": interfaces})
 
 	var ids [2][]string
@@ -447,7 +529,8 @@ func (n *NMOS) publish() {
 	add("device", obj{"id": device, "label": c.Label, "description": "Polytron Webstreamer", "type": "urn:x-nmos:device:generic", "node_id": c.NodeID,
 		"tags": tags(obj{"urn:x-nmos:tag:asset:function/v1.0": []string{"Gateway"}}), "senders": ids[0], "receivers": ids[1],
 		"controls": []obj{{"type": "urn:x-nmos:control:sr-ctrl/v1.1", "href": n.base() + nmosConnect + "/", "authorization": n.asks()},
-			{"type": "urn:x-nmos:control:stream-compat/v1.0", "href": n.base() + nmosCompat + "/", "authorization": n.asks()}}})
+			{"type": "urn:x-nmos:control:stream-compat/v1.0", "href": n.base() + nmosCompat + "/", "authorization": n.asks()},
+			{"type": "urn:x-nmos:control:ncp/v1.0", "href": "ws" + strings.TrimPrefix(n.base(), "http") + nmosControl, "authorization": n.asks()}}})
 
 	group := func(label, role string) obj {
 		return obj{"urn:x-nmos:tag:grouphint/v1.0": []string{strings.ReplaceAll(label, ":", " ") + ":" + role}}
@@ -855,8 +938,21 @@ func (n *NMOS) Run(ctx context.Context) error {
 	if n.auth != nil {
 		go n.auth.run(ctx)
 	}
+	srv.BaseContext = func(net.Listener) context.Context { return ctx } // ends the WebSockets, which the server does not know
 	done := make(chan struct{})
 	go func() { n.discover(ctx); close(done) }()
+	go func() {
+		tick := time.NewTicker(250 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				n.watch(time.Now())
+			}
+		}
+	}()
 	go func() {
 		for {
 			select {

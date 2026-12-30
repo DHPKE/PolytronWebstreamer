@@ -486,7 +486,15 @@ func (m *Manager) ingestSpec(key string, cfg Config, c Channel, r *running) proc
 				if name := m.jxsSender(cfg); name != "" && c.TR10In.Video.jxs() {
 					err = errJXSSent(name)
 				} else {
-					p, receive, err = tr10Receive(ctx, cfg, c)
+					m.watchInput(cfg, c)
+					p, receive, err = tr10Receive(ctx, cfg, c, func(e tr10Event) {
+						if e.Event == "received_health" {
+							m.tr10.health.report(inputPlace(c.ID, e.Kind), e, time.Now())
+						}
+					})
+				}
+				if err != nil {
+					m.tr10.health.ended(inputPlace(c.ID, ""), err.Error(), time.Now())
 				}
 				list = []Program{p}
 			} else {
@@ -538,6 +546,7 @@ func (m *Manager) ingestSpec(key string, cfg Config, c Channel, r *running) proc
 			}
 			args := m.ingestArgs(cfg, c, src, p, convert)
 			if receive != nil {
+				m.watchInput(cfg, c)
 				receive = append(append([]string{"receive"}, receive...), "--", *ffmpegPath)
 				return *tr10BridgePath, append(receive, args...), nil
 			}
@@ -554,7 +563,9 @@ func (m *Manager) ingestSpec(key string, cfg Config, c Channel, r *running) proc
 				if json.Unmarshal([]byte(line), &e) != nil {
 					return
 				}
-				if e.Event == "received_paths" {
+				if e.Event == "received_health" {
+					m.tr10.health.report(inputPlace(c.ID, e.Kind), e, time.Now())
+				} else if e.Event == "received_paths" {
 					r.received.note(c.ID+" TR-10 input", e, [2]bool{true, true})
 				} else if e.Repaired > repaired { // the picture does not show it, so say that the network loses packets
 					calmLog.print(c.ID+" TR-10 input", fmt.Sprintf("the network loses packets, the error correction repaired %d so far", e.Repaired))
@@ -568,6 +579,7 @@ func (m *Manager) ingestSpec(key string, cfg Config, c Channel, r *running) proc
 			r.mu.Unlock()
 			r.received.clear()
 			m.tr10Lost(c.ID)
+			m.tr10.health.ended(inputPlace(c.ID, ""), detail, time.Now())
 			r.gpu.setCPU(false) // the next run may wait for its input for days
 			if !began.IsZero() {
 				r.gpu.result(time.Since(began), detail, c.ID+" input")

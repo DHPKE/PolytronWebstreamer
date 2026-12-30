@@ -147,7 +147,10 @@ void merge_in(merge_t *m, int path, const uint8_t *b, int len, int64_t now) {
     int d = (int16_t)(seq - m->next);
     if (d < 0 && d > -m->slots) {
         if (compare(m, path, seq, now)) m->strange = 0;
-        else m->strange++;
+        else {
+            m->strange++;
+            atomic_fetch_add(&m->stats.missed, 1);
+        }
     }
     // Whatever it was before, these are no copies: after a second, or when many come and nothing else does.
     bool gone = d < 0 && (now - m->accepted >= SEC || (silent && m->strange >= 20));
