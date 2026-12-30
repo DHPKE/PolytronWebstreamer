@@ -1,8 +1,11 @@
 // Plays a channel with WebRTC (least delay) and falls back to HLS.
 // servers lists where the channel can be played, best first; "" is this
 // server. When one fails the player moves on to the next.
+// locked is called, after the player stopped, when the channel needs a login now.
 // Returns a function that stops playback.
-export function play(box, id, formats, servers = [""]) {
+import {askChannel} from "/login.js";
+
+export function play(box, id, formats, servers = [""], locked = () => {}) {
   const video = document.createElement("video");
   Object.assign(video, {autoplay: true, muted: true, playsInline: true, controls: true});
   const note = document.createElement("p");
@@ -16,6 +19,7 @@ export function play(box, id, formats, servers = [""]) {
   };
   setServers(servers);
   const base = () => servers[server];
+  const key = mark => formats.key ? mark + "key=" + formats.key : ""; // of the viewer, for a channel with login
   const say = text => { note.textContent = text; note.hidden = !text; };
   let playing = false, seen = 0, still = 0;
   video.addEventListener("playing", () => { playing = true; still = rounds = 0; say(""); });
@@ -41,7 +45,12 @@ export function play(box, id, formats, servers = [""]) {
   // may have changed, since this page was opened.
   async function refresh() {
     try {
-      const res = await fetch("/api/watch/" + encodeURIComponent(id), {signal: AbortSignal.timeout?.(10000)});
+      const res = await askChannel(id);
+      if (stopped) return;
+      if (res.status === 401) {
+        halt();
+        return locked();
+      }
       if (!res.ok) return;
       formats = await res.json();
       setServers(formats.servers);
@@ -111,7 +120,7 @@ export function play(box, id, formats, servers = [""]) {
     });
     let res;
     try {
-      res = await fetch(`${base()}/rtc/${id}/whep`, {method: "POST", headers: {"Content-Type": "application/sdp"},
+      res = await fetch(`${base()}/rtc/${id}/whep${key("?")}`, {method: "POST", headers: {"Content-Type": "application/sdp"},
         body: pc.localDescription.sdp, signal: AbortSignal.timeout?.(6000)});
     } catch (e) {
       unreachable = true; // the server is down, HLS from there would fail too
@@ -136,7 +145,7 @@ export function play(box, id, formats, servers = [""]) {
 
   function hls() {
     // "direct" keeps the master from sending this request on to an edge: the player chose already.
-    const src = `${base()}/live/${id}/index.m3u8?direct`;
+    const src = `${base()}/live/${id}/index.m3u8?direct${key("&")}`;
     video.srcObject = null;
     still = 0;
     if (window.Hls && Hls.isSupported()) {
@@ -153,12 +162,14 @@ export function play(box, id, formats, servers = [""]) {
     video.play().catch(() => {});
   }
 
-  start();
-  return () => {
+  function halt() {
     stopped = true;
     clearTimeout(retry);
     clearInterval(watch);
     cleanup();
     box.replaceChildren();
-  };
+  }
+
+  start();
+  return halt;
 }

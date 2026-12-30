@@ -3,6 +3,7 @@
 // changes the editor sends.
 import {play} from "/player.js";
 import {decorate} from "/frame.js";
+import {askChannel, showLogin, signOut} from "/login.js";
 
 const $ = s => document.querySelector(s);
 const el = (tag, props = {}, ...kids) => {
@@ -61,6 +62,7 @@ function render() {
   $("#intro").hidden = !v.intro;
   $("#footer").textContent = v.footer;
   $("#footer").hidden = !v.footer;
+  $("#sign-out").hidden = !v.signedIn;
 
   const ids = v.channels.map(c => c.id);
   if (!ids.includes(current)) {
@@ -114,7 +116,7 @@ function card(c) {
   const img = el("img", {alt: "", loading: "lazy", src: `/api/site/preview/${encodeURIComponent(c.id)}?t=${stamp}`});
   img.onerror = () => { img.hidden = true; };
   const b = el("button", {type: "button", className: "card", onclick: () => select(c.id)},
-    el("span", {className: "thumb"}, img, el("span", {className: c.live ? "tag live" : "tag", textContent: c.live ? "Live" : "Off air"})),
+    el("span", {className: "thumb"}, img, el("span", {className: c.live ? "tag live" : "tag", textContent: !c.live ? "Off air" : c.login ? "Live, with login" : "Live"})),
     el("span", {className: "meta"}, el("b", {textContent: c.name}), c.description ? el("small", {textContent: c.description}) : null));
   if (c.id === current) b.setAttribute("aria-current", "true");
   return b;
@@ -135,21 +137,24 @@ async function start(id, bug) {
     halt();
     playing = id;
     const mine = turn;
-    let info;
+    let info, login;
     try {
-      const res = await fetch("/api/watch/" + encodeURIComponent(id), {signal: AbortSignal.timeout?.(10000)});
+      const res = await askChannel(id);
+      login = res.status === 401;
       if (res.ok) info = await res.json();
     } catch {}
     if (mine !== turn) return;
+    if (login) return showLogin(screen, reload);
     if (!info) {
       screen.replaceChildren(el("p", {textContent: "Waiting for the stream…"}));
       playing = null;
       setTimeout(() => { if (mine === turn) render(); }, 5000);
       return;
     }
-    stop = play(screen, id, info, info.servers);
+    stop = play(screen, id, info, info.servers, reload);
     bugKey = "";
   }
+  if (!screen.querySelector("video")) return; // the sign-in is shown
   const key = JSON.stringify(bug ?? null);
   if (key !== bugKey) {
     decorate(screen, bug);
@@ -165,6 +170,14 @@ function halt() {
   bugKey = "";
   screen.replaceChildren();
 }
+
+// After signing in or out: other pictures, and the player starts again.
+function reload() {
+  halt();
+  stamp = Date.now();
+  load();
+}
+$("#sign-out").onclick = async () => { await signOut(); reload(); };
 
 viewer.querySelector(".close").onclick = () => viewer.close();
 viewer.addEventListener("close", () => { halt(); history.replaceState(null, "", location.pathname); });

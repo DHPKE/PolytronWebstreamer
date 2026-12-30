@@ -3,6 +3,15 @@
 .screen video { display: block; width: 100%; height: 100%; object-fit: contain; }
 .screen > p { position: absolute; inset: 0; display: grid; place-items: center; margin: 0; padding: 16px; text-align: center; pointer-events: none; color: #a9b2ba; }
 .screen:fullscreen { width: 100vw; height: 100vh; }
+.login { position: absolute; inset: 0; display: grid; align-content: center; justify-content: center; gap: 10px; margin: 0; padding: 16px; overflow: auto; }
+.login h2 { margin: 0; font-size: 18px; }
+.login label { display: grid; gap: 4px; font-size: 13px; }
+.login input { width: min(260px, 70vw); padding: 8px 10px; border: 1px solid #454c53; border-radius: 8px; background: #14181c; color: #fff; font: inherit; font-size: 16px; }
+.login button { min-height: 38px; padding: 0 14px; border: 0; border-radius: 8px; background: #fff; color: #111; font: inherit; font-weight: 600; cursor: pointer; }
+.login button:disabled { opacity: .5; }
+.screen .login p { position: static; display: block; max-width: 260px; margin: 0; padding: 0; text-align: left; font-size: 13px; color: #ff8a80; }
+.screen .login p:empty { display: none; }
+@media (max-width: 560px) { .screen:has(.login) { aspect-ratio: auto; min-height: 270px; } }
 .bug { position: absolute; height: auto; max-height: 30%; object-fit: contain; pointer-events: none; -webkit-user-select: none; user-select: none; }
 .bug.top-left { top: 4%; left: 3%; } .bug.top-right { top: 4%; right: 3%; }
 .bug.bottom-left { bottom: 13%; left: 3%; } .bug.bottom-right { bottom: 13%; right: 3%; }

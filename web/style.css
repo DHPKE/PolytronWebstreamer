@@ -166,6 +166,10 @@ textarea.mono { font-family: var(--mono); font-size: 12px; }
 .relay { display: grid; grid-template-columns: auto 1fr auto; gap: 12px; align-items: center; padding: 12px 16px; }
 .relay .badge { position: static; background: var(--chip); }
 #edge-list { display: grid; gap: 12px; max-height: 60dvh; overflow: auto; }
+#viewer-list { display: grid; gap: 8px; max-height: 50dvh; overflow: auto; }
+.viewer { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 10px 14px; background: var(--well); }
+.viewer b { flex: 1 1 120px; overflow-wrap: anywhere; } .viewer .error { flex-basis: 100%; }
+#add-viewer .row { align-items: end; flex-wrap: wrap; } #add-viewer .grow { flex: 1 1 160px; }
 .edge { display: grid; gap: 10px; padding: 14px; background: var(--well); }
 .edge h3 { padding-top: 0; border-top: 0; }
 .edge .row { justify-content: space-between; flex-wrap: wrap; }

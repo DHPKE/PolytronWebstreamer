@@ -172,6 +172,7 @@ func copyLog(r io.Reader) {
 			return
 		}
 		text := keyPathPattern.ReplaceAllString(engineTime.ReplaceAllString(string(line), ""), "in/***")
+		text = viewerKeyText.ReplaceAllString(text, "key=***")
 		for more && err == nil {
 			_, more, err = b.ReadLine() // the rest of a very long line
 		}
@@ -195,7 +196,7 @@ func (e *Engine) authorize(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-type authRequest struct{ User, Password, IP, Action, Path, Protocol string }
+type authRequest struct{ User, Password, IP, Action, Path, Protocol, Query string }
 
 func mayUse(cfg Config, q authRequest) bool {
 	// The internal password never leaves this machine.
@@ -211,9 +212,9 @@ func mayUse(cfg Config, q authRequest) bool {
 	}
 	if q.Protocol == "rtsp" || q.Protocol == "rtsps" {
 		// Edges fetch with their key; viewers of channels that offer RTSP need none.
-		return edgeMayRead(cfg, q.User, q.Password, q.Path) || allowed(cfg, q.Path, "rtsp")
+		return edgeMayRead(cfg, q.User, q.Password, q.Path) || mayWatch(cfg, q.Path, "rtsp", q.Query)
 	}
-	return allowed(cfg, q.Path, q.Protocol)
+	return mayWatch(cfg, q.Path, q.Protocol, q.Query)
 }
 
 // mayPublish lets an encoder send to a pushed channel: the stream key in
@@ -337,6 +338,8 @@ type viewer struct {
 	Path       string `json:"path"`
 	State      string `json:"state"`
 	RemoteAddr string `json:"remoteAddr"`
+	Query      string `json:"query"`
+	User       string `json:"user"`
 }
 
 var viewerLists = map[string]string{
@@ -424,30 +427,34 @@ func (e *Engine) readyPaths(ctx context.Context) (map[string]bool, error) {
 	}
 }
 
-// dropForbidden disconnects viewers whose format was just switched off, and
-// encoders whose stream key was renewed or whose channel was deleted.
+// dropForbidden disconnects viewers whose format was switched off or who need
+// a login now, and encoders whose stream key was renewed or whose channel was
+// deleted. The caretaker calls it again, for those that came in the meantime.
 func (e *Engine) dropForbidden(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second) // the manager waits for this
 	defer cancel()
 	cfg := e.store.get()
-	for protocol, base := range viewerLists {
-		list, err := e.sessions(ctx, protocol)
-		if err != nil {
-			continue
-		}
+	drop := func(protocol, base string) {
+		list, _ := e.list(ctx, base)
 		for _, v := range list {
-			switch {
-			case v.State == "publish":
-				if strings.HasPrefix(v.Path, "in/") && !mayPublish(cfg, v.Path) {
-					e.call(ctx, "POST", base+"/kick/"+v.ID, nil)
-				}
-			case v.State == "" || v.State == "read":
-				if !(protocol == "rtsp" && isLoopback(v.RemoteAddr)) && !allowed(cfg, v.Path, protocol) {
-					e.call(ctx, "POST", base+"/kick/"+v.ID, nil)
-				}
+			ok := true
+			switch v.State {
+			case "publish":
+				ok = !strings.HasPrefix(v.Path, "in/") || mayPublish(cfg, v.Path)
+			case "", "read":
+				edge, isEdge := strings.CutPrefix(v.User, "edge-") // kickFrom is for those
+				ok = isLoopback(v.RemoteAddr) && protocol == "rtsp" || isEdge && findEdge(cfg, edge) != nil && v.Query == "" ||
+					mayWatch(cfg, v.Path, protocol, v.Query)
+			}
+			if !ok {
+				e.call(ctx, "POST", base+"/kick/"+v.ID, nil)
 			}
 		}
 	}
+	for protocol, base := range viewerLists {
+		drop(protocol, base)
+	}
+	drop("rtsp", "/rtspssessions")
 }
 
 // countViewers returns viewers per channel and format.

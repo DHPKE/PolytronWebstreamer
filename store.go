@@ -51,6 +51,7 @@ type Channel struct {
 	URL     string  `json:"url"`
 	Program int     `json:"program"` // 0 = first program that has video
 	Enabled bool    `json:"enabled"`
+	Login   bool    `json:"login"`   // played only with the key of a viewer, see viewers.go
 	Convert string  `json:"convert"` // auto, always, never
 	Height  int     `json:"height"`  // maximum height, 0 = same as input
 	Outputs Outputs `json:"outputs"`
@@ -88,6 +89,7 @@ type Config struct {
 	TR10         TR10Config `json:"tr10"`
 	Channels     []Channel  `json:"channels"` // on an edge: a copy of the master's channels
 	Site         Site       `json:"site"`     // the public website (master only)
+	Viewers      []Viewer   `json:"viewers,omitempty"`
 
 	Edges  []Edge      `json:"edges,omitempty"`  // master: edges it accepted
 	EdgeID string      `json:"edgeID,omitempty"` // edge: its name for the master
@@ -219,6 +221,7 @@ func (s *Store) copyLocked() Config {
 		c.Channels[i] = ch.clone()
 	}
 	c.Edges = append([]Edge(nil), s.cfg.Edges...)
+	c.Viewers = append([]Viewer(nil), s.cfg.Viewers...)
 	c.Site.Channels = append([]SiteChannel(nil), s.cfg.Site.Channels...)
 	if s.cfg.Master != nil {
 		m := *s.cfg.Master

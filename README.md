@@ -90,6 +90,17 @@ Under **Edges** on the master you can change the address viewers use to reach an
 
 Edges and master talk over HTTPS and RTSPS with their own certificates, so the connection is encrypted even across the internet. Do the pairing (Connect and Accept) on a trusted network: the four-digit code catches a mix-up, but not someone who intercepts the connection at that moment. Open the ports below on the master for edges that are not on the local network, and connect them with the typed address.
 
+### Channels with login
+
+Everyone who knows the address of a channel can watch it, unless you switch on **Edit → Only with login**. Then only the people under **Viewers** can: each has a name and a password.
+
+- **In the browser** (website and player page) they sign in once; the browser remembers it.
+- **VLC, TVs and screens** get an address of their own: **Addresses** on the channel, then choose the viewer. It contains that viewer's key, so whoever has it can watch. **New addresses** makes new ones, **New password** too; both disconnect whoever used the old ones, and removing a viewer does the same.
+- A viewer may watch all channels with login.
+- **Edges** check logins themselves. An edge with an older version, or one connected without HTTPS, does not get these channels; the list of edges says so.
+- NDI, OMT, multicast, AES67 and TR-10 have no logins: if such an output is on, everybody on that network can receive the channel. HLS, WebRTC, RTMP, SRT and RTSP check the login but do not encrypt the picture. Over the internet use the HTTPS address, which covers the website, the player page and HLS.
+- If you go back to a version from before December 30, 2026, these channels are open again: the older version does not know the switch.
+
 ### Viewers on the internet
 
 - Enter the server's public name or IP address under **Settings → Public address**. WebRTC needs it when the server is behind a router. For an edge, its address for viewers is used.

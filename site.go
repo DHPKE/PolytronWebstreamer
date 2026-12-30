@@ -213,7 +213,9 @@ func (s *Server) siteInfo(w http.ResponseWriter, r *http.Request) {
 		Show        bool   `json:"show"`     // chosen for the website
 		Playable    bool   `json:"playable"` // on, with HLS or WebRTC
 		Live        bool   `json:"live"`
+		Login       bool   `json:"login"` // this visitor must sign in first
 	}
+	key := s.viewerKey(cfg, r)
 	list := []channel{}
 	for _, sc := range st.Channels {
 		i := slices.IndexFunc(cfg.Channels, func(c Channel) bool { return c.ID == sc.ID })
@@ -223,11 +225,11 @@ func (s *Server) siteInfo(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		list = append(list, channel{ID: c.ID, Name: c.Name, Description: sc.Description, Show: sc.Show, Playable: playable,
-			Live: playable && status[c.ID].State == "live"})
+			Live: playable && status[c.ID].State == "live", Login: c.Login && key == ""})
 	}
 	reply(w, map[string]any{
 		"title": st.Title, "intro": st.Intro, "footer": st.Footer, "layout": st.Layout, "theme": st.Theme,
-		"accent": st.Accent, "logo": imageURL(st.Logo), "bug": bugView(st), "channels": list,
+		"accent": st.Accent, "logo": imageURL(st.Logo), "bug": bugView(st), "channels": list, "signedIn": key != "" && !all,
 	})
 }
 
@@ -251,6 +253,10 @@ func (s *Server) sitePreview(w http.ResponseWriter, r *http.Request) {
 	i := slices.IndexFunc(st.Channels, func(sc SiteChannel) bool { return sc.ID == id })
 	if !s.siteVisible(cfg, r) || i < 0 || !(st.Channels[i].Show || s.signedIn(r)) {
 		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	if cfg.needsLogin(id) && s.viewerKey(cfg, r) == "" {
+		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
 	b, err := os.ReadFile(s.manager.previewFile(id))

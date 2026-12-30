@@ -65,6 +65,7 @@ func (c *Caretaker) run(ctx context.Context) {
 		case <-time.After(careEvery):
 		}
 		c.checkEngine(ctx)
+		c.engine.dropForbidden(ctx)
 		c.checkMemory()
 		c.followPorts()
 		if err := c.engine.setPublicHost(ctx); err != nil && ctx.Err() == nil {

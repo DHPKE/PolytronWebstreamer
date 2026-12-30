@@ -116,7 +116,8 @@ type edgeInfo struct {
 	ipSince  time.Time
 	viewers  map[string]map[string]int
 	total    int
-	assigned int // viewers sent there since its last report
+	assigned int  // viewers sent there since its last report
+	logins   bool // gets the channels with login
 }
 
 type linkState struct {
@@ -396,7 +397,7 @@ func (c *Cluster) request(id string) *joinRequest {
 }
 
 // heard records a report from an edge.
-func (c *Cluster) heard(id, ip string, viewers map[string]map[string]int) {
+func (c *Cluster) heard(id, ip string, viewers map[string]map[string]int, logins bool) {
 	total := 0
 	for _, m := range viewers {
 		for _, n := range m {
@@ -410,7 +411,7 @@ func (c *Cluster) heard(id, ip string, viewers map[string]map[string]int) {
 	if i := c.edges[id]; i != nil && i.ip == ip {
 		since = i.ipSince
 	}
-	c.edges[id] = &edgeInfo{seen: now, ip: ip, ipSince: since, viewers: viewers, total: total}
+	c.edges[id] = &edgeInfo{seen: now, ip: ip, ipSince: since, viewers: viewers, total: total, logins: logins}
 }
 
 // newAddress is where viewers reach an edge that reports from ip since the
@@ -495,7 +496,8 @@ func (i *edgeInfo) online() bool { return i != nil && time.Since(i.seen) < edgeT
 
 // pick returns the viewer addresses of online edges, least busy first, and
 // counts a new viewer for the first one so a crowd does not land on one edge.
-func (c *Cluster) pick(cfg Config, except string) []string {
+// With login it leaves out edges that do not get such channels.
+func (c *Cluster) pick(cfg Config, except string, login bool) []string {
 	type cand struct {
 		url  string
 		load int
@@ -505,7 +507,7 @@ func (c *Cluster) pick(cfg Config, except string) []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, e := range cfg.Edges {
-		if i := c.edges[e.ID]; e.ID != except && e.URL != "" && i.online() {
+		if i := c.edges[e.ID]; e.ID != except && e.URL != "" && i.online() && (i.logins || !login) {
 			list = append(list, cand{e.URL, i.total + i.assigned, e.ID})
 		}
 	}
@@ -596,6 +598,7 @@ type edgeView struct {
 	IP      string `json:"ip"`
 	Online  bool   `json:"online"`
 	Viewers int    `json:"viewers"`
+	Logins  bool   `json:"logins"` // gets the channels with login
 }
 
 type requestView struct {
@@ -612,7 +615,7 @@ func (c *Cluster) masterView(cfg Config) ([]edgeView, []requestView) {
 	for _, e := range cfg.Edges {
 		v := edgeView{ID: e.ID, Name: e.Name, URL: e.URL}
 		if i := c.edges[e.ID]; i != nil {
-			v.IP, v.Online = i.ip, i.online()
+			v.IP, v.Online, v.Logins = i.ip, i.online(), i.logins
 			if v.Online {
 				v.Viewers = i.total
 			}
@@ -697,6 +700,7 @@ type channelInfo struct {
 	ID      string  `json:"id"`
 	Name    string  `json:"name"`
 	Enabled bool    `json:"enabled"`
+	Login   bool    `json:"login"`
 	Outputs Outputs `json:"outputs"`
 }
 
@@ -706,25 +710,33 @@ func (s *Server) edgeSync(w http.ResponseWriter, r *http.Request) {
 	var q struct {
 		Viewers   map[string]map[string]int
 		Addresses []string
+		Logins    bool // it checks viewers; an older version would let everybody in
 	}
 	if !read(w, r, &q) {
 		return
 	}
+	q.Logins = q.Logins && r.TLS != nil // keys are never sent in clear
 	id, key := edgeAuth(r)
 	cfg := s.store.get()
 	if e := findEdge(cfg, id); cfg.Role == "master" && e != nil && sameKey(key, e.Key) {
-		s.cluster.heard(id, remoteIP(r), q.Viewers)
+		s.cluster.heard(id, remoteIP(r), q.Viewers, q.Logins)
 		s.cluster.followEdge(*e, remoteIP(r), q.Addresses)
 		channels := []channelInfo{}
 		for _, c := range cfg.Channels {
-			channels = append(channels, channelInfo{c.ID, c.Name, c.Enabled, c.Outputs})
+			if q.Logins || !c.Login {
+				channels = append(channels, channelInfo{c.ID, c.Name, c.Enabled, c.Login, c.Outputs})
+			}
 		}
 		host := ""
 		if u, err := url.Parse(e.URL); err == nil {
 			host = u.Hostname()
 		}
+		var logins []Viewer
+		if q.Logins {
+			logins = viewersForEdge(cfg)
+		}
 		reply(w, map[string]any{"name": hostName(), "rtspsPort": portRTSPS, "webPort": s.cluster.port,
-			"addresses": ownAddresses(), "publicHost": host, "channels": channels, "servers": s.cluster.pick(cfg, id)})
+			"addresses": ownAddresses(), "publicHost": host, "channels": channels, "logins": logins, "servers": s.cluster.pick(cfg, id, false)})
 		return
 	}
 	if p := s.cluster.request(id); p != nil && sameKey(key, p.Key) {
@@ -911,6 +923,7 @@ type fromMaster struct {
 	PublicHost string
 	Addresses  []string // the master's own
 	Channels   []channelInfo
+	Logins     []Viewer
 	Servers    []string
 }
 
@@ -918,7 +931,7 @@ func (c *Cluster) syncOnce(ctx context.Context, cfg Config) {
 	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 	code := pairCode(cfg.EdgeID, cfg.Master.Key, cfg.Master.Pin)
-	res, err := c.post(ctx, cfg, "/api/edge/sync", map[string]any{"viewers": c.engine.countViewers(ctx), "addresses": ownAddresses()})
+	res, err := c.post(ctx, cfg, "/api/edge/sync", map[string]any{"viewers": c.engine.countViewers(ctx), "addresses": ownAddresses(), "logins": true})
 	if err != nil {
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return // shutting down
@@ -1033,18 +1046,19 @@ var hostPattern = regexp.MustCompile(`^[A-Za-z0-9.-]{1,253}$`)
 // keep stores what the master sent and starts or stops relays when it changed.
 // Without an answer it stops all relays.
 func (c *Cluster) keep(q *fromMaster) {
-	channels := []Channel{}
+	channels, viewers := []Channel{}, []Viewer(nil)
 	cfg := c.store.get()
 	if cfg.Master == nil {
 		return
 	}
 	next := *cfg.Master
 	if q != nil {
+		viewers = goodViewers(q.Logins)
 		for _, ch := range q.Channels {
 			if _, err := cleanName(ch.Name); err != nil || !channelIDPattern.MatchString(ch.ID) {
 				continue
 			}
-			channels = append(channels, Channel{ID: ch.ID, Name: ch.Name, Enabled: ch.Enabled, Outputs: ch.Outputs,
+			channels = append(channels, Channel{ID: ch.ID, Name: ch.Name, Enabled: ch.Enabled, Login: ch.Login, Outputs: ch.Outputs,
 				Convert: "auto", Pushes: []Push{}})
 		}
 		if name, err := cleanName(q.Name); err == nil {
@@ -1065,10 +1079,10 @@ func (c *Cluster) keep(q *fromMaster) {
 		if cfg.Role != "edge" || cfg.Master == nil || cfg.Master.Key != next.Key {
 			return errors.New("no longer the same master")
 		}
-		if reflect.DeepEqual(cfg.Channels, channels) && *cfg.Master == next {
+		if reflect.DeepEqual(cfg.Channels, channels) && slices.Equal(cfg.Viewers, viewers) && *cfg.Master == next {
 			return errors.New("unchanged")
 		}
-		cfg.Channels, *cfg.Master = channels, next
+		cfg.Channels, cfg.Viewers, *cfg.Master = channels, viewers, next
 		changed = true
 		return nil
 	})
@@ -1210,7 +1224,7 @@ func (s *Server) becomeMaster(w http.ResponseWriter, r *http.Request) {
 		if c.Role != "edge" || c.Master != nil {
 			return errors.New("disconnect from the master first")
 		}
-		c.Role, c.Channels = "master", []Channel{}
+		c.Role, c.Channels, c.Viewers = "master", []Channel{}, nil
 		return nil
 	}))
 }

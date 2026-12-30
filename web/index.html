@@ -29,6 +29,7 @@
     <h1>Polytron Webstreamer</h1>
     <p id="summary"></p>
     <button id="open-site">Website</button>
+    <button id="open-viewers">Viewers</button>
     <button id="open-edges">Edges</button>
     <button id="open-settings">Settings</button>
     <button id="open-add" class="primary">Add channels</button>
@@ -256,6 +257,8 @@
     <h2>Channel settings</h2>
     <label>Name <input name="name" required maxlength="100" autocomplete="off"></label>
     <label class="switch"><input type="checkbox" name="enabled"> Channel is on</label>
+    <label class="switch"><input type="checkbox" name="login"> Only with login</label>
+    <p class="hint" id="login-hint" hidden></p>
     <h3>Input</h3>
     <div class="addr">
       <label>Type
@@ -364,6 +367,21 @@
   </form>
 </dialog>
 
+<dialog id="viewers">
+  <h2>Viewers</h2>
+  <p class="hint">They may watch the channels that are switched to <b>Only with login</b>, all of them. In the browser they sign in with name and password. VLC, TVs and screens get an address of their own from <b>Addresses</b> on the channel; whoever has it can watch.</p>
+  <div id="viewer-list"></div>
+  <form id="add-viewer">
+    <h3>Add a viewer</h3>
+    <div class="row">
+      <label class="grow">Name <input name="name" required maxlength="60" autocomplete="off"></label>
+      <label class="grow">Password <input name="password" required minlength="8" maxlength="200" autocomplete="off" spellcheck="false"></label>
+      <button>Add</button>
+    </div>
+    <p class="error" role="alert"></p>
+  </form>
+  <div class="actions"><button type="button" data-close>Close</button></div>
+</dialog>
 <dialog id="password">
   <form>
     <h2>Change password</h2>
@@ -379,6 +397,8 @@
 
 <dialog id="links">
   <h2>Addresses</h2>
+  <label id="links-viewer" hidden>For the viewer <select></select></label>
+  <p id="links-login" class="hint" hidden></p>
   <div id="link-list"></div>
   <p id="links-sap" class="hint" hidden>Multicast is announced with SAP: in VLC open View › Playlist › Local Network › Network streams (SAP). It only reaches devices on the same network, or behind routers set up for multicast.</p>
   <p id="links-tr10" class="hint" hidden>TR-10 receivers without NMOS need the description (SDP) of each stream: paste it there, or give them its address on this server.</p>

@@ -304,19 +304,30 @@ function openPlayer(id) {
   const c = state.channels.find(c => c.id === id), d = $("#player");
   d.querySelector("h2").textContent = c.name;
   open(d);
-  stopPlayer = play(d.querySelector(".screen"), id, c.outputs);
+  stopPlayer = play(d.querySelector(".screen"), id, {...c.outputs, key: c.login && state.key});
 }
 $("#player").addEventListener("close", () => stopPlayer());
 
 function openLinks(id) {
   const c = state.channels.find(c => c.id === id), host = location.hostname, o = state.outputs;
+  // A channel with login has other addresses for each viewer.
+  const viewer = $("#links-viewer select"), names = [...viewer.options].map(v => v.value);
+  if (c.login && names.join("\n") !== state.viewers.map(v => v.name).join("\n"))
+    viewer.replaceChildren(...state.viewers.map(v => option(v.name, v.name)));
+  viewer.onchange = () => openLinks(id);
+  const key = c.login ? state.viewers.find(v => v.name === viewer.value)?.key : "";
+  $("#links-viewer").hidden = !key;
+  $("#links-login").hidden = !c.login;
+  $("#links-login").textContent = key ? "These addresses contain the key of this viewer: whoever has them can watch. The player page also works without the key, it then asks for name and password."
+    : "This channel can only be watched with a login. Add somebody under Viewers to get the addresses.";
+  const q = key ? "?key=" + key : "", can = f => !(c.login && !key) && c.outputs[f];
   const rows = [
-    [c.outputs.hls || c.outputs.webrtc, "Player page", `${location.origin}/watch/${id}`],
-    [c.outputs.hls, "HLS", `${location.origin}/live/${id}/index.m3u8`],
-    [c.outputs.webrtc, "WebRTC (WHEP)", `${location.origin}/rtc/${id}/whep`],
-    [c.outputs.rtmp, "RTMP", `rtmp://${host}:${o.rtmp}/live/${id}`],
-    [c.outputs.srt, "SRT", `srt://${host}:${o.srt}?streamid=read:live/${id}`],
-    [c.outputs.rtsp, "RTSP", `rtsp://${host}:${o.rtsp}/live/${id}`],
+    [can("hls") || can("webrtc"), "Player page", `${location.origin}/watch/${id}${q}`],
+    [can("hls"), "HLS", `${location.origin}/live/${id}/index.m3u8${q}`],
+    [can("webrtc"), "WebRTC (WHEP)", `${location.origin}/rtc/${id}/whep${q}`],
+    [can("rtmp"), "RTMP", `rtmp://${host}:${o.rtmp}/live/${id}${q}`],
+    [can("srt"), "SRT", `srt://${host}:${o.srt}?streamid=read:live/${id}${key ? ":::key=" + key : ""}`],
+    [can("rtsp"), "RTSP", `rtsp://${host}:${o.rtsp}/live/${id}${q}`],
     [c.multicast.video && c.multicast.group, "Multicast (VLC, decoders)", `${c.multicast.plain ? "udp" : "rtp"}://@${c.multicast.group}`],
     [state.settings.aes67 && c.multicast.audio && c.multicast.audioGroup, "AES67 (L24, 48 kHz, stereo)", c.multicast.audioGroup],
   ].filter(r => r[0]);
@@ -334,8 +345,8 @@ function openLinks(id) {
   $("#links-sap").hidden = !c.multicast.video && !(state.settings.aes67 && c.multicast.audio);
   $("#links-edges").hidden = !state.edges?.length;
   $("#link-list").replaceChildren(...(rows.length ? rows.map(([, label, url]) => linkRow(label, url))
-    : [el("p", {textContent: "Switch on an output to get its address."})]));
-  open($("#links"));
+    : [el("p", {textContent: "Switch on an output to get its address.", hidden: c.login && !key})]));
+  if (!$("#links").open) open($("#links"));
 }
 
 function pushRow(p, problem) {
@@ -357,6 +368,15 @@ function openChannel(id) {
   const c = state.channels.find(c => c.id === id), d = $("#channel"), form = d.querySelector("form"), f = form.elements;
   f.name.value = c.name;
   f.enabled.checked = c.enabled;
+  f.login.checked = c.login;
+  const showLogin = () => {
+    const open = ["ndi", "omt"].filter(k => c.outputs[k]).map(k => k.toUpperCase());
+    if (f.mcVideo.checked || f.mcAudio.checked) open.push("multicast");
+    if (state.settings.tr10.enabled && (c.tr10.video || c.tr10.audio)) open.push("TR-10");
+    $("#login-hint").hidden = !f.login.checked;
+    $("#login-hint").textContent = "Only people you add under Viewers can watch: on the website, the player page and over HLS, WebRTC, RTMP, SRT and RTSP."
+      + (open.length ? ` This channel also goes out as ${open.join(", ")}, without a login: everybody on the local network can receive that.` : "");
+  };
   // The input as type, address and port; NDI and OMT as a source name; anything else as a whole address.
   const m = /^(udp|rtp):\/\/([^:/]+):(\d+)$/.exec(c.url);
   const pushed = c.url.startsWith("push://");
@@ -411,6 +431,8 @@ function openChannel(id) {
   f.mcFormat.value = c.multicast.plain ? "udp" : "rtp";
   f.mcAudio.checked = c.multicast.audio;
   $("#channel-aes67").hidden = !state.settings.aes67;
+  for (const box of [f.login, f.mcVideo, f.mcAudio]) box.onchange = showLogin;
+  showLogin();
   f.convert.value = c.convert;
   f.height.value = c.height;
   d.querySelector("details").open = false;
@@ -422,7 +444,7 @@ function openChannel(id) {
     e.preventDefault();
     run(form, form.querySelector(".primary"), "", async () => {
       await api("PUT", `/channels/${encodeURIComponent(id)}`, {
-        name: f.name.value, enabled: f.enabled.checked, convert: f.convert.value,
+        name: f.name.value, enabled: f.enabled.checked, login: f.login.checked, convert: f.convert.value,
         url: {other: () => f.inURL.value, ndi: () => "ndi://" + f.inSource.value.trim(), omt: () => "omt://" + f.inSource.value.trim(), tr10: () => "tr10://", push: () => newKey ? "push://new" : pushed ? c.url : "push"}[f.inType.value]?.()
           ?? `${f.inType.value}://${f.inHost.value.trim()}:${f.inPort.value.trim()}`,
         height: Number(f.height.value), pushes: [...$("#pushes").children].map(r => r.value()),
@@ -857,6 +879,7 @@ $("#found-form").onsubmit = e => {
 // ---- edge servers, as the master sees them ----
 function renderEdges() {
   const {edges, requests} = state, online = edges.filter(e => e.online).length;
+  if ($("#viewers").open) updateViewers();
   $("#open-edges").textContent = edges.length ? `Edges ${online}/${edges.length}` : "Edges";
   // Rebuild only when the list changes, so a click in progress is not lost.
   const ids = requests.map(q => q.id + q.code).join();
@@ -890,7 +913,8 @@ function updateEdgeList() {
       list.append(row.root);
     }
     const row = edgeRows.get(e.id);
-    row.status.textContent = e.online ? `Online, ${e.viewers} watching` : "Offline, viewers go to other servers";
+    row.status.textContent = !e.online ? "Offline, viewers go to other servers"
+      : `Online, ${e.viewers} watching` + (e.logins || !state.channels.some(c => c.login) ? "" : ". Channels with login are not played there: update this edge, and connect it over HTTPS");
     row.status.className = "info " + (e.online ? "" : "bad");
     row.follow(e.url);
   }
@@ -940,6 +964,48 @@ $("#open-edges").onclick = () => {
   updateEdgeList();
   open($("#edges"));
 };
+
+// ---- viewers of the channels with login ----
+const viewerRows = new Map();
+function updateViewers() {
+  for (const [name, row] of viewerRows) if (!state.viewers.some(v => v.name === name)) { row.remove(); viewerRows.delete(name); }
+  for (const {name} of state.viewers) if (!viewerRows.has(name)) {
+    const row = viewerRow(name);
+    viewerRows.set(name, row);
+    $("#viewer-list").append(row);
+  }
+}
+
+function viewerRow(name) {
+  const path = `/viewers/${encodeURIComponent(name)}`, row = el("div", {className: "viewer card"}, el("b", {textContent: name}));
+  const button = (text, action) => {
+    const b = el("button", {type: "button", textContent: text, onclick: () => run(row, b, "", async () => { await action(); refresh(); })});
+    row.append(b);
+  };
+  button("New password", async () => {
+    const password = prompt(`New password for "${name}", at least 8 characters. It also ends the addresses and sign-ins of before.`);
+    if (password !== null) await api("PUT", path, {password: password || " "});
+  });
+  button("New addresses", async () => {
+    if (confirm(`Make new addresses for "${name}"? Those of before stop working, and this viewer must sign in again.`)) await api("PUT", path);
+  });
+  button("Remove", async () => {
+    if (confirm(`Remove "${name}"? This viewer is disconnected.`)) await api("DELETE", path);
+  });
+  row.append(el("p", {className: "error", role: "alert"}));
+  return row;
+}
+
+$("#add-viewer").onsubmit = e => {
+  e.preventDefault();
+  const form = e.target, f = form.elements;
+  run(form, form.querySelector("button"), "", async () => {
+    await api("POST", "/viewers", {name: f.name.value, password: f.password.value});
+    form.reset();
+    refresh();
+  });
+};
+$("#open-viewers").onclick = () => { updateViewers(); open($("#viewers")); };
 
 // ---- this server as an edge ----
 const linkText = {

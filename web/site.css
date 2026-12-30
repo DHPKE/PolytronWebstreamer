@@ -28,6 +28,7 @@ button { margin: 0; font: inherit; color: inherit; }
 h1 { font-size: 22px; font-weight: 700; letter-spacing: -.015em; }
 #intro { color: var(--muted); font-size: 14px; white-space: pre-line; }
 main.wrap { flex: 1; padding-block: 24px 40px; }
+#sign-out { margin: 0 0 32px; padding: 6px 12px; border: 1px solid var(--line); border-radius: 8px; background: none; color: var(--muted); font: inherit; font-size: 13px; cursor: pointer; }
 footer p { padding: 20px 0 32px; border-top: 1px solid var(--line); color: var(--muted); font-size: 13px; white-space: pre-line; }
 
 /* the player */

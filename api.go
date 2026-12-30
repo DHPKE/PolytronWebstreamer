@@ -35,26 +35,34 @@ type Server struct {
 
 	foundSenders map[string]string // descriptions of the last NMOS search by ID, under nmos.mu
 
-	mu       sync.Mutex
-	sessions map[string]time.Time
-	scanning sync.Mutex
-	login    sync.Mutex // one password check at a time slows down guessing
-	waiting  atomic.Int32
+	mu                    sync.Mutex
+	sessions              map[string]time.Time
+	scanning              sync.Mutex
+	ownerGate, viewerGate gate // two, so that guessing viewers do not lock the owner out
 }
 
-// checkPassword checks one password at a time and refuses when many wait already.
-func (s *Server) checkPassword(password string) (ok bool, err error) {
-	if s.waiting.Add(1) > 20 {
-		s.waiting.Add(-1)
+// gate checks one password at a time, which slows down guessing, and refuses
+// when many wait already.
+type gate struct {
+	mu      sync.Mutex
+	waiting atomic.Int32
+}
+
+func (g *gate) check(right func() bool) (ok bool, err error) {
+	defer g.waiting.Add(-1)
+	if g.waiting.Add(1) > 20 {
 		return false, errors.New("too many attempts, try again in a minute")
 	}
-	defer s.waiting.Add(-1)
-	s.login.Lock()
-	defer s.login.Unlock()
-	if ok = s.store.get().checkPassword(password); !ok {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if ok = right(); !ok {
 		time.Sleep(500 * time.Millisecond)
 	}
 	return ok, nil
+}
+
+func (s *Server) checkPassword(password string) (bool, error) {
+	return s.ownerGate.check(func() bool { return s.store.get().checkPassword(password) })
 }
 
 // tidy signs out expired sessions and removes uploaded pictures nobody saved.
@@ -94,6 +102,8 @@ func (s *Server) handler() http.Handler {
 		http.ServeFileFS(w, r, web, "watch.html")
 	})
 	mux.HandleFunc("GET /api/watch/{id}", s.watchInfo)
+	mux.HandleFunc("POST /api/viewer/login", s.viewerSignIn)
+	mux.HandleFunc("POST /api/viewer/logout", s.viewerSignOut)
 	mux.HandleFunc("GET /api/session", s.sessionInfo)
 	mux.HandleFunc("POST /api/setup", s.setup)
 	mux.HandleFunc("POST /api/login", s.signIn)
@@ -139,6 +149,9 @@ func (s *Server) handler() http.Handler {
 	only("master", "GET /api/tr10/senders/{id}", s.foundTR10SDP)
 	only("master", "PUT /api/channels/{id}", s.changeChannel)
 	only("master", "DELETE /api/channels/{id}", s.deleteChannel)
+	only("master", "POST /api/viewers", s.addViewer)
+	only("master", "PUT /api/viewers/{name}", s.changeViewer)
+	only("master", "DELETE /api/viewers/{name}", s.deleteViewer)
 	only("master", "PUT /api/settings", s.settings)
 	only("master", "PUT /api/site", s.saveSite)
 	only("master", "POST /api/site/image", s.uploadSiteImage)
@@ -163,11 +176,13 @@ func (s *Server) handler() http.Handler {
 // and marks its requests with a query, so those stay where they are.
 func (s *Server) balance(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == "GET" && r.URL.RawQuery == "" && strings.HasSuffix(r.URL.Path, "/index.m3u8") {
+		q := r.URL.Query()
+		q.Del("key") // of a viewer, who may go to an edge as well
+		if id, ok := strings.CutSuffix(strings.TrimPrefix(r.URL.Path, "/live/"), "/index.m3u8"); ok && r.Method == "GET" && len(q) == 0 {
 			if cfg := s.store.get(); cfg.Role == "master" {
-				if edges := s.cluster.pick(cfg, ""); len(edges) > 0 {
+				if edges := s.cluster.pick(cfg, "", cfg.needsLogin(id)); len(edges) > 0 {
 					w.Header().Set("Cache-Control", "no-store")
-					http.Redirect(w, r, edges[0]+r.URL.EscapedPath(), http.StatusFound)
+					http.Redirect(w, r, edges[0]+r.URL.RequestURI(), http.StatusFound)
 					return
 				}
 			}
@@ -188,7 +203,7 @@ func engineProxy(addr string) http.Handler {
 			r.SetURL(&url.URL{Scheme: "http", Host: addr})
 			r.Out.Header.Del("Cookie")
 			for _, c := range r.In.Cookies() {
-				if c.Name != cookieHTTP && c.Name != cookieHTTPS {
+				if !slices.Contains([]string{cookieHTTP, cookieHTTPS, viewerHTTP, viewerHTTPS}, c.Name) {
 					r.Out.AddCookie(c)
 				}
 			}
@@ -436,7 +451,7 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 			master = map[string]any{"url": cfg.Master.URL, "name": cfg.Master.Name, "link": s.cluster.linkView()}
 		}
 		reply(w, map[string]any{
-			"role": "edge", "channels": cfg.Channels, "status": status, "master": master,
+			"role": "edge", "key": cfg.ownKey(), "channels": cfg.Channels, "status": status, "master": master,
 			"found":   s.cluster.foundMasters(),
 			"outputs": map[string]int{"rtmp": portRTMP, "srt": portSRT, "rtsp": portRTSP},
 			"https":   https,
@@ -451,6 +466,8 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 		"channels": cfg.Channels,
 		"status":   status,
 		"edges":    edges,
+		"viewers":  viewersView(cfg),
+		"key":      cfg.ownKey(),
 		"requests": requests,
 		"settings": map[string]any{"inputIP": cfg.InputIP, "encoder": cfg.Encoder, "publicHost": cfg.PublicHost,
 			"multicastIP": cfg.MulticastIP, "multicastTTL": multicastTTL(cfg), "aes67": cfg.AES67, "ptpClock": cfg.PTPClock,
@@ -831,18 +848,26 @@ func (s *Server) watchInfo(w http.ResponseWriter, r *http.Request) {
 	cfg := s.store.get()
 	for _, c := range cfg.Channels {
 		if c.ID == r.PathValue("id") && c.Enabled {
+			key := ""
+			if c.Login {
+				if key = s.viewerKey(cfg, r); key == "" {
+					fail(w, http.StatusUnauthorized, errors.New("sign in to watch this channel"))
+					return
+				}
+				w.Header().Set("Cache-Control", "no-store")
+			}
 			var servers []string
 			if cfg.Role == "edge" {
 				servers = s.cluster.edgeServers(cfg)
 			} else {
 				// Edges first; this server only takes viewers when no edge can.
-				servers = append(s.cluster.pick(cfg, ""), "")
+				servers = append(s.cluster.pick(cfg, "", c.Login), "")
 			}
 			var bug map[string]any
 			if cfg.Role == "master" {
 				bug = bugView(cfg.Site.withDefaults(nil))
 			}
-			reply(w, map[string]any{"name": c.Name, "hls": c.Outputs.HLS, "webrtc": c.Outputs.WebRTC, "servers": servers, "bug": bug})
+			reply(w, map[string]any{"name": c.Name, "hls": c.Outputs.HLS, "webrtc": c.Outputs.WebRTC, "servers": servers, "bug": bug, "key": key})
 			return
 		}
 	}

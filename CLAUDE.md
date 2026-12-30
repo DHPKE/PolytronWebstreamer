@@ -76,6 +76,17 @@ The owner wants the server to run for years without reboots or maintenance, with
 - **HLS address balancing:** a request for `/live/<id>/index.m3u8` on the master without a query is redirected to the least busy edge, for VLC, TVs and other players that get a link. The player page adds `?direct` so its own choice stays.
 - Output switches still work on edges: the edge checks its copy of the channels, and `apply()` drops viewers whose format was switched off.
 
+### Viewer logins (`viewers.go`, `web/login.js`)
+
+- Owner, December 2026: per channel, off by default (`Channel.Login`); no automatic HTTPS certificates.
+- **One key per viewer, always as `?key=` in the address, in every format** (SRT: `streamid=read:live/<id>:::key=…`). MediaMTX hands the query to `authorize` and lists it with every session, HLS carries it into its sub-playlists. So `mayWatch` decides about new viewers and those already there, and nothing must be remembered: `dropForbidden` runs after every change and every 30 s and ends each session without a good key. Passwords in the RTSP or RTMP sense are not accepted, because the list does not show them.
+- Signing in (`/api/viewer/login`) only hands out the key, in an HttpOnly cookie for a year and in the answer (for a player inside another website, where browsers refuse the cookie). The key is stored as it is: the owner's page makes the addresses with it. A new password makes a new key.
+- `ownKey` lets the administration play such channels; it comes from `engineSecret`. Never make an address with it to give away: it cannot be renewed alone.
+- **Edges** get viewers and channels with login only when they say `logins` in the sync and come over TLS; `pick` leaves the others out for these channels. The nameless entry is the master's `ownKey`. `becomeMaster` forgets them.
+- **An older version ignores `login`: a rollback opens these channels.**
+- `gate` limits guessing; owner and viewers have one each, so that nobody can lock the owner out.
+- Tested in WSL (master, edge and an edge of an older version in namespaces): with and without key over HLS, WebRTC (WHEP), RTMP, SRT and RTSP on master and edge; 16 players at once, the eight with a renewed key ended within 4 s on both servers, the others went on; no key in any log. Pages in Chromium, WebKit and Firefox.
+
 ### Website (`site.go`, `web/site.*`, `web/frame.*`)
 
 - `Config.Site`: published, title, introduction, footer, layout (`theater`, `guide`, `wall`), theme (`dark`, `light`, `black`), accent colour, logo, corner bug (on, own picture or the logo, corner, size 4–30 %, visibility 20–100 %) and the channel list (order, shown, description). `withDefaults` fills what was never set and appends channels that are not listed yet, shown.
@@ -326,7 +337,7 @@ Measured per role over 30 s (shares of one core; RAM as RSS), before and after t
 - HTTPS certificates are uploaded by hand; there is no automatic Let's Encrypt (the standard library has none).
 - Pairing is safe only on a trusted network (see Pairing above).
 - If port 8443 is taken, the server runs without HTTPS and logs it; edges then connect over plain HTTP.
-- Everyone who knows a channel's address can watch it. There are no viewer logins.
+- Viewer logins: every viewer may watch all channels with login; there are no groups. The addresses contain the key in clear.
 - Edges: never on real machines, only namespaces on one machine. 
 - Edges: a page on HTTPS only uses edges with an `https://` address for viewers and a certificate of their own.
 - Edges: if the master fails, viewers who are already watching on an edge keep watching while the edge still has the stream. New viewers need the edge's own address, because the player page and the server list come from the master.

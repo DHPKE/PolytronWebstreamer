@@ -52,23 +52,23 @@ func TestPick(t *testing.T) {
 	cfg := Config{Edges: []Edge{{ID: "busy", URL: "http://busy"}, {ID: "idle", URL: "http://idle"},
 		{ID: "gone", URL: "http://gone"}, {ID: "new", URL: "http://new"}}}
 	c := newCluster(nil, nil, nil, nil, "8080", "")
-	c.heard("busy", "1.1.1.1", map[string]map[string]int{"a": {"hls": 9}})
-	c.heard("idle", "1.1.1.2", map[string]map[string]int{"a": {"hls": 2}})
-	c.heard("gone", "1.1.1.3", nil)
+	c.heard("busy", "1.1.1.1", map[string]map[string]int{"a": {"hls": 9}}, true)
+	c.heard("idle", "1.1.1.2", map[string]map[string]int{"a": {"hls": 2}}, true)
+	c.heard("gone", "1.1.1.3", nil, true)
 	c.edges["gone"].seen = time.Now().Add(-time.Minute)
-	got := c.pick(cfg, "")
+	got := c.pick(cfg, "", false)
 	if len(got) != 2 || got[0] != "http://idle" || got[1] != "http://busy" {
 		t.Fatalf("got %v", got)
 	}
 	// Each new viewer counts, so a crowd is spread instead of landing on one edge.
 	seen := map[string]int{}
 	for range 14 {
-		seen[c.pick(cfg, "")[0]]++
+		seen[c.pick(cfg, "", false)[0]]++
 	}
 	if seen["http://idle"] != 10 || seen["http://busy"] != 4 {
 		t.Errorf("viewers were spread as %v", seen)
 	}
-	if got := c.pick(cfg, "idle"); len(got) != 1 || got[0] != "http://busy" {
+	if got := c.pick(cfg, "idle", false); len(got) != 1 || got[0] != "http://busy" {
 		t.Errorf("an edge must not get itself as failover: %v", got)
 	}
 }
