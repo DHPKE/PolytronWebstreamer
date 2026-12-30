@@ -88,6 +88,15 @@ func (h *tr10Health) begin(place string, paths [2]bool, now time.Time) {
 	s.paths, s.last, s.reports, s.began, s.seen, s.trouble = paths, tr10Event{}, 0, now, time.Time{}, ""
 }
 
+// turn says that a sent stream was switched or moved while its program runs
+// on. It may need a moment again; the counters go on.
+func (h *tr10Health) turn(place string, paths [2]bool, now time.Time) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	s := h.get(place)
+	s.paths, s.began, s.valid, s.failed, s.trouble = paths, now, time.Time{}, false, ""
+}
+
 // ended says that there is no program any more, and why. Without a reason this
 // server ended it, usually to start it with other settings: a short moment
 // that is no fault.
@@ -153,6 +162,9 @@ func (h *tr10Health) report(place string, e tr10Event, now time.Time) {
 	s.reports++
 	grown := func(now, before int64) int64 { return max(now-before, 0) }
 	two := s.paths[0] && s.paths[1]
+	if e.Packets < last.Packets { // switched off, a sender counts them from 0 again
+		last.Packets = 0
+	}
 	came := grown(e.Packets, last.Packets)
 	s.total.Late += uint64(grown(e.Late, last.Late))
 	if strings.Contains(place, "/out/") {
@@ -272,13 +284,7 @@ func (m *Manager) watchInput(cfg Config, c Channel, kinds []string) {
 }
 
 func (m *Manager) watchOutput(cfg Config, c Channel) {
-	second := tr10Second(cfg) != ""
 	for _, kind := range c.TR10.kinds() {
-		off := *c.TR10.of(kind).pathOff
-		paths := [2]bool{true, false}
-		if second {
-			paths = [2]bool{!off[0], !off[1]}
-		}
-		m.tr10.health.begin(outputPlace(c.ID, kind), paths, time.Now())
+		m.tr10.health.begin(outputPlace(c.ID, kind), tr10Uses(cfg, kind, c.TR10), time.Now())
 	}
 }

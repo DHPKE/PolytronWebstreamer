@@ -18,6 +18,12 @@ import (
 
 func testNMOS(t *testing.T) (*NMOS, *Manager) {
 	t.Helper()
+	sounds = soundFiles{}
+	t.Cleanup(func() { sounds = soundFiles{} })
+	t.Setenv("RUNTIME_DIRECTORY", t.TempDir())
+	if err := sounds.setup(""); err != nil {
+		t.Fatal(err)
+	}
 	st := &Store{path: filepath.Join(t.TempDir(), "config.json")}
 	st.cfg = Config{Role: "master", MulticastIP: "192.0.2.1", TR10: TR10Config{Enabled: true}, Channels: []Channel{
 		{ID: "cam", Name: "Cam: 1", Enabled: true, TR10: TR10Output{Video: "raw", VideoGroup: "239.255.40.1:5004", Audio: true, AudioGroup: "239.255.50.1:5004"}},
@@ -296,22 +302,24 @@ func TestActivatedAgain(t *testing.T) {
 			return "sleep", []string{"60"}, nil
 		}})
 	}
-	r := &running{tr10: start(0), ingest: start(1)}
+	r := &running{tr10: start(0), ingest: start(1)} // the sender receives ancillary data
 	defer r.tr10.stop()
 	defer r.ingest.stop()
 	m := &Manager{channels: map[string]*running{"cam": r}}
 	waitFor(t, "start", func() bool { return r.tr10.age() > 0 && r.ingest.age() > 0 })
-	m.tr10Again("cam", false) // it has only just started
-	m.tr10Again("", false)
+	m.tr10Again("cam", "data", true) // it has only just started
+	m.tr10Again("", "video", false)
 	for _, p := range []*proc{r.tr10, r.ingest} {
 		p.mu.Lock()
 		p.started = p.started.Add(-time.Minute)
 		p.mu.Unlock()
 	}
-	m.tr10Again("cam", false)
-	m.tr10Again("cam", false) // the sound, right after the picture
+	m.tr10Again("cam", "video", false) // a sender goes on, see TestSwitchedWhileRunning
+	m.tr10Again("cam", "data", true)
+	m.tr10Again("cam", "data", true)
 	waitFor(t, "second start", func() bool { return starts[0].Load() == 2 && r.tr10.age() > 0 })
-	m.tr10Again("cam", true)
+	m.tr10Again("cam", "video", true)
+	m.tr10Again("cam", "audio", true) // right after the picture
 	waitFor(t, "second start of the input", func() bool { return starts[1].Load() == 2 && r.ingest.age() > 0 })
 	if n := starts[0].Load(); n != 2 {
 		t.Errorf("the sender started %d times", n)

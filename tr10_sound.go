@@ -71,7 +71,8 @@ func (c Channel) routeOut() [2]int { return route(c.SoundMap.Out, 2) }
 
 // ---- the files for the helpers ----
 
-// soundFiles are in memory if there is a place for them, like the keys.
+// soundFiles are in memory if there is a place for them, like the keys. The
+// file with the addresses of the sent streams lies beside them (tr10_places.go).
 type soundFiles struct {
 	dir string
 

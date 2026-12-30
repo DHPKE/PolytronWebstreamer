@@ -25,7 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define BRIDGE_VERSION 10
+#define BRIDGE_VERSION 11
 
 static int usage(const char *wrong) {
     if (wrong) complain("wrong or missing: %s", wrong);
@@ -39,21 +39,14 @@ static int usage(const char *wrong) {
             "         --data smpte291 --data-group ADDR:PORT [--data-source ADDR] [--data-pt 98] [--data-key FILE] [--data-fec],\n"
             "         with [--data-given] [--reshaped] when sending, [--pass-data] when receiving\n"
             "         AM824: [--bursts ts|helper] when sending, [--pass] [--decoder COUNT ffmpeg ARGS...] when receiving\n"
+            "         [--places FILE] when sending, instead of the groups and keys: they can change then, see places.c\n"
             "         for a second path: --if2 ADDR, --video-group2, --video-source2, --video-pt2, --audio-group2, --audio-source2, --audio-pt2, and the same for data\n");
     return 2;
 }
 
-static bool group(const char *s, struct sockaddr_in *to) {
-    char host[64];
-    int port;
-    if (sscanf(s, "%63[0-9.]:%d", host, &port) != 2 || port < 1024 || port > 65534) return false;
-    *to = (struct sockaddr_in){.sin_family = AF_INET, .sin_port = htons((uint16_t)port)};
-    return inet_pton(AF_INET, host, &to->sin_addr) == 1;
-}
-
 // The end of an option such as --video-group2.
 static bool path_option(const char *name, path_t *p, const char *x) {
-    if (!strcmp(name, "group") || !strcmp(name, "group2")) return group(x, &p->to);
+    if (!strcmp(name, "group") || !strcmp(name, "group2")) return read_group(x, &p->to);
     if (!strcmp(name, "source") || !strcmp(name, "source2")) return inet_pton(AF_INET, x, &p->source) == 1;
     if (!strcmp(name, "pt") || !strcmp(name, "pt2")) return (p->pt = atoi(x)) >= 96 && p->pt < 128;
     return false;
@@ -90,10 +83,6 @@ static bool read_params(const char *s) {
     }
     return params_len > 0;
 }
-
-// The streams, and what is set for each of them in the same way.
-enum { VIDEO, AUDIO, DATA, KINDS };
-static const char *kinds[KINDS] = {"video", "audio", "data"};
 
 // Of an option such as --audio-group the kind and the rest behind it, else KINDS.
 static int kind_of(const char *o, const char **rest) {
@@ -184,9 +173,18 @@ int main(int argc, char **argv) {
         else if (strcmp(o, "--sound-map") == 0) {
             if (!(ok = a.mapped = sound_map_open(x))) { complain("the sound map cannot be read"); return 1; }
         }
+        else if (strcmp(o, "--places") == 0) { n.places = x; ok = !strcmp(cmd, "send"); }
         else if (strcmp(o, "--order") == 0) ok = TEXT(a.order, x);
         if (!ok) return usage(o);
     }
+    if (n.places) {
+        if (!read_places(n.places, n.place)) { complain("the file with the addresses cannot be read"); return 1; }
+        for (int k = 0; k < KINDS; k++) {
+            for (int j = 0; j < 2; j++) paths[k][j].to = n.place[k].to[j];
+            if (*n.place[k].key && !(*keys[k] = pep_open(n.place[k].key, true))) return 1;
+        }
+    }
+    else for (int k = 0; k < KINDS; k++) n.place[k].on = true;
     bool rgb = !strcmp(v.sampling, "RGB");
     v.depth = rgb || !strcmp(v.sampling, "YCbCr-4:2:0") ? 8 : 10;
     video_t *video = *v.codec ? &v : NULL;
@@ -194,20 +192,21 @@ int main(int argc, char **argv) {
     if ((v.paths = settle(paths[VIDEO], port, v.path)) < 0 || (a.paths = settle(paths[AUDIO], port, a.path)) < 0 ||
         (d.paths = settle(paths[DATA], port, d.path)) < 0) return usage("--if or --if2");
     n.two = port[1].s_addr != 0;
+    memcpy(n.port, port, sizeof port);
     v.pt = paths[VIDEO][0].pt;
     a.pt = paths[AUDIO][0].pt;
     d.pt = paths[DATA][0].pt;
     d.rn = v.rn;
     d.rd = v.rd;
     if (!video && !audio && !(data && !strcmp(cmd, "send"))) return usage("--video or --audio");
-    if (data && (!v.rn || !d.paths || (!video && strcmp(cmd, "send")))) return usage("--rate, --data-group or --video for --data");
-    if (video && (!v.w || !v.rn || !v.paths)) return usage("--size, --rate or --video-group");
+    if (data && (!v.rn || (!d.paths && n.place[DATA].on) || (!video && strcmp(cmd, "send")))) return usage("--rate, --data-group or --video for --data");
+    if (video && (!v.w || !v.rn || (!v.paths && n.place[VIDEO].on))) return usage("--size, --rate or --video-group");
     if (video && !strcmp(cmd, "send") && rgb != !strcmp(v.input, "gbrp")) return usage("--in for this --sampling");
     if (video && !strcmp(cmd, "send") && is_coded(video) && (!coder || !v.kbit || strcmp(v.input, "yuv420p"))) return usage("--encoder, --kbit or --in");
     if (video && !is_coded(video) && !strcmp(v.sampling, "YCbCr-4:2:0")) return usage("--sampling");
     if (video && !strcmp(v.codec, "jxs") && !jxs_available()) { complain("built without JPEG XS"); return 1; }
     if (!*a.order) strcpy(a.order, a.aes3 ? "SMPTE2110.(AES3)" : "SMPTE2110.(ST)");
-    if (audio && (!a.paths || (int64_t)a.channels * (a.aes3 ? 4 : a.bits / 8) * 48 * a.ptime_us / 1000 > 1440 - (a.pep ? PEP_HEADER : 0) - (a.fec && !strcmp(cmd, "send") ? FEC_HEADER : 0))) return usage("--audio-group, or too many channels");
+    if (audio && ((!a.paths && n.place[AUDIO].on) || (int64_t)a.channels * (a.aes3 ? 4 : a.bits / 8) * 48 * a.ptime_us / 1000 > 1440 - (a.pep ? PEP_HEADER : 0) - (a.fec && !strcmp(cmd, "send") ? FEC_HEADER : 0))) return usage("--audio-group, or too many channels");
     if (a.aes3 && a.channels % 2) return usage("--channels, which must be even for AM824");
     if ((bursts || pass) && !a.aes3) return usage("--audio AM824 for --bursts and --pass");
     if ((a.mapped || a.aes3) && !strcmp(cmd, "send") && a.channels != 2) return usage("--channels, which must be 2 for this");

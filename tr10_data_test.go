@@ -170,7 +170,7 @@ func TestDataCommand(t *testing.T) {
 	}
 	hd := Program{Video: "rawvideo", Width: 1920, Height: 1080, FPS: 25, PixFmt: "yuv422p10le", audioIndex: -1, ndi: true}
 	send, receive, _ := command(TR10Output{Video: "raw", Data: true, FEC: true}, hd)
-	for _, want := range []string{"--data smpte291 --data-group 239.255.60.1:5004 --data-given --data-fec", "--rate 25/1"} {
+	for _, want := range []string{"--data smpte291 --data-given --data-fec", "--rate 25/1"} {
 		if !strings.Contains(send, want) || strings.Contains(send, "--reshaped") {
 			t.Errorf("no %s in %s", want, send)
 		}
@@ -183,18 +183,13 @@ func TestDataCommand(t *testing.T) {
 	if send, _, _ := command(TR10Output{Video: "raw", Data: true}, sd); !strings.Contains(send, "--reshaped") {
 		t.Error(send)
 	}
-	// A controller switched the picture off, and only the data goes on.
-	send, _, ffmpeg := command(TR10Output{Video: "raw", VideoOff: true, Data: true}, hd)
-	if strings.Contains(send, "--video ") || !strings.Contains(send, "--rate 25/1") || !strings.HasSuffix(ffmpeg, "-c copy -f null -") {
-		t.Error(send, ffmpeg)
-	}
 	// The channel has no sound, and that does not keep the data.
 	if send, _, ffmpeg := command(TR10Output{Audio: true, Data: true}, hd); strings.Contains(send, "--audio ") || !strings.Contains(send, "--data ") || !strings.HasSuffix(ffmpeg, "-f null -") {
 		t.Error(send, ffmpeg)
 	}
-	send, receive, _ = command(TR10Output{Video: "raw", Data: true, DataOff: true}, hd)
-	if strings.Contains(send, "--data") || strings.Contains(receive, "--pass-data") || !strings.Contains(receive, "--data ") {
-		t.Error(send, receive) // received all the same, for the reports to controllers
+	// Switched off by a controller, everything is ready to go on.
+	if send, receive, _ := command(TR10Output{Video: "raw", Data: true, DataOff: true}, hd); !strings.Contains(send, "--data-given") || !strings.HasSuffix(receive, "--pass-data") {
+		t.Error(send, receive)
 	}
 	// One that cannot be used does not stop the picture.
 	connect := func(r TR10Receive) { m.store.cfg.Channels[1].TR10In.Data = r }

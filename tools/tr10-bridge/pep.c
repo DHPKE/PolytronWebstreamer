@@ -76,6 +76,13 @@ bad:
     return NULL;
 }
 
+void pep_close(pep_t *p) {
+    if (!p) return;
+    EVP_CIPHER_CTX_free(p->aes);
+    if (p->fd >= 0) close(p->fd);
+    free(p);
+}
+
 static bool start(pep_t *p, uint64_t ctr) {
     uint8_t block[16];
     memcpy(block, p->iv, 8);
@@ -125,7 +132,7 @@ size_t pep_seal(pep_t *p, bool full, const uint8_t *head, size_t head_len, const
     memcpy(o, head + 12, in_head);
     if (!cipher(p, o + in_head, head + 12 + in_head, rest - in_head)) return 0;
     o += rest;
-    memcpy(o, data, in_data);
+    if (in_data) memcpy(o, data, in_data);
     if (!cipher(p, o + in_data, data + in_data, len - in_data)) return 0;
     return (size_t)(o + len - out);
 }
@@ -180,6 +187,7 @@ pep_t *pep_open(const char *path, bool sender) {
     complain("built without encryption");
     return NULL;
 }
+void pep_close(pep_t *p) { (void)p; }
 size_t pep_seal(pep_t *p, bool full, const uint8_t *head, size_t head_len, const uint8_t *data, size_t len, size_t clear, uint8_t *out) {
     (void)p; (void)full; (void)head; (void)head_len; (void)data; (void)len; (void)clear; (void)out;
     return 0;

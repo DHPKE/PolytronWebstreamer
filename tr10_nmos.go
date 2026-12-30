@@ -108,20 +108,19 @@ func (b tr10Backend) Receivers() []NMOSReceiver {
 }
 
 // change edits the channel a sender or receiver belongs to. Activating a stream
-// again without a change must apply it again too (IS-05, Behaviour): its
-// program starts anew, so a receiver leaves the group and joins it again.
-func (b tr10Backend) change(match func(c Channel) bool, input, on bool, fn func(c *Channel) error) error {
-	found, again := false, ""
+// again without a change must apply it again too, see tr10Again.
+func (b tr10Backend) change(id string, name func(c Channel, kind string) string, input, on bool, fn func(c *Channel, kind string) error) error {
+	found, kind, again := false, "", ""
 	err := b.m.store.update(func(cfg *Config) error {
 		was := slices.Clone(cfg.Channels)
 		for i := range cfg.Channels {
-			if match(cfg.Channels[i]) {
+			if k := kindOf(cfg.Channels[i], id, name); k != "" {
 				c := &cfg.Channels[i]
 				out, in := c.TR10, c.TR10In
-				if err := fn(c); err != nil {
+				if err := fn(c, k); err != nil {
 					return err
 				}
-				found = true
+				found, kind = true, k
 				if on && reflect.DeepEqual(out, c.TR10) && reflect.DeepEqual(in, c.TR10In) {
 					again = c.ID
 				}
@@ -135,7 +134,7 @@ func (b tr10Backend) change(match func(c Channel) bool, input, on bool, fn func(
 	if err == nil {
 		go func() { // stopping programs can take a moment, controllers do not wait for it
 			b.m.apply()
-			b.m.tr10Again(again, input)
+			b.m.tr10Again(again, kind, input)
 		}()
 	}
 	return err
@@ -152,11 +151,7 @@ func kindOf(c Channel, id string, name func(c Channel, kind string) string) stri
 }
 
 func (b tr10Backend) SetSender(id string, places []NMOSPlace, on bool) error {
-	kind := ""
-	return b.change(func(c Channel) bool {
-		kind = kindOf(c, id, b.sender)
-		return kind != ""
-	}, false, on, func(c *Channel) error {
+	return b.change(id, b.sender, false, on, func(c *Channel, kind string) error {
 		set := c.TR10.of(kind)
 		*set.off = !on
 		for i, p := range places {
@@ -174,35 +169,10 @@ func (b tr10Backend) SetSender(id string, places []NMOSPlace, on bool) error {
 }
 
 func (b tr10Backend) SetReceiver(id string, r TR10Receive) error {
-	kind := ""
-	match := func(c Channel) bool {
-		kind = kindOf(c, id, b.receiver)
-		return kind != ""
-	}
-	slices.ContainsFunc(b.m.store.get().Channels, match)
-	return b.change(match, slices.Contains(tr10Main, kind), !r.Off, func(c *Channel) error {
+	return b.change(id, b.receiver, true, !r.Off, func(c *Channel, kind string) error {
 		*c.TR10In.of(kind) = r
 		return nil
 	})
-}
-
-// tr10Again restarts the program that sends or receives a channel's streams.
-// One that has just started has the settings already: controllers activate
-// picture and sound one after the other.
-func (m *Manager) tr10Again(id string, input bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	r := m.channels[id]
-	if r == nil {
-		return
-	}
-	p := r.tr10
-	if input {
-		p = r.ingest
-	}
-	if p != nil && p.age() > 3*time.Second {
-		p.restart("a controller activated it again")
-	}
 }
 
 // find gives the channel whose picture a sender carries.

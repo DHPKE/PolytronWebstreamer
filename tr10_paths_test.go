@@ -177,11 +177,11 @@ func TestTwoPorts(t *testing.T) {
 		t.Error("only path 2:", s, err)
 	}
 	out := TR10Output{VideoGroup: "239.1.1.1:5004", VideoGroup2: "239.1.1.2:5004", VideoPathOff: [2]bool{true, false}}
-	if args := tr10SendTo(cfg, "video", out); !slices.Equal(args, []string{"--video-group2", "239.1.1.2:5004"}) {
-		t.Error(args)
+	if to, _ := tr10Goes(cfg, "video", out); to != [2]string{"", "239.1.1.2:5004"} {
+		t.Error(to)
 	}
-	if args := tr10SendTo(Config{}, "video", out); !slices.Equal(args, []string{"--video-group", "239.1.1.1:5004"}) {
-		t.Error(args)
+	if to, _ := tr10Goes(Config{}, "video", out); to != [2]string{"239.1.1.1:5004", ""} {
+		t.Error(to)
 	}
 }
 

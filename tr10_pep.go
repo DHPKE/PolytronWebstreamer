@@ -545,8 +545,9 @@ func (t *tr10Senders) encrypt(cfg Config, c Channel, list map[string]*StreamInfo
 	}
 }
 
-// sendKeys gives the helper's options for the streams of a channel that are on.
-func (t *tr10Senders) sendKeys(cfg Config, c Channel) ([]string, error) {
+// sendKeys gives the key files for the streams of a channel by kind, also of
+// those that are off; nothing without encryption.
+func (t *tr10Senders) sendKeys(cfg Config, c Channel) (map[string]string, error) {
 	if c.TR10.KeyID == "" {
 		return nil, nil
 	}
@@ -559,9 +560,9 @@ func (t *tr10Senders) sendKeys(cfg Config, c Channel) ([]string, error) {
 	if cfg, c = t.current(cfg, c); c.TR10.KeyID != asked.KeyID {
 		return nil, errors.New("the key of this output has just been changed")
 	}
-	var args []string
+	files := map[string]string{}
 	for _, kind := range tr10Kinds {
-		if !asked.of(kind).on() {
+		if !asked.of(kind).wanted {
 			continue
 		}
 		p, s := t.privacy(cfg, c, kind)
@@ -578,24 +579,9 @@ func (t *tr10Senders) sendKeys(cfg Config, c Channel) ([]string, error) {
 			return nil, err
 		}
 		s.written = true
-		args = append(args, "--"+kind+"-key", path)
+		files[kind] = path
 	}
-	return args, nil
-}
-
-// sendMark is part of what makes the sender start anew.
-func (t *tr10Senders) sendMark(cfg Config, c Channel) string {
-	if c.TR10.KeyID == "" {
-		return ""
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	mark := ""
-	for _, kind := range c.TR10.kinds() {
-		p, _ := t.privacy(cfg, c, kind)
-		mark += p.KeyVersion
-	}
-	return mark
+	return files, nil
 }
 
 func randomBytes(n int) []byte {

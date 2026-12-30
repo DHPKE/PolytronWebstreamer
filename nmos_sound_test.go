@@ -22,12 +22,6 @@ func soundSDP(channels int) string {
 
 func soundNode(t *testing.T) (*NMOS, *Manager) {
 	n, m := testNMOS(t)
-	sounds = soundFiles{}
-	t.Cleanup(func() { sounds = soundFiles{} })
-	t.Setenv("RUNTIME_DIRECTORY", t.TempDir())
-	if err := sounds.setup(""); err != nil {
-		t.Fatal(err)
-	}
 	m.store.update(func(c *Config) error {
 		c.Channels[1].TR10In.Audio.SDP = soundSDP(8)
 		c.Channels[1].TR10 = TR10Output{Audio: true, AudioGroup: "239.255.50.2:5004"}

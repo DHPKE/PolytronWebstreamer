@@ -156,6 +156,7 @@ For professional AV-over-IP devices that follow the technical recommendations TR
 - **Sending:** under **Edit → TR-10 output** choose the picture (JPEG XS, Uncompressed, H.264 or H.265), its size and rate, and the sound. Each goes to a multicast group of its own, from `239.255.40.1:5004` (picture) and `239.255.50.1:5004` (sound). **Addresses** shows the description (SDP) for receivers without NMOS.
 - **Receiving:** add a channel with the input type **TR-10**, then choose a sender from the list, paste an SDP, or connect it from an NMOS controller. The stream then goes out in every other format like any input.
 - **NMOS:** the server is an NMOS node (IS-04 v1.3, IS-05 v1.1, IS-11 v1.0) on port 8060. It registers with a registry it finds by DNS or mDNS, or at the address you enter; without a registry controllers find it directly. **Without further settings NMOS has no password**: everyone who reaches port 8060 can see and connect the streams. Keep that port on the media network, or protect it as described next.
+  - Picture, sound and ancillary data of a sender can be switched and moved one by one; the others go on without a break. Another format or other settings of the output start all of them anew, and so does switching one stream of a receiver.
 - **Status monitoring** (AMWA BCP-008-01 and BCP-008-02 over IS-12, on port 8060 as well): controllers that know it see for every TR-10 input and output whether all is well, partly or not, separately for the network port, the stream, the PTP clock and the content, with the reason and with counters for lost and late packets. There is nothing to switch on.
   - A fault shows after 3 seconds, and it goes away when all was well for 3 seconds. The controller can change that time for each stream.
   - When a controller switches a sender and a receiver on at the same time, the receiver may count one interruption: the encoder needs some seconds. Connected to a sender that runs already it counts none.
@@ -191,7 +192,7 @@ For professional AV-over-IP devices that follow the technical recommendations TR
   - Connect the second port to a second switch, with addresses of another subnet. Each network carries the full bit rate.
   - One network may be up to 10 ms behind the other. Receiving takes 12 ms longer with two ports.
   - NMOS and the PTP clock use the first port. While that network is down the streams go on, but no controller reaches the server.
-  - Changing one of the two paths over NMOS restarts the stream, so the picture stops for a moment.
+  - Changing one of the two paths of a sender over NMOS leaves the other path alone. At a receiver it restarts the channel's input, so picture and sound stop for a moment.
   - When senders are in other subnets behind a router, Linux may refuse packets on the second port. Set `net.ipv4.conf.<port>.rp_filter=2` then.
 - **Not supported:** content protection (HDCP; such streams are refused with a message), USB and serial data, InfoFrames, more than one picture and one sound stream per channel. H.265 encoded by an Intel or AMD chip carries no buffer timing data (HRD), because the driver does not write any.
 

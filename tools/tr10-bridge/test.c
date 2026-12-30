@@ -615,6 +615,33 @@ static void test_anc(void) {
     }
 }
 
+// The file with the addresses of the sent streams.
+static void test_places(void) {
+    const char *file = "/tmp/tr10-test-places";
+    struct { const char *text; bool ok; } t[] = {
+        {"video 7 on 239.1.1.1:5004 239.1.1.2:5006 /a b/out-1\naudio 0 off - - -\n", true},
+        {"", true},
+        {"video 7 on - - -\n", false}, // on, but nowhere
+        {"video 7 maybe 239.1.1.1:5004 - -\n", false},
+        {"video 7 on 239.1.1.1:80 - -\n", false},
+        {"smell 7 on 239.1.1.1:5004 - -\n", false},
+        {"video 7 on 239.1.1.1:5004\n", false},
+    };
+    target_t p[KINDS];
+    struct stat known = {0};
+    for (size_t i = 0; i < sizeof t / sizeof *t; i++) {
+        FILE *f = fopen(file, "w");
+        CHECK(f && fputs(t[i].text, f) >= 0 && fclose(f) == 0);
+        CHECK(read_places(file, p) == t[i].ok);
+        if (i) continue;
+        CHECK(p[VIDEO].given && p[VIDEO].on && p[VIDEO].number == 7 && !strcmp(p[VIDEO].key, "/a b/out-1"));
+        CHECK(p[VIDEO].to[1].sin_port == htons(5006) && p[AUDIO].given && !p[AUDIO].on && !*p[AUDIO].key && !p[DATA].given);
+        CHECK(file_changed(file, &known) && !file_changed(file, &known));
+    }
+    unlink(file);
+    CHECK(!read_places(file, p) && !file_changed(file, &known));
+}
+
 int main(void) {
     test_aes3();
     test_anc();
@@ -679,6 +706,7 @@ int main(void) {
 
     if (pep_available()) test_pep();
     test_merge();
+    test_places();
     test_fec();
 
     { // the colour formats FFmpeg delivers

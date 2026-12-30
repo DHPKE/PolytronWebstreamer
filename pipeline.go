@@ -61,7 +61,8 @@ type running struct {
 
 	gpu, ndiGPU, omtGPU, tr10GPU gpuGuard // of the input and of the NDI, OMT and TR-10 senders
 
-	sent, received pathWatch // redundant TR-10 streams
+	places         tr10Places // where the TR-10 streams go
+	sent, received pathWatch  // redundant TR-10 streams
 }
 
 // gpuGuard keeps a graphics chip that stopped working from keeping a channel

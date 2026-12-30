@@ -155,19 +155,18 @@ func TestEncryptedSender(t *testing.T) {
 		t.Fatalf("%+v %+v", v, a)
 	}
 	args, err := m.tr10.sendKeys(cfg, c)
-	if err != nil || len(args) != 4 || args[0] != "--video-key" {
+	if err != nil || len(args) != 2 {
 		t.Fatal(args, err)
 	}
-	b, _ := os.ReadFile(args[1])
-	st, _ := os.Stat(args[1])
+	b, _ := os.ReadFile(args["video"])
+	st, _ := os.Stat(args["video"])
 	if key, _ := v.Privacy.key(testSecret); string(b) != fmt.Sprintf("%s %s 1 2 00 0000000000000000\n", key, v.Privacy.IV) || st.Mode().Perm() != 0o600 {
 		t.Errorf("%s %v", b, st.Mode())
 	}
 	// The helper notes how far it has counted; starting it again must not undo that.
-	os.WriteFile(args[1], []byte("counted"), 0o600)
-	mark := m.tr10.sendMark(cfg, c)
+	os.WriteFile(args["video"], []byte("counted"), 0o600)
 	again, _ := m.tr10.sendKeys(cfg, c)
-	if b, _ := os.ReadFile(args[1]); string(b) != "counted" || again[1] != args[1] || m.tr10.sendMark(cfg, c) != mark {
+	if b, _ := os.ReadFile(args["video"]); string(b) != "counted" || again["video"] != args["video"] {
 		t.Error("a new start changed the key file")
 	}
 	// Switched off and on, and another value of the key: a new version each time, and new files.
@@ -184,10 +183,10 @@ func TestEncryptedSender(t *testing.T) {
 		change()
 		w := m.tr10.describe(cfg, c)["video"]
 		now, err := m.tr10.sendKeys(cfg, c)
-		if seen[w.Privacy.KeyVersion] || err != nil || now[1] == args[1] || m.tr10.sendMark(cfg, c) == mark {
+		if seen[w.Privacy.KeyVersion] || err != nil || now["video"] == args["video"] {
 			t.Error(i, w.Privacy, now, err)
 		}
-		seen[w.Privacy.KeyVersion], mark = true, m.tr10.sendMark(cfg, c)
+		seen[w.Privacy.KeyVersion], args = true, now
 	}
 	if left, _ := filepath.Glob(filepath.Join(pepDir, "out-*")); len(left) != 2 { // one for each stream
 		t.Error("old key files stay:", left)
@@ -227,7 +226,7 @@ func TestEncryptionSurvivesRestart(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		b, _ := os.ReadFile(args[1])
+		b, _ := os.ReadFile(args["video"])
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		p, _ := s.privacy(cfg, c, "video")
@@ -330,7 +329,7 @@ func TestEncryptionOldSettings(t *testing.T) {
 	old.Channels[0].TR10.VideoOff = true
 	was := m.tr10.describe(m.store.get(), m.store.get().Channels[0])["video"]
 	version := was.Privacy.KeyVersion
-	m.tr10.sendMark(old, old.Channels[0])
+	m.tr10.sendKeys(old, old.Channels[0])
 	if now := m.tr10.describe(m.store.get(), m.store.get().Channels[0])["video"]; now.Privacy.KeyVersion != version {
 		t.Error("an old state of the settings gave the stream a new key")
 	}
@@ -342,7 +341,7 @@ func TestEncryptionOldSettings(t *testing.T) {
 	// Channels that are gone are forgotten, those that are there not.
 	pepKept.Streams["gone/video"] = &pepSender{}
 	m.store.update(func(c *Config) error { c.Channels[0].TR10.KeyID = "ffffffffffffffff"; return nil })
-	m.tr10.sendMark(m.store.get(), m.store.get().Channels[0])
+	m.tr10.sendKeys(m.store.get(), m.store.get().Channels[0])
 	if pepKept.Streams["gone/video"] != nil || pepKept.Streams["cam/video"] == nil || pepKept.Streams["cam/audio"] == nil {
 		t.Error(pepKept.Streams)
 	}
@@ -502,7 +501,7 @@ func TestKeysStayHidden(t *testing.T) {
 	v := m.tr10.describe(cfg, cfg.Channels[0])["video"]
 	key, _ := v.Privacy.key(testSecret)
 	args, _ := m.tr10.sendKeys(cfg, cfg.Channels[0])
-	texts["arguments"] = strings.Join(args, " ")
+	texts["arguments"] = fmt.Sprint(args)
 	for name, text := range texts {
 		if strings.Contains(strings.ToLower(text), testSecret) || strings.Contains(text, key) {
 			t.Error(name, "contains a key")

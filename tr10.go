@@ -192,7 +192,7 @@ func detectTR10(ctx context.Context) {
 		JXS     bool
 		PEP     bool
 	}
-	if err != nil || json.Unmarshal(jsonLine(out), &q) != nil || q.Version != 10 {
+	if err != nil || json.Unmarshal(jsonLine(out), &q) != nil || q.Version != 11 {
 		tr10Problem = "the tr10-bridge helper does not work or is of another version; build it again, see the README"
 		log.Printf("TR-10: %s", tr10Problem)
 		return
@@ -706,18 +706,27 @@ func tr10Describe(cfg Config, c Channel, f tr10Format, x tr10Facts) map[string]*
 func (m *Manager) applyTR10(cfg Config, c Channel, r *running) {
 	c.TR10 = m.tr10.output(c)
 	key := ""
-	if o := c.TR10; cfg.TR10.Enabled && tr10Ready && slices.ContainsFunc(o.kinds(), func(kind string) bool { return o.of(kind).on() }) {
+	if o := c.TR10; cfg.TR10.Enabled && tr10Ready && slices.ContainsFunc(tr10Kinds, func(kind string) bool { _, on := tr10Goes(cfg, kind, o); return on }) {
 		// Only the settings of the second port count, not whether it works: a
-		// new start would interrupt the path that still does.
-		key = fmt.Sprintf("tr10|%s|%s|%s|%+v|%s|%s|%d|%s|%s|%d|%+v|%s|%s", ptp.now().Device, ptp.now().refClock(), cfg.Encoder, o, tr10IP(cfg), cfg.TR10.SecondIP, multicastTTL(cfg), c.Name,
-			c.URL, c.Program, c.TR10In, cfg.InputIP, cfg.NDIDiscovery) + m.tr10.sendMark(cfg, c) + inputKeys(cfg, c, c.TR10.kinds())
+		// new start would interrupt the path that still does. What changes
+		// while the program runs is in tr10_places.go.
+		key = fmt.Sprintf("tr10|%s|%s|%s|%+v|%s|%s|%d|%s|%s|%d|%+v|%s|%s", ptp.now().Device, ptp.now().refClock(), cfg.Encoder, o.fixed(), tr10IP(cfg), cfg.TR10.SecondIP, multicastTTL(cfg), c.Name,
+			c.URL, c.Program, c.TR10In, cfg.InputIP, cfg.NDIDiscovery) + inputKeys(cfg, c, c.TR10.kinds())
 	}
 	if r.tr10 != nil && r.tr10.key != key {
 		r.tr10.stop()
 		r.tr10 = nil
 	}
-	if r.tr10 == nil && key != "" {
+	if key == "" {
+		return
+	}
+	if r.tr10 == nil {
 		r.tr10 = startProc(m.ctx, m.tr10Spec(key, cfg, c, r))
+		return
+	}
+	r.places.set(cfg, c)
+	if err := m.tr10Place(r); err != nil {
+		r.tr10.restart(err.Error())
 	}
 }
 
@@ -818,6 +827,7 @@ func (m *Manager) tr10Spec(key string, cfg Config, c Channel, r *running) procSp
 	var began time.Time // of a run that reads the input itself
 	early := 0          // such runs that ended soon, in a row
 	var chip time.Time  // of a run whose encoder is the graphics chip
+	r.places.set(cfg, c)
 	return procSpec{
 		key:   key,
 		label: c.ID + " TR-10",
@@ -830,17 +840,26 @@ func (m *Manager) tr10Spec(key string, cfg Config, c Channel, r *running) procSp
 			if info == nil {
 				return "", nil, errors.New("the channel has no picture yet")
 			}
+			cfg, c := r.places.get()
 			o := c.TR10
 			format = tr10FormatOf(o, *info)
-			speed := tr10Fastest(cfg, o.VideoPathOff)
 			args := append([]string{"send"}, tr10Ports(cfg)...)
 			args = append(args, "--ttl", strconv.Itoa(multicastTTL(cfg)), "--refclk", tr10RefClock(tr10MAC(cfg)))
 			if clock := ptp.now(); clock.Device != "" {
 				args = append(args, "--phc", clock.Device)
 			}
-			picture, sound, data := o.of("video").on(), o.of("audio").on(), o.of("data").on()
+			// Also streams a controller has switched off, so that nothing has to
+			// start anew when they come back; but they must not hold up the others.
+			picture, sound, data := o.of("video").wanted, o.of("audio").wanted, o.of("data").wanted
+			if picture {
+				if err := tr10Fits(cfg, o, format); err != nil && !o.VideoOff {
+					return "", nil, err
+				} else if err != nil {
+					picture = false
+				}
+			}
 			if sound && !r.hasAudio() && !picture {
-				if !data {
+				if !o.of("data").on() {
 					return "", nil, errors.New("the channel has no sound")
 				}
 				sound = false // without a picture the helper cannot fill in silence
@@ -860,14 +879,7 @@ func (m *Manager) tr10Spec(key string, cfg Config, c Channel, r *running) procSp
 				args = append(args, "--rate", fmt.Sprintf("%d/%d", format.N, format.D))
 			}
 			if picture {
-				if o.Video == "jxs" && !tr10JXS {
-					return "", nil, errors.New("the tr10-bridge helper was built without JPEG XS, see the README")
-				}
-				if need := tr10PortKbit(o, format) / 1000; speed > 0 && need > speed*95/100 {
-					return "", nil, fmt.Errorf("this picture needs about %d Mbit/s, the network port has %d", need, speed)
-				}
 				args = append(args, "--video", o.Video, "--size", fmt.Sprintf("%dx%d", format.W, format.H), "--bpp", fmt.Sprint(o.bpp()))
-				args = append(args, tr10SendTo(cfg, "video", o)...)
 				colorimetry, tcs := tr10Colorimetry(*info)
 				args = append(args, "--colorimetry", colorimetry, "--tcs", tcs)
 				hw := m.pickEncoder(m.store.get().Encoder)
@@ -886,9 +898,6 @@ func (m *Manager) tr10Spec(key string, cfg Config, c Channel, r *running) procSp
 						chip = time.Now()
 					}
 					kbit := tr10CodedKbit(o, format)
-					if most := tr10MaxKbit(o.Video); kbit > most {
-						return "", nil, fmt.Errorf("this format allows at most %d Mbit/s", most/1000)
-					}
 					enc := append([]string{*ffmpegPath}, tr10Encoder(encoder, o.Video, format, kbit, tr10Look(*info))...)
 					args = append(append(args, "--sampling", "YCbCr-4:2:0", "--kbit", strconv.Itoa(kbit), "--encoder", strconv.Itoa(len(enc))), enc...)
 				}
@@ -915,7 +924,6 @@ func (m *Manager) tr10Spec(key string, cfg Config, c Channel, r *running) procSp
 				if o.FEC {
 					args = append(args, "--audio-fec")
 				}
-				args = append(args, tr10SendTo(cfg, "audio", o)...)
 				// Without sound in the channel the helper sends silence.
 				if r.hasAudio() {
 					ff = append(ff, "-map", mapA, "-af", "aresample=async=1000:first_pts=0", "-ac", "2", "-ar", "48000",
@@ -927,7 +935,7 @@ func (m *Manager) tr10Spec(key string, cfg Config, c Channel, r *running) procSp
 				dataIn, noData = nil, errors.New("the input cannot be read a second time")
 			}
 			if data {
-				args = append(append(args, "--data", "smpte291"), tr10SendTo(cfg, "data", o)...)
+				args = append(args, "--data", "smpte291")
 				if dataIn != nil {
 					args = append(args, "--data-given")
 					if info.Width*format.H != info.Height*format.W {
@@ -941,12 +949,18 @@ func (m *Manager) tr10Spec(key string, cfg Config, c Channel, r *running) procSp
 			if !picture && !(sound && r.hasAudio()) { // FFmpeg has nothing to do, but keeps the input going
 				ff = append(ff, "-map", mapV, "-c", "copy", "-f", "null", "-")
 			}
-			keys, err := m.tr10.sendKeys(cfg, c)
-			if err != nil {
+			var kinds []string
+			for i, carried := range []bool{picture, sound, data} {
+				if carried {
+					kinds = append(kinds, tr10Kinds[i])
+				}
+			}
+			m.watchOutput(cfg, c)
+			r.places.carry(kinds, format)
+			if err := m.tr10Place(r); err != nil {
 				return "", nil, err
 			}
-			args = append(append(args, keys...), "--")
-			m.watchOutput(cfg, c)
+			args = append(args, "--places", placesFile(c.ID), "--")
 			m.watchData(cfg, c, r, noData)
 			path := *ffmpegPath
 			if direct && c.URL == tr10Scheme {
@@ -1000,6 +1014,8 @@ func (m *Manager) tr10Spec(key string, cfg Config, c Channel, r *running) procSp
 		},
 		onExit: func(detail string) {
 			r.sent.clear()
+			r.places.carry(nil, tr10Format{})
+			os.Remove(placesFile(c.ID))
 			r.mu.Lock()
 			r.noData = ""
 			r.mu.Unlock()

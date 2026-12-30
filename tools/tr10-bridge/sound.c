@@ -4,25 +4,19 @@
 // and the sound go on without a break.
 #include "bridge.h"
 #include <stdio.h>
-#include <sys/stat.h>
 #include <unistd.h>
-
-enum { LOOK_US = 20000 };
 
 static const char *file;
 static struct stat known;
 static atomic_int both; // in one value, so that left and right change together
 
 static bool look(void) {
-    struct stat st;
-    if (stat(file, &st)) return false;
-    if (st.st_ino == known.st_ino && st.st_mtim.tv_sec == known.st_mtim.tv_sec && st.st_mtim.tv_nsec == known.st_mtim.tv_nsec) return true;
+    if (!file_changed(file, &known)) return false;
     FILE *f = fopen(file, "r");
     int left, right;
     bool ok = f && fscanf(f, "%d %d", &left, &right) == 2 && left >= 0 && left <= 64 && right >= 0 && right <= 64;
     if (f) fclose(f);
     if (!ok) return false;
-    known = st;
     atomic_store(&both, right << 8 | left);
     return true;
 }

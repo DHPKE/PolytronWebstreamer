@@ -8,6 +8,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/uio.h>
 
@@ -64,10 +65,30 @@ typedef struct {
     pep_t *pep;
 } data_t; // ancillary data, see anc.c
 
+typedef enum { VIDEO, AUDIO, DATA, KINDS } kind_t;
+extern const char *const kinds[KINDS];
+
+// What the server wants of a sent stream.
+typedef struct {
+    bool given, on;
+    unsigned number; // another one: apply it again
+    struct sockaddr_in to[2]; // for each network port; without a port number: not over this one
+    char key[256]; // the file, empty: not encrypted
+} target_t;
+
 typedef struct {
     int ttl, dscp_video, dscp_audio;
     bool two; // there is a second port: what cannot be sent now is tried again, also for a stream with one path
+    struct in_addr port[2];
+    const char *places;   // the file with what follows, see places.c; NULL: it never changes
+    target_t place[KINDS]; // to begin with
 } net_t;
+
+// ---- where the streams of a sender go (places.c) ----
+bool read_places(const char *file, target_t p[KINDS]); // false: it cannot be used
+bool read_group(const char *s, struct sockaddr_in *to); // such as 239.255.40.1:5004
+#define LOOK_US 20000 // how often to look at the files the server replaces
+bool file_changed(const char *file, struct stat *known); // since the last look, which it notes in known
 
 // ---- the internal clock (nanoseconds, TAI) ----
 bool clock_open(const char *phc);      // "" or NULL: free running
@@ -152,6 +173,7 @@ int fec_rx_repair(fec_rx_t *f, int64_t now, void (*give)(void *ctx, const uint8_
 #define PEP_HEADER 20 // the most it adds to a packet
 bool pep_available(void);
 pep_t *pep_open(const char *path, bool sender); // NULL and a message when the key file cannot be used
+void pep_close(pep_t *p);
 size_t pep_clear(const char *codec, const uint8_t *payload, size_t len); // of a payload, how much stays readable
 // Puts a packet (RTP header, payload header, data) together, encrypted. Returns its size, 0: it must not be sent.
 size_t pep_seal(pep_t *p, bool full, const uint8_t *head, size_t head_len, const uint8_t *data, size_t len, size_t clear, uint8_t *out);

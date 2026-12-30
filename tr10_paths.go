@@ -171,22 +171,6 @@ func tr10Ports(cfg Config) []string {
 	return args
 }
 
-// tr10SendTo are the helper's options for where a stream goes.
-func tr10SendTo(cfg Config, kind string, o TR10Output) (args []string) {
-	s := o.of(kind)
-	group, group2, off := *s.groups[0], *s.groups[1], *s.pathOff
-	if tr10Second(cfg) == "" {
-		group2, off = "", [2]bool{}
-	}
-	if group != "" && !off[0] {
-		args = append(args, "--"+kind+"-group", group)
-	}
-	if group2 != "" && !off[1] {
-		args = append(args, "--"+kind+"-group2", group2)
-	}
-	return args
-}
-
 // secondWay completes the description of a sent stream.
 func (s *StreamInfo) secondWay(cfg Config, group string) {
 	ip, port, err := splitGroup(group, true)
@@ -242,6 +226,13 @@ func (w *pathWatch) clear() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.last, w.bad, w.told = nil, 0, false
+}
+
+// forget drops what is known about a stream that was switched or moved.
+func (w *pathWatch) forget(kind string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	delete(w.last, kind)
 }
 
 // note takes a report, every 5 seconds for each stream. A state that lasts is

@@ -5,7 +5,6 @@
 #define _GNU_SOURCE
 #include "bridge.h"
 #include <errno.h>
-#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,11 +28,10 @@ static struct {
     audio_t a;
     data_t d;
     bool has_video, has_audio, has_data, coded; // coded: H.264 or H.265
-    atomic_bool video_on, audio_on;
     char cname[64];
     int video_fd, audio_fd, burst_fd, data_fd; // pipes from FFmpeg
     bursts_t bursts;
-    atomic_llong frames, repeated, dropped, late, video_packets, audio_packets, data_packets, silent;
+    atomic_llong frames, repeated, dropped, late, silent;
     _Atomic double last_input;
 } tx;
 
@@ -110,8 +108,17 @@ typedef struct {
 } way_t;
 
 typedef struct {
+    kind_t kind;
     way_t way[2];
-    int ways, dscp;
+    atomic_int ways; // 0: the stream is off
+    int dscp;
+    bool on;
+    target_t place;          // as the server wants it; turning.m is held for this and 'key'
+    pep_t *key;             // for it, 'pep' of the stream until this thread has taken it over
+    atomic_uint asked;      // counts the changes
+    unsigned taken;         // of them
+    atomic_bool wanted;     // on, for those who prepare what is sent
+    atomic_llong total;     // packets since it was switched on
     uint32_t ssrc;
     uint16_t seq;
     uint32_t high; // the upper half of the raw format's long sequence number
@@ -124,6 +131,9 @@ typedef struct {
     fec_tx_t *fec; // NULL: without error correction
     bool each;     // which sends every packet twice
 } stream_t;
+static stream_t vs = {.kind = VIDEO}, as = {.kind = AUDIO}, ds = {.kind = DATA};
+
+static pep_t **pep_of(const stream_t *s) { return s->kind == VIDEO ? &tx.v.pep : s->kind == AUDIO ? &tx.a.pep : &tx.d.pep; }
 
 static bool open_way(way_t *w, int dscp, bool fec, bool quiet) {
     w->fd = open_sender(&tx.net, &w->path, 0, dscp, quiet);
@@ -132,26 +142,42 @@ static bool open_way(way_t *w, int dscp, bool fec, bool quiet) {
     return w->fd >= 0 && w->report_fd >= 0 && (w->fec_fd >= 0 || !fec);
 }
 
+// Opens the paths of a stream; what works is enough.
+static bool open_ways(stream_t *s, const path_t *path, int paths) {
+    bool any = false;
+    atomic_store(&s->ways, paths);
+    for (int k = 0; k < paths; k++) {
+        way_t *w = &s->way[k];
+        w->path = path[k];
+        bool ok = open_way(w, s->dscp, s->fec, tx.net.two);
+        int why = errno;
+        w->broken = !ok;
+        w->tried = mono();
+        atomic_store(&w->works, ok);
+        atomic_store(&w->errors, 0);
+        any |= ok;
+        errno = why;
+    }
+    return any;
+}
+
 static bool open_stream(stream_t *s, const path_t *path, int paths, int dscp) {
     uint32_t r[2];
     if (getrandom(r, sizeof r, 0) != sizeof r) return false;
     s->ssrc = r[0];
     s->seq = (uint16_t)r[1];
-    s->ways = paths;
     s->dscp = dscp;
-    bool any = false;
-    for (int k = 0; k < paths; k++) {
-        way_t *w = &s->way[k];
-        w->path = path[k];
-        bool ok = open_way(w, dscp, s->fec, tx.net.two);
-        int why = errno;
-        w->broken = !ok;
-        w->tried = mono();
-        atomic_store(&w->works, ok);
-        any |= ok;
-        errno = why;
-    }
-    return any;
+    s->place = tx.net.place[s->kind];
+    s->key = *pep_of(s);
+    s->on = s->place.on;
+    atomic_store(&s->wanted, s->on);
+    return s->on && open_ways(s, path, paths);
+}
+
+static void close_way(way_t *w) {
+    if (w->fd >= 0) close(w->fd);
+    if (w->report_fd >= 0) close(w->report_fd);
+    if (w->fec_fd >= 0) close(w->fec_fd);
 }
 
 // With two ports, opens a path that fails again, once a second. The thread that
@@ -163,9 +189,7 @@ static void mend(stream_t *s) {
         way_t *w = &s->way[k];
         if (!w->broken || t - w->tried < SEC) continue;
         w->tried = t;
-        if (w->fd >= 0) close(w->fd);
-        if (w->report_fd >= 0) close(w->report_fd);
-        if (w->fec_fd >= 0) close(w->fec_fd);
+        close_way(w);
         w->broken = !open_way(w, s->dscp, s->fec, true);
         if (w->broken) atomic_store(&w->works, false);
     }
@@ -245,6 +269,67 @@ static void send_report(stream_t *s, int64_t tai, uint32_t rtp) {
         if (tx.net.two) failed(w, 1);
         else atomic_fetch_add(&w->errors, 1);
     }
+}
+
+// ---- switched or moved while it runs ----
+
+// Only the stream that changes notices: the thread that sends it takes over
+// what the server wants, between two pictures or packets.
+static pthread_mutex_t turning = PTHREAD_MUTEX_INITIALIZER;
+
+// Asks for it. Runs in the thread that reads the file. False: the key file is
+// not there. The server has replaced it already and will say so in a moment.
+static bool turn(stream_t *s, const target_t *to) {
+    if (!*to->key != !s->key) { complain("the encryption of a stream cannot be switched while it runs"); _exit(1); }
+    pep_t *key = s->key;
+    if (*to->key && strcmp(to->key, s->place.key) && access(to->key, F_OK)) return false;
+    if (strcmp(to->key, s->place.key) && !(key = pep_open(to->key, true))) _exit(1); // nothing goes out without the right key
+    pthread_mutex_lock(&turning);
+    if (key != s->key && s->key != *pep_of(s)) pep_close(s->key); // it was never used
+    s->key = key;
+    s->place = *to;
+    atomic_fetch_add(&s->asked, 1);
+    atomic_store(&s->wanted, to->on);
+    pthread_mutex_unlock(&turning);
+    return true;
+}
+
+static bool turned(const stream_t *s) { return atomic_load(&s->asked) != s->taken; }
+static void describe(stream_t *s);
+
+// Returns whether receivers have to begin anew.
+static bool take_over(stream_t *s) {
+    if (!turned(s)) return false;
+    pep_t **pep = pep_of(s), *old = NULL;
+    path_t path[2] = {0};
+    int paths = 0;
+    pthread_mutex_lock(&turning);
+    target_t to = s->place;
+    s->taken = atomic_load(&s->asked);
+    if (s->key != *pep) {
+        old = *pep;
+        *pep = s->key;
+    }
+    pthread_mutex_unlock(&turning);
+    for (int k = 0; k < 2; k++)
+        if (to.on && to.to[k].sin_port) path[paths++] = (path_t){.to = to.to[k], .ifaddr = tx.net.port[k]};
+    bool stays = false; // a path does: those who receive it notice nothing
+    for (int k = 0; k < paths; k++)
+        for (int j = 0; j < s->ways; j++)
+            stays |= path[k].ifaddr.s_addr == s->way[j].path.ifaddr.s_addr && !memcmp(&path[k].to, &s->way[j].path.to, sizeof path[k].to);
+    bool anew = to.on && (old || !stays);
+    for (int k = 0; k < s->ways; k++) close_way(&s->way[k]);
+    if (old) {
+        pep_close(old);
+        describe(s);
+        s->changes++;
+    }
+    if (s->fec) fec_tx_drop(s->fec);
+    if (to.on != s->on) atomic_store(&s->total, 0);
+    s->on = to.on;
+    if (!s->on) atomic_store(&s->ways, 0);
+    else if (!open_ways(s, path, paths) && !tx.net.two) _exit(1); // open_sender has said why
+    return anew;
 }
 
 // How a picture is cut into packets. The size of a picture never changes, so
@@ -391,7 +476,7 @@ static void send_picture(stream_t *s, packet_t *p, int count, const uint8_t *dat
     }
     s->level = level;
     s->level_time = last;
-    atomic_fetch_add(&tx.video_packets, count);
+    atomic_fetch_add(&s->total, count);
 }
 
 // ---- pictures ----
@@ -548,7 +633,11 @@ static void *encode_video(void *arg) {
     for (int64_t n = tick_after(clock_tai() + vid.lead); !atomic_load(&stopping); n++) {
         n = wait_tick(n, &generation, &c);
         int64_t media;
-        if (!media_at(tick_time(n), &media) || !atomic_load(&tx.video_on)) continue;
+        if (!atomic_load(&vs.wanted)) { // begins with a new picture, not with the last one before
+            c.before = slot = -1;
+            continue;
+        }
+        if (!media_at(tick_time(n), &media)) continue;
         pthread_mutex_lock(&vid.m);
         frame_t *best = choose(&c, n, media);
         if (!best) {
@@ -598,13 +687,15 @@ static void *send_video(void *arg) {
             n = next;
         }
         int64_t t = tick_time(n);
+        take_over(s);
         sleep_until(t);
         pthread_mutex_lock(&vid.m);
-        if (vid.tick[n % TICKS] == n) vid.sending = vid.tick_out[n % TICKS];
+        if (!s->on) vid.sending = -1;
+        else if (vid.tick[n % TICKS] == n) vid.sending = vid.tick_out[n % TICKS];
         else if (vid.sending >= 0) atomic_fetch_add(&tx.late, 1); // not ready: the one before again
         int slot = vid.sending;
         pthread_mutex_unlock(&vid.m);
-        if (slot < 0 || !atomic_load(&tx.video_on)) continue;
+        if (slot < 0) continue;
         uint32_t rtp = (uint32_t)muldiv(n, (int64_t)VIDEO_CLOCK * tx.v.rd, tx.v.rn);
         if (!enc.raw) jxs_timecode(vid.out[slot].data, t, &tx.v);
         send_report(s, t, rtp);
@@ -650,6 +741,13 @@ static void *feed_encoder(void *arg) {
     for (int64_t n = tick_after(clock_tai() + vid.lead); !atomic_load(&stopping); n++) {
         n = wait_tick(n, &generation, &c);
         int64_t media;
+        if (!atomic_load(&vs.wanted)) { // it rests, and may keep a picture back meanwhile: that is no fault
+            c.before = -1;
+            pthread_mutex_lock(&cod.m);
+            cod.heard = now();
+            pthread_mutex_unlock(&cod.m);
+            continue;
+        }
         if (!media_at(tick_time(n), &media)) continue;
         pthread_mutex_lock(&vid.m);
         frame_t *best = choose(&c, n, media);
@@ -705,14 +803,18 @@ static void *send_coded(void *arg) {
     bool waiting = true; // for a picture receivers can start with
     realtime(20);
     for (;; cod.sent++) {
-        pthread_mutex_lock(&cod.m);
-        pthread_cond_broadcast(&cod.change);
-        while (cod.filled == cod.sent) pthread_cond_wait(&cod.change, &cod.m);
-        pthread_mutex_unlock(&cod.m);
+        for (bool more = false; !more;) {
+            pthread_mutex_lock(&cod.m);
+            pthread_cond_broadcast(&cod.change);
+            while (cod.filled == cod.sent && !turned(s)) pthread_cond_wait(&cod.change, &cod.m);
+            more = cod.filled != cod.sent;
+            pthread_mutex_unlock(&cod.m);
+            waiting |= take_over(s);
+        }
         unit_t *u = &cod.unit[cod.sent % UNITS];
         int64_t t = tick_time(u->tick), ahead = t - clock_tai();
         coded_info info;
-        if (!atomic_load(&tx.video_on) || ahead > SEC || ahead < -SEC) waiting = true;
+        if (!s->on || ahead > SEC || ahead < -SEC) waiting = true;
         else if (waiting && u->key && coded_look(&tx.v, u->data, u->len, &info)) {
             size_t n = video_block(s->block, &tx.v, 0, 0);
             s->block_len = n + coded_block(s->block + n, &tx.v, &info);
@@ -816,7 +918,7 @@ static void *read_audio(void *arg) {
         w += (int64_t)(part / frame);
         part %= frame;
         atomic_store(&snd.written, w);
-        if (!tx.has_video) atomic_store(&tx.last_input, now());
+        if (!tx.has_video || !atomic_load(&vs.wanted)) atomic_store(&tx.last_input, now()); // a picture nobody wants may stand still
         arrived(muldiv(w, SEC, AUDIO_CLOCK), 0);
     }
     if (tx.has_video) return NULL; // the picture may go on alone
@@ -881,8 +983,7 @@ static void aes3_out(stream_t *s, int64_t n, int64_t next, const uint32_t x[2], 
         if (data != bur.data || !bur.status[0]) {
             aes3_status(bur.status, bur.data = data);
             tx.a.bits = data ? 16 : 24;
-            s->block_len = audio_block(s->block, &tx.a);
-            s->block_len += pep_block(s->block + s->block_len, tx.a.pep);
+            describe(s);
             s->changes++;
         }
     }
@@ -916,6 +1017,12 @@ static void *send_audio(void *arg) {
     bool placed = false;
     for (int64_t n = muldiv(clock_tai(), AUDIO_CLOCK, SEC * per) + 1; !atomic_load(&stopping); n++) {
         int64_t t = muldiv(n * per, SEC, AUDIO_CLOCK);
+        if (take_over(s)) {
+            sent = 0; // a report first
+            bur.word = 0; // the rest of a burst is of no use
+            bur.data = bur.any = false;
+            bur.status[0] = 0; // describe it anew
+        }
         if (generation != clock_generation() || t < clock_tai() - SEC / 10) {
             generation = clock_generation();
             n = muldiv(clock_tai(), AUDIO_CLOCK, SEC * per) + 1;
@@ -924,7 +1031,7 @@ static void *send_audio(void *arg) {
         }
         sleep_until(t);
         int64_t media;
-        if (!media_at(t, &media) || !atomic_load(&tx.audio_on)) continue;
+        if (!media_at(t, &media) || !s->on) continue;
         int64_t want = muldiv(media, AUDIO_CLOCK, SEC), w = atomic_load(&snd.written);
         int64_t off = want - next;
         since += per;
@@ -966,7 +1073,7 @@ static void *send_audio(void *arg) {
         size_t n_out = size;
         if (tx.a.pep && !(n_out = pep_seal(tx.a.pep, true, packet, size, NULL, 0, 0, sealed))) { complain("the stream cannot be encrypted"); _exit(1); }
         s->octets += (uint32_t)(size - 12);
-        atomic_fetch_add(&tx.audio_packets, 1);
+        atomic_fetch_add(&s->total, 1);
         send_one(s, (struct iovec){tx.a.pep ? sealed : packet, n_out}, tx.a.ptime_us * 500LL); // its copy half a packet later
     }
     return NULL;
@@ -1023,7 +1130,12 @@ static void *send_data(void *arg) {
             c.fixed = false;
         }
         int64_t t = tick_time(n), media;
+        take_over(s);
         sleep_until(t);
+        if (!s->on) {
+            anc.taken = anc.put; // it would be old when the stream comes back
+            continue;
+        }
         bool on = media_at(t, &media);
         int64_t picture = on ? nearest(&c, n, media) : 0;
         send_report(s, t, tick_rtp(n));
@@ -1045,7 +1157,7 @@ static void *send_data(void *arg) {
             size = 12 + ANC_HEAD + len;
             s->octets += (uint32_t)(ANC_HEAD + len);
             if (tx.d.pep && !(size = pep_seal(tx.d.pep, true, packet, size, NULL, 0, ANC_HEAD, sealed))) { complain("the stream cannot be encrypted"); _exit(1); }
-            atomic_fetch_add(&tx.data_packets, 1);
+            atomic_fetch_add(&s->total, 1);
             send_one(s, (struct iovec){tx.d.pep ? sealed : packet, size}, 0);
         }
     }
@@ -1054,43 +1166,43 @@ static void *send_data(void *arg) {
 
 // ---- running ----
 
-// Lines from the server: a stream is switched on or off (NMOS), or the
-// network has a new reference clock.
-static void read_commands(void) {
-    static char line[256];
-    static size_t have;
-    static bool ended;
-    struct pollfd p = {.fd = 0, .events = POLLIN};
-    while (!ended && poll(&p, 1, 0) > 0) {
-        char c;
-        if (read(0, &c, 1) != 1) { ended = true; return; }
-        if (c != '\n') {
-            if (have < sizeof line - 1) line[have++] = c;
-            continue;
+// Waits for the server to switch or move a stream.
+static void *follow_places(void *arg) {
+    static target_t was[KINDS], is[KINDS];
+    memcpy(was, tx.net.place, sizeof was);
+    stream_t *const of[KINDS] = {&vs, &as, &ds};
+    const bool has[KINDS] = {tx.has_video, tx.has_audio, tx.has_data};
+    struct stat known = {0};
+    for (int missed = 0;; usleep(LOOK_US)) {
+        if (!file_changed(tx.net.places, &known) || !read_places(tx.net.places, is)) continue;
+        bool all = true;
+        for (int k = 0; k < KINDS; k++) {
+            if (!has[k] || !is[k].given || !memcmp(&is[k], &was[k], sizeof is[k])) continue;
+            if (turn(of[k], &is[k])) was[k] = is[k];
+            else all = false;
         }
-        line[have] = 0;
-        have = 0;
-        if (strcmp(line, "video on") == 0) atomic_store(&tx.video_on, true);
-        else if (strcmp(line, "video off") == 0) atomic_store(&tx.video_on, false);
-        else if (strcmp(line, "audio on") == 0) atomic_store(&tx.audio_on, true);
-        else if (strcmp(line, "audio off") == 0) atomic_store(&tx.audio_on, false);
-        else if (strncmp(line, "refclk ", 7) == 0) info_clock(line + 7, NULL);
+        if (all) missed = 0;
+        else if (++missed > SEC / 1000 / LOOK_US) { complain("the key file of a stream is missing"); _exit(1); }
+        else memset(&known, 0, sizeof known); // look again
+        pthread_mutex_lock(&cod.m); // it may be waiting for a picture
+        pthread_cond_broadcast(&cod.change);
+        pthread_mutex_unlock(&cod.m);
     }
+    return arg;
 }
 
 static bool stalled;
-static stream_t vs, as, ds;
 
-static void tell_paths(const char *kind, stream_t *s) {
+static void tell_paths(stream_t *s) {
     if (s->ways < 2) return;
     bool works[2];
     for (int k = 0; k < 2; k++) { // a path that drops packets is no protection, even when some get through
         way_t *w = &s->way[k];
         long long errors = atomic_load(&w->errors);
-        works[k] = atomic_load(&w->works) && errors == w->told;
+        works[k] = atomic_load(&w->works) && errors <= w->told;
         w->told = errors;
     }
-    emit("{\"event\":\"sent_paths\",\"kind\":\"%s\",\"path_errors\":[%lld,%lld],\"works\":[%s,%s],\"protected\":%s}", kind,
+    emit("{\"event\":\"sent_paths\",\"kind\":\"%s\",\"path_errors\":[%lld,%lld],\"works\":[%s,%s],\"protected\":%s}", kinds[s->kind],
          atomic_load(&s->way[0].errors), atomic_load(&s->way[1].errors), works[0] ? "true" : "false", works[1] ? "true" : "false",
          works[0] && works[1] ? "true" : "false");
 }
@@ -1098,15 +1210,14 @@ static void tell_paths(const char *kind, stream_t *s) {
 static long long errors_of(const stream_t *s) { return atomic_load(&s->way[0].errors) + atomic_load(&s->way[1].errors); }
 
 // How each stream is doing, for NMOS (nmos_monitor.go).
-static void tell_health(const char *kind, const stream_t *s, long long packets, long long late) {
-    emit("{\"event\":\"sent_health\",\"kind\":\"%s\",\"packets\":%lld,\"late\":%lld,\"path_errors\":[%lld,%lld],\"works\":[%s,%s]}", kind, packets, late,
+static void tell_health(const stream_t *s, long long late) {
+    emit("{\"event\":\"sent_health\",\"kind\":\"%s\",\"packets\":%lld,\"late\":%lld,\"path_errors\":[%lld,%lld],\"works\":[%s,%s]}", kinds[s->kind], atomic_load(&s->total), late,
          atomic_load(&s->way[0].errors), atomic_load(&s->way[1].errors),
          atomic_load(&s->way[0].works) ? "true" : "false", atomic_load(&s->way[1].works) ? "true" : "false");
 }
 
 static void watch(void) {
     static double told, health;
-    read_commands();
     double t = now();
     if ((tx.has_video || tx.has_audio) && t - atomic_load(&tx.last_input) > STALL) {
         complain("no new %s for %d seconds", tx.has_video ? "picture" : "sound", STALL);
@@ -1127,19 +1238,28 @@ static void watch(void) {
     }
     if (t - health >= 1) {
         health = t;
-        if (tx.has_video) tell_health("video", &vs, atomic_load(&tx.video_packets), atomic_load(&tx.late));
-        if (tx.has_audio) tell_health("audio", &as, atomic_load(&tx.audio_packets), 0);
-        if (tx.has_data) tell_health("data", &ds, atomic_load(&tx.data_packets), 0);
+        if (tx.has_video) tell_health(&vs, atomic_load(&tx.late));
+        if (tx.has_audio) tell_health(&as, 0);
+        if (tx.has_data) tell_health(&ds, 0);
     }
     if (t - told < 5) return;
     told = t;
     emit("{\"event\":\"stats\",\"frames\":%lld,\"repeated\":%lld,\"dropped\":%lld,\"late\":%lld,"
          "\"video_packets\":%lld,\"audio_packets\":%lld,\"silent\":%lld,\"errors\":%lld}",
          atomic_load(&tx.frames), atomic_load(&tx.repeated), atomic_load(&tx.dropped), atomic_load(&tx.late),
-         atomic_load(&tx.video_packets), atomic_load(&tx.audio_packets), atomic_load(&tx.silent), errors_of(&vs) + errors_of(&as) + errors_of(&ds));
-    tell_paths("video", &vs);
-    tell_paths("audio", &as);
-    tell_paths("data", &ds);
+         atomic_load(&vs.total), atomic_load(&as.total), atomic_load(&tx.silent), errors_of(&vs) + errors_of(&as) + errors_of(&ds));
+    tell_paths(&vs);
+    tell_paths(&as);
+    tell_paths(&ds);
+}
+
+// The blocks that describe a stream in its reports. For H.264 and H.265
+// send_coded does it, because they depend on the picture.
+static void describe(stream_t *s) {
+    if (s->kind == VIDEO && tx.coded) return;
+    // Nothing about ancillary data itself (TR-10-4 section 10).
+    size_t n = s->kind == VIDEO ? video_block(s->block, &tx.v, enc.ppih, enc.plev) : s->kind == AUDIO ? audio_block(s->block, &tx.a) : 0;
+    s->block_len = n + pep_block(s->block + n, *pep_of(s));
 }
 
 int run_send(const net_t *n, video_t *v, audio_t *a, data_t *d, bursts_t bursts, char **ffmpeg, char **encoder) {
@@ -1160,8 +1280,6 @@ int run_send(const net_t *n, video_t *v, audio_t *a, data_t *d, bursts_t bursts,
         tx.v.rn = d->rn; // also without a picture
         tx.v.rd = d->rd;
     }
-    atomic_store(&tx.video_on, true);
-    atomic_store(&tx.audio_on, true);
     // One name for both streams of a source; random, so it tells nothing (RFC 7022).
     if (getrandom(r, sizeof r, 0) != sizeof r) return 1;
     snprintf(tx.cname, sizeof tx.cname, "%08x%08x%08x", r[0], r[1], r[2]);
@@ -1171,12 +1289,11 @@ int run_send(const net_t *n, video_t *v, audio_t *a, data_t *d, bursts_t bursts,
         vs.each = v->fec && (tx.coded || (int64_t)vid.count * v->rn / v->rd < FEC_FAST);
         if (v->fec && !(vs.fec = fec_tx_open(vs.each))) return 1;
         any = open_stream(&vs, v->path, v->paths, n->dscp_video);
-        if (!any && !n->two) return 1;
+        if (!any && !n->two && n->place[VIDEO].on) return 1;
         if (tx.coded && !open_coded(encoder)) return 1;
     }
     if (v && !tx.coded) {
-        vs.block_len = video_block(vs.block, v, enc.ppih, enc.plev);
-        vs.block_len += pep_block(vs.block + vs.block_len, v->pep);
+        describe(&vs);
         // Bit rate on the wire with IP, UDP and RTP, as the SDP wants it (ST 2110-22 section 7.3).
         int64_t bytes = 0;
         for (int i = 0; i < vid.count; i++) bytes += vid.packets[i].len + vid.packets[i].head_len + 28 + (v->pep ? i ? 8 : 20 : 0);
@@ -1187,17 +1304,16 @@ int run_send(const net_t *n, video_t *v, audio_t *a, data_t *d, bursts_t bursts,
         if ((tx.bursts = bursts) && !(bur.of = calloc(BURSTS, sizeof *bur.of))) return 1;
         if (!(snd.ring = calloc(RING, (size_t)a->channels * 4)) || (a->fec && !(as.fec = fec_tx_open(true)))) return 1;
         bool ok = open_stream(&as, a->path, a->paths, n->dscp_audio);
-        if (!ok && !n->two) return 1;
+        if (!ok && !n->two && n->place[AUDIO].on) return 1;
         any |= ok;
-        as.block_len = audio_block(as.block, a);
-        as.block_len += pep_block(as.block + as.block_len, a->pep);
+        describe(&as);
     }
     if (d) {
         if (!(anc.of = calloc(ANCS, sizeof *anc.of)) || (d->fec && !(ds.fec = fec_tx_open(true)))) return 1;
         bool ok = open_stream(&ds, d->path, d->paths, n->dscp_video);
-        if (!ok && !n->two) return 1;
+        if (!ok && !n->two && n->place[DATA].on) return 1;
         any |= ok;
-        ds.block_len = pep_block(ds.block, d->pep); // nothing about the data itself (TR-10-4 section 10)
+        describe(&ds);
     }
     if (!any) { complain("neither of the two network ports can send"); return 1; }
     signal(SIGPIPE, SIG_IGN); // a write to an encoder that ended then just fails
@@ -1210,7 +1326,7 @@ int run_send(const net_t *n, video_t *v, audio_t *a, data_t *d, bursts_t bursts,
     tx.burst_fd = fds[2];
     tx.data_fd = fds[count - 1];
     atomic_store(&tx.last_input, now());
-    pthread_t t[9];
+    pthread_t t[10];
     int k = 0, bad = 0;
     if (v) {
         bad |= pthread_create(&t[k++], NULL, read_video, NULL);
@@ -1227,6 +1343,7 @@ int run_send(const net_t *n, video_t *v, audio_t *a, data_t *d, bursts_t bursts,
         if (d->given) bad |= pthread_create(&t[k++], NULL, read_data, NULL);
         bad |= pthread_create(&t[k++], NULL, send_data, &ds);
     }
+    if (n->places) bad |= pthread_create(&t[k++], NULL, follow_places, NULL);
     if (bad) { complain("cannot start a thread"); return 1; }
     int code = wait_ffmpeg(watch);
     if (stalled) code = 3;
