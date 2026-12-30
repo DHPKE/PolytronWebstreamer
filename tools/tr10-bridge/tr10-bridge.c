@@ -7,7 +7,8 @@
 //   tr10-bridge probe   [the same options]                                          --if ADDR
 //
 // FFmpeg writes (send) raw pictures to descriptor 3 and s32le sound with 48 kHz
-// to 4, or reads (receive) them from 5 and 6. The server reads the JSON lines on
+// to 4, or reads (receive) them from 5 and 6. With --bursts ts it also writes
+// undecoded AC-3 as MPEG-TS to 7. The server reads the JSON lines on
 // stdout. For H.264 and H.265 a second FFmpeg encodes (send --encoder, see
 // send.c), and the receiving one gets MPEG-TS instead of raw pictures.
 // With --if2 and the options that end with 2 a stream takes a second path too,
@@ -21,7 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define BRIDGE_VERSION 8
+#define BRIDGE_VERSION 9
 
 static int usage(const char *wrong) {
     if (wrong) complain("wrong or missing: %s", wrong);
@@ -30,8 +31,9 @@ static int usage(const char *wrong) {
             "       tr10-bridge send|receive|probe --if ADDR [--ttl N] [--phc /dev/ptp0] [--refclk TEXT]\n"
             "         --video jxs|raw|h264|h265 --size WxH --rate N/D [--interlaced] [--bpp 4] [--in yuv420p|yuv422p|yuv422p10le|gbrp]\n"
             "         [--sampling YCbCr-4:2:2|RGB] [--colorimetry BT709] [--tcs SDR] [--range NARROW] --video-group ADDR:PORT [--video-source ADDR] [--video-pt 96]\n"
-            "         --audio L24|L16 [--channels 2] [--ptime 1000] [--order 'SMPTE2110.(ST)'] --audio-group ADDR:PORT [--audio-source ADDR] [--audio-pt 97]\n"
+            "         --audio L24|L16|AM824 [--channels 2] [--ptime 1000] [--order 'SMPTE2110.(ST)'] --audio-group ADDR:PORT [--audio-source ADDR] [--audio-pt 97]\n"
             "         [--kbit N --encoder COUNT ffmpeg ARGS...] [--params HEX] [--video-key FILE] [--audio-key FILE] [--video-fec] [--audio-fec] [--sound-map FILE] [-- ffmpeg ARGS...]\n"
+            "         AM824: [--bursts ts|helper] when sending, [--pass] [--decoder COUNT ffmpeg ARGS...] when receiving\n"
             "         for a second path: --if2 ADDR, --video-group2, --video-source2, --video-pt2, --audio-group2, --audio-source2, --audio-pt2\n");
     return 2;
 }
@@ -94,11 +96,13 @@ int main(int argc, char **argv) {
         return 0;
     }
     static video_t v = {.pt = VIDEO_PT, .input = "yuv420p", .bpp = 4, .sampling = "YCbCr-4:2:2", .colorimetry = "BT709", .tcs = "SDR", .range = "NARROW"};
-    static audio_t a = {.pt = AUDIO_PT, .channels = 2, .ptime_us = 1000, .order = "SMPTE2110.(ST)"};
+    static audio_t a = {.pt = AUDIO_PT, .channels = 2, .ptime_us = 1000};
     static net_t n = {.ttl = 16, .dscp_video = 36, .dscp_audio = 34};
     path_t vp[2] = {{.pt = VIDEO_PT}, {.pt = VIDEO_PT}}, ap[2] = {{.pt = AUDIO_PT}, {.pt = AUDIO_PT}};
     struct in_addr port[2] = {0};
-    char **encoder = NULL;
+    char **coder = NULL; // a second FFmpeg: the encoder of the pictures, or the decoder of the sound
+    bursts_t bursts = NO_BURSTS;
+    bool pass = false;
     const char *phc = NULL, *refclk = "localmac=00-00-00-00-00-00";
     int i = 2;
     for (; i < argc; i++) {
@@ -107,6 +111,7 @@ int main(int argc, char **argv) {
         if (strcmp(o, "--interlaced") == 0) { v.interlaced = true; continue; }
         if (strcmp(o, "--video-fec") == 0) { v.fec = true; continue; }
         if (strcmp(o, "--audio-fec") == 0) { a.fec = true; continue; }
+        if (strcmp(o, "--pass") == 0) { pass = true; continue; }
         const char *x = i + 1 < argc ? argv[++i] : "";
         bool ok = false;
         size_t size = strlen(o);
@@ -120,12 +125,12 @@ int main(int argc, char **argv) {
         else if (strcmp(o, "--video") == 0) ok = TEXT(v.codec, x) && (!strcmp(x, "jxs") || !strcmp(x, "raw") || !strcmp(x, "h264") || !strcmp(x, "h265"));
         else if (strcmp(o, "--kbit") == 0) ok = (v.kbit = atoi(x)) >= 100 && v.kbit <= 1000000;
         else if (strcmp(o, "--params") == 0) ok = read_params(x);
-        else if (strcmp(o, "--encoder") == 0) { // its arguments, after their number
+        else if (strcmp(o, "--encoder") == 0 || strcmp(o, "--decoder") == 0) { // its arguments, after their number
             int count = atoi(x);
-            if ((ok = !encoder && count > 0 && count < argc - i - 1)) {
-                encoder = calloc((size_t)count + 1, sizeof *encoder);
-                if (!encoder) return 1;
-                for (int k = 0; k < count; k++) encoder[k] = argv[++i];
+            if ((ok = !coder && count > 0 && count <= argc - i - 1)) {
+                coder = calloc((size_t)count + 1, sizeof *coder);
+                if (!coder) return 1;
+                for (int k = 0; k < count; k++) coder[k] = argv[++i];
             }
         }
         else if (strcmp(o, "--in") == 0) ok = TEXT(v.input, x) && (!strcmp(x, "yuv420p") || !strcmp(x, "yuv422p") || !strcmp(x, "yuv422p10le") || !strcmp(x, "gbrp"));
@@ -138,7 +143,12 @@ int main(int argc, char **argv) {
         else if (strcmp(o, "--colorimetry") == 0) ok = TEXT(v.colorimetry, x);
         else if (strcmp(o, "--tcs") == 0) ok = TEXT(v.tcs, x);
         else if (strcmp(o, "--range") == 0) ok = TEXT(v.range, x);
-        else if (strcmp(o, "--audio") == 0) { a.bits = !strcmp(x, "L24") ? 24 : !strcmp(x, "L16") ? 16 : 0; ok = a.bits; }
+        else if (strcmp(o, "--audio") == 0) {
+            a.aes3 = !strcmp(x, "AM824");
+            a.bits = !strcmp(x, "L24") || a.aes3 ? 24 : !strcmp(x, "L16") ? 16 : 0;
+            ok = a.bits;
+        }
+        else if (strcmp(o, "--bursts") == 0) ok = (bursts = !strcmp(x, "ts") ? FROM_TS : !strcmp(x, "helper") ? FROM_HELPER : NO_BURSTS) != NO_BURSTS;
         else if (strcmp(o, "--channels") == 0) ok = (a.channels = atoi(x)) >= 1 && a.channels <= 64;
         else if (strcmp(o, "--ptime") == 0) ok = (a.ptime_us = atoi(x)) == 1000 || a.ptime_us == 125;
         else if (strcmp(o, "--sound-map") == 0) {
@@ -163,15 +173,18 @@ int main(int argc, char **argv) {
     if (!video && !audio) return usage("--video or --audio");
     if (video && (!v.w || !v.rn || !v.paths)) return usage("--size, --rate or --video-group");
     if (video && !strcmp(cmd, "send") && rgb != !strcmp(v.input, "gbrp")) return usage("--in for this --sampling");
-    if (video && !strcmp(cmd, "send") && is_coded(video) && (!encoder || !v.kbit || strcmp(v.input, "yuv420p"))) return usage("--encoder, --kbit or --in");
+    if (video && !strcmp(cmd, "send") && is_coded(video) && (!coder || !v.kbit || strcmp(v.input, "yuv420p"))) return usage("--encoder, --kbit or --in");
     if (video && !is_coded(video) && !strcmp(v.sampling, "YCbCr-4:2:0")) return usage("--sampling");
     if (video && !strcmp(v.codec, "jxs") && !jxs_available()) { complain("built without JPEG XS"); return 1; }
-    if (audio && (!a.paths || (int64_t)a.channels * a.bits / 8 * 48 * a.ptime_us / 1000 > 1440 - (a.pep ? PEP_HEADER : 0) - (a.fec && !strcmp(cmd, "send") ? FEC_HEADER : 0))) return usage("--audio-group, or too many channels");
-    if (a.mapped && !strcmp(cmd, "send") && a.channels != 2) return usage("--sound-map, which is for two channels");
+    if (!*a.order) strcpy(a.order, a.aes3 ? "SMPTE2110.(AES3)" : "SMPTE2110.(ST)");
+    if (audio && (!a.paths || (int64_t)a.channels * (a.aes3 ? 4 : a.bits / 8) * 48 * a.ptime_us / 1000 > 1440 - (a.pep ? PEP_HEADER : 0) - (a.fec && !strcmp(cmd, "send") ? FEC_HEADER : 0))) return usage("--audio-group, or too many channels");
+    if (a.aes3 && a.channels % 2) return usage("--channels, which must be even for AM824");
+    if ((bursts || pass) && !a.aes3) return usage("--audio AM824 for --bursts and --pass");
+    if ((a.mapped || a.aes3) && !strcmp(cmd, "send") && a.channels != 2) return usage("--channels, which must be 2 for this");
     if (!clock_open(phc)) return 1;
     info_clock(refclk, NULL);
-    if (strcmp(cmd, "send") == 0 && i < argc) return run_send(&n, video, audio, argv + i, encoder);
-    if (strcmp(cmd, "receive") == 0 && i < argc) return run_receive(video, audio, params, params_len, argc - i, argv + i);
+    if (strcmp(cmd, "send") == 0 && i < argc) return run_send(&n, video, audio, bursts, argv + i, coder);
+    if (strcmp(cmd, "receive") == 0 && i < argc) return run_receive(video, audio, params, params_len, coder, pass, argc - i, argv + i);
     if (strcmp(cmd, "probe") == 0) return run_probe(video, audio);
     return usage("command");
 }

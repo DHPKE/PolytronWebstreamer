@@ -458,6 +458,9 @@ func (n *NMOS) linkOffset(r NMOSReceiver) int {
 		wait = 12_000 // for the copy on the other path or the error correction (MERGE_WAIT in bridge.h)
 	}
 	if r.Kind == "audio" {
+		if r.Info.aes3() {
+			wait += 85_333 // LATE in receive.c
+		}
 		return 10_000 + wait
 	}
 	return int(int64(r.Info.RateD)*1_000_000/int64(max(r.Info.RateN, 1))) + 2000 + wait
@@ -658,7 +661,9 @@ func (n *NMOS) flow(s NMOSSender) obj {
 		"format": "urn:x-nmos:format:" + i.Kind, "media_type": mediaType(i)}
 	if i.Kind == "audio" {
 		f["sample_rate"] = obj{"numerator": i.Rate, "denominator": 1}
-		f["bit_depth"] = sampleDepth(i)
+		if !i.aes3() {
+			f["bit_depth"] = sampleDepth(i)
+		}
 		return f
 	}
 	f["grain_rate"] = obj{"numerator": i.RateN, "denominator": i.RateD}
@@ -712,9 +717,11 @@ func receiverCaps(r NMOSReceiver) obj {
 
 func receiverFormats(kind string, jxs bool) obj {
 	if kind == "audio" {
-		return obj{"media_types": []string{"audio/L24", "audio/L16"}, "constraint_sets": []obj{{
+		return obj{"media_types": []string{"audio/L24", "audio/L16", "audio/AM824"}, "constraint_sets": []obj{{
 			capFormat + "media_type": enum("audio/L24", "audio/L16"), capFormat + "channel_count": obj{"minimum": 1, "maximum": 64},
-			capFormat + "sample_rate": enum(rational(48000, 1)), capFormat + "sample_depth": enum(16, 24), capTransport + "packet_time": enum(1, 0.125)}}}
+			capFormat + "sample_rate": enum(rational(48000, 1)), capFormat + "sample_depth": enum(16, 24), capTransport + "packet_time": enum(1, 0.125)}, {
+			capFormat + "media_type": enum("audio/AM824"), capFormat + "channel_count": enum(2, 4, 6),
+			capFormat + "sample_rate": enum(rational(48000, 1)), capTransport + "packet_time": enum(1, 0.125)}}}
 	}
 	picture := func(media, sampling string, depth int) obj {
 		return obj{capFormat + "media_type": enum(media), capFormat + "color_sampling": enum(sampling), capFormat + "component_depth": enum(depth),
@@ -772,8 +779,12 @@ func (n *NMOS) versioned(id string, caps obj) obj {
 func (n *NMOS) senderCaps(s NMOSSender) obj {
 	i := s.Info
 	if i.Kind == "audio" {
-		return obj{"constraint_sets": []obj{{capFormat + "media_type": enum(mediaType(i)), capFormat + "channel_count": enum(i.Channels),
-			capFormat + "sample_rate": enum(rational(i.Rate, 1)), capFormat + "sample_depth": enum(sampleDepth(i)), capTransport + "packet_time": enum(float64(i.PtimeUS) / 1000)}}}
+		set := obj{capFormat + "media_type": enum(mediaType(i)), capFormat + "channel_count": enum(i.Channels),
+			capFormat + "sample_rate": enum(rational(i.Rate, 1)), capTransport + "packet_time": enum(float64(i.PtimeUS) / 1000)}
+		if !i.aes3() {
+			set[capFormat+"sample_depth"] = enum(sampleDepth(i))
+		}
+		return obj{"constraint_sets": []obj{set}}
 	}
 	sets := []obj{}
 	at := map[string]int{}
@@ -805,7 +816,10 @@ func parameters(i StreamInfo) map[string]any {
 	p := map[string]any{capFormat + "media_type": mediaType(i), capTransport + "hkep": i.HDCP, capTransport + "privacy": i.Encrypted}
 	if i.Kind == "audio" {
 		p[capFormat+"channel_count"], p[capFormat+"sample_rate"] = float64(i.Channels), float64(i.Rate)
-		p[capFormat+"sample_depth"], p[capTransport+"packet_time"] = float64(sampleDepth(i)), float64(i.PtimeUS)/1000
+		p[capTransport+"packet_time"] = float64(i.PtimeUS) / 1000
+		if !i.aes3() {
+			p[capFormat+"sample_depth"] = float64(sampleDepth(i))
+		}
 		return p
 	}
 	set := func(name string, v any, known bool) {

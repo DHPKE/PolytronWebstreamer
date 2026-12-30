@@ -1,7 +1,7 @@
 # make                      without JPEG XS
 # make SVT=/path/to/SVT-JPEG-XS   with it (built there as a static library, see README)
 CFLAGS ?= -O3 -Wall -Wextra
-SRC = wire.c merge.c fec.c pep.c jxs.c codec.c sound.c process.c send.c receive.c
+SRC = wire.c merge.c fec.c pep.c jxs.c codec.c sound.c aes3.c process.c send.c receive.c
 LIBS = -lpthread -lm
 # Encryption (TR-10-13) needs OpenSSL's libcrypto: make PEP="-DHAVE_PEP -lcrypto"
 LIBS += $(PEP)

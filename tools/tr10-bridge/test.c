@@ -404,7 +404,139 @@ static void test_fec(void) {
     }
 }
 
+// ---- AES3 ----
+
+static burst_t caught;
+static int bursts;
+static void catch(const burst_t *t) { caught = *t; bursts++; }
+static int frames;
+static void catch_frame(int64_t pts, const uint8_t *b, size_t n) { (void)pts; frames += dolby_frame(b, n) == n; }
+
+// An AC-3 frame with 192 kbit/s and a valid check sum at its end.
+static void make_ac3(uint8_t *b, unsigned seed) {
+    static const uint8_t head[8] = {0x0b, 0x77, 0, 0, 20, 8 << 3 | 1, 0x40, 0};
+    uint32_t crc = 0;
+    memcpy(b, head, 8);
+    for (int i = 8; i < 766; i++) b[i] = (uint8_t)(seed = seed * 1103515245 + 12345, seed >> 16);
+    for (int i = 2; i < 766; i++) {
+        crc ^= (uint32_t)b[i] << 8;
+        for (int k = 0; k < 8; k++) crc = (crc & 0x8000 ? crc << 1 ^ 0x8005 : crc << 1) & 0xffff;
+    }
+    put16(b + 766, crc);
+}
+
+static void test_aes3(void) {
+    // The two examples of EBU Tech 3250, and the words as the program of another maker writes them (with these descriptions).
+    uint8_t one[24] = {0x3d, 2, 0, 0, 2}, two[24] = {1};
+    aes3_crc(one);
+    aes3_crc(two);
+    CHECK(one[23] == 0x9b && two[23] == 0x32);
+    for (int data = 0; data < 2; data++) {
+        uint8_t status[24];
+        uint32_t h = 0;
+        aes3_status(status, data);
+        for (uint32_t n = 0; n < 400; n++)
+            for (uint32_t k = 0; k < 2; k++) {
+                h = (h ^ aes3_word(status, (int)(n % 192), k, data, n * 0x10307 + k * 0x5555)) * 0x9E3779B1;
+                h ^= h >> 15;
+            }
+        CHECK(h == (data ? 0x8d81e0b6 : 0x3fe2fcf6));
+    }
+    static uint8_t packed[DOLBY_PACKED];
+    uint8_t frame[768], back[4000], status[2][24];
+    burst_t t;
+    make_ac3(frame, 1);
+    CHECK(dolby_frame(frame, 8) == 768 && dolby_pack(frame, 768, packed) == 6144 && burst_ac3(&t, frame, 768));
+    CHECK(t.words == 388 && t.word[2] == 0x010100 && burst_type(&t) == BURST_AC3 && burst_samples(&t) == 1536);
+    CHECK(burst_bytes(&t, back, sizeof back) == 768 && !memcmp(back, frame, 768));
+    CHECK(!burst_ac3(&t, frame, 766));
+    { // Dolby Digital Plus: two frames of three blocks each, the second with a part for more channels; the length is in bytes
+        static uint8_t plus[3 * 256];
+        for (int i = 0; i < 3; i++) {
+            uint8_t *f = plus + i * 256;
+            uint32_t crc = 0;
+            memcpy(f, (const uint8_t[]){0x0b, 0x77, (uint8_t)(i == 2 ? 0x40 : 0), 127, 0x24, 16 << 3}, 6);
+            for (int k = 2; k < 254; k++) {
+                crc ^= (uint32_t)f[k] << 8;
+                for (int n = 0; n < 8; n++) crc = (crc & 0x8000 ? crc << 1 ^ 0x8005 : crc << 1) & 0xffff;
+            }
+            put16(f + 254, crc);
+        }
+        CHECK(dolby_pack(plus, 768, packed) == 2 * 24576 && !memcmp(packed, "\x72\xf8\x1f\x4e\x15\0\0\1\x77\x0b", 10));
+        CHECK(!memcmp(packed + 24576, "\x72\xf8\x1f\x4e\x15\0\0\2\x77\x0b", 10) && !dolby_pack(plus, 256, packed));
+    }
+    frame[400] ^= 1;
+    CHECK(!dolby_pack(frame, 768, packed) && !dolby_pack(frame, 767, packed));
+    frame[400] ^= 1;
+
+    // Sound, then Dolby, then sound: nothing of a burst counts as sound, also without the mark in the description.
+    aes3_status(status[0], false);
+    aes3_status(status[1], true);
+    for (int marked = 0; marked < 2; marked++) {
+        static aes3_t a;
+        a.burst = catch;
+        aes3_reset(&a);
+        bursts = 0;
+        int plain = 0, wrong = 0, back_at = 0, lost = 0;
+        for (int n = 0; n < 80000; n++) {
+            bool dolby = n >= 20000 && n < 50720;
+            int k = (n - 20000) % 1536 * 2;
+            uint32_t w[2] = {(uint32_t)n * 77777, (uint32_t)n * 33333};
+            if (dolby) for (int c = 0; c < 2; c++) w[c] = k + c < t.words ? t.word[k + c] : 0;
+            if (n == 29300) { aes3_lost(&a); lost = 480; }
+            if (lost) { lost--; continue; }
+            bool ok = aes3_take(&a, aes3_word(status[dolby && marked], n % 192, false, dolby, w[0]), aes3_word(status[dolby && marked], n % 192, true, dolby, w[1]), n);
+            plain += ok;
+            wrong += ok && dolby;
+            if (n > 50720 && ok && !back_at) back_at = n;
+        }
+        CHECK(!wrong && plain > 34000 && plain < 35000 && back_at > 50720 && back_at < 50720 + 8192);
+        CHECK(bursts == 19 && caught.at == 20000 + 19 * 1536 && caught.words == t.words && !memcmp(caught.word, t.word, (size_t)t.words * 4)); // one was hit
+    }
+    { // 20 and 24 bits
+        static const uint32_t sync[2][2] = {{0x6F8720, 0x54E1F0}, {0x96F872, 0xA54E1F}};
+        for (int m = 0; m < 2; m++) {
+            int bits = 20 + 4 * m, count = 4 + (768 * 8 + bits - 1) / bits;
+            static burst_t u;
+            u = (burst_t){.words = count, .word = {sync[m][0], sync[m][1], 1 << 8, 768 * 8 << (24 - bits)}};
+            for (int i = 0; i < 768 * 8; i++) u.word[4 + i / bits] |= (uint32_t)(frame[i / 8] >> (7 - i % 8) & 1) << (23 - i % bits);
+            static aes3_t a;
+            a.burst = catch;
+            aes3_reset(&a);
+            caught.words = 0;
+            for (int i = 0; i < count; i += 2) aes3_take(&a, u.word[i], i + 1 < count ? u.word[i + 1] : 0, i);
+            CHECK(caught.words == count && burst_bytes(&caught, back, sizeof back) == 768 && !memcmp(back, frame, 768));
+        }
+    }
+    // Anything may arrive.
+    static aes3_t a;
+    static ts_t s;
+    a.burst = catch;
+    aes3_reset(&a);
+    static uint8_t big[BURST_WORDS * 3];
+    for (int i = 0; i < 3000000; i++) {
+        uint32_t w[2] = {(uint32_t)rand() * 3u, (uint32_t)rand() * 3u};
+        if (rand() % 200 == 0) { w[0] = t.word[0]; w[1] = t.word[1]; }
+        if (rand() % 5000 == 0) aes3_lost(&a);
+        int before = bursts;
+        aes3_take(&a, w[0], w[1], i);
+        if (bursts != before) dolby_pack(big, burst_bytes(&caught, big, sizeof big), packed);
+    }
+    for (int i = 0; i < 400000; i++) {
+        uint8_t p[188] = {0x47, (uint8_t)(rand() % 3 ? 1 : 0x41), 0, (uint8_t)(rand() % 4 ? 0x10 : 0x30)};
+        for (int k = 4; k < 188; k++) p[k] = (uint8_t)rand();
+        if (p[3] == 0x10 && p[1] & 0x40) {
+            memcpy(p + 4, "\0\0\1\xbd", 4);
+            p[12] = (uint8_t)(rand() % 40);
+            if (p[12] < 100) memcpy(p + 13 + p[12], frame, 8);
+        }
+        ts_take(&s, p, catch_frame);
+    }
+    CHECK(frames > 100);
+}
+
 int main(void) {
+    test_aes3();
     uint8_t b[512], m[128];
     // TR-10-3 section 12
     audio_t a = {.bits = 24, .channels = 8, .ptime_us = 125, .order = "SMPTE2110.(U08)"};
@@ -412,7 +544,7 @@ int main(void) {
     CHECK(n == 36 && get16(m) == 2 && get16(m + 2) == 8 && get32(m + 4) == 48000 && m[8] == 24 && m[9] == 8 && get16(m + 10) == 125);
     CHECK(get32(m + 16) == 4 && memcmp(m + 20, "SMPTE2110.(U08)\0", 16) == 0);
     info_clock("localmac=00-20-FC-32-2F-40", "sender");
-    n = build_report(b, 2345, 1666377592 * SEC + 777737730, 4070650991u, 9000560, 432026880, m, n, NULL);
+    n = build_report(b, 2345, 1666377592 * SEC + 777737730, 4070650991u, 9000560, 432026880, m, n, 0, NULL);
     CHECK(n == 148 && b[0] == 0x80 && b[1] == 200 && get16(b + 2) == 36 && get32(b + 4) == 2345);
     CHECK(get32(b + 8) == 1666377592 && get32(b + 12) == 777737730 && get32(b + 16) == 4070650991u);
     CHECK(get32(b + 20) == 9000560 && get32(b + 24) == 432026880 && get16(b + 28) == 0x5831 && get16(b + 30) == 29);
@@ -427,7 +559,7 @@ int main(void) {
         for (uint32_t type = 0x0f; type <= 0x12; type++) {
             put32(both + 36, type << 16 | 1);
             put32(both + 40, 0);
-            size_t len = build_report(r, 1, 0, 0, 0, 0, both, 44, "abc");
+            size_t len = build_report(r, 1, 0, 0, 0, 0, both, 44, 0, "abc");
             const char *p = protection(r, len, false);
             CHECK((p != NULL) == (type == 0x10 || type == 0x11));
             for (size_t cut = 0; cut < len; cut++) CHECK(!protection(r, cut, false) || cut >= 152);
@@ -435,7 +567,7 @@ int main(void) {
             CHECK(!protection(r, len, false));
         }
     }
-    size_t with = build_report(b, 1, 0, 0, 0, 0, m, 36, "abc");
+    size_t with = build_report(b, 1, 0, 0, 0, 0, m, 36, 0, "abc");
     CHECK(with == 148 + 16 && b[148] == 0x81 && b[149] == 202 && get16(b + 150) == 3 && b[156] == 1 && b[157] == 3 && b[161] == 0);
 
     // TR-10-2 section 11; without a cable as source, so the pixel clock counts visible pixels only
@@ -446,7 +578,7 @@ int main(void) {
     CHECK(m[20] == 10 && m[21] == 0x80 && m[22] == 1 && m[23] == 1 && strcmp((char *)m + 24, "NARROW") == 0);
     CHECK(strcmp((char *)m + 36, "BT709") == 0 && strcmp((char *)m + 56, "SDR") == 0 && get16(m + 72) == 1920 && get16(m + 74) == 1080);
     CHECK(get32(m + 76) >> 10 == 60000 && (get32(m + 76) & 1023) == 1001 && get32(m + 84) == 124291708);
-    n = build_report(b, 3254, 0, 0, 0, 0, m, n, NULL);
+    n = build_report(b, 3254, 0, 0, 0, 0, m, n, 0, NULL);
     CHECK(n == 204 && get16(b + 2) == 50 && get16(b + 30) == 43);
 
     // TR-10-15 part 1, section 9.1

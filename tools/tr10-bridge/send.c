@@ -30,7 +30,8 @@ static struct {
     bool has_video, has_audio, coded; // coded: H.264 or H.265
     atomic_bool video_on, audio_on;
     char cname[64];
-    int video_fd, audio_fd; // pipes from FFmpeg
+    int video_fd, audio_fd, burst_fd; // pipes from FFmpeg
+    bursts_t bursts;
     atomic_llong frames, repeated, dropped, late, video_packets, audio_packets, silent;
     _Atomic double last_input;
 } tx;
@@ -117,7 +118,7 @@ typedef struct {
     double level;       // of the leaky bucket, see send_picture
     int64_t level_time;
     double cost; // of a packet, in nanoseconds
-    uint8_t block[160];
+    uint8_t block[160], changes;
     size_t block_len;
     fec_tx_t *fec; // NULL: without error correction
     bool each;     // which sends every packet twice
@@ -222,7 +223,7 @@ static void rtp_head(uint8_t *h, int pt, uint32_t ssrc) {
 
 static void send_report(stream_t *s, int64_t tai, uint32_t rtp) {
     uint8_t b[512];
-    size_t n = build_report(b, s->ssrc, tai, rtp, s->packets, s->octets, s->block, s->block_len, tx.cname);
+    size_t n = build_report(b, s->ssrc, tai, rtp, s->packets, s->octets, s->block, s->block_len, s->changes, tx.cname);
     mend(s);
     for (int k = 0; k < s->ways; k++) {
         way_t *w = &s->way[k];
@@ -740,7 +741,7 @@ static bool open_coded(char **encoder) {
     cod.kbit = tx.v.kbit * 104LL / 100 + 100;
     vid.lead = CODED_LEAD;
     vid.packets = calloc(MOST, sizeof *vid.packets);
-    return vid.packets && start_encoder(encoder, &cod.in, &cod.out);
+    return vid.packets && start_coder(encoder, &cod.in, &cod.out) > 0;
 }
 
 static bool open_video(void) {
@@ -806,10 +807,89 @@ static void *read_audio(void *arg) {
     return NULL;
 }
 
+// Undecoded sound for AES3 comes besides the decoded one, in bursts with
+// their time. As long as there are some, they are sent instead. A clock that
+// runs differently only changes how much stuffing lies between them.
+enum { BURSTS = 32 };
+static struct {
+    burst_t *of; // from 'taken' to 'put'
+    atomic_uint put, taken;
+    int word;       // the next one of the burst on its way out, 0: none is
+    int64_t ended;  // the sample after the last one
+    bool data, any; // the present block is described as data
+    uint8_t status[24];
+} bur;
+
+static void burst_in(int64_t at, const burst_t *t) {
+    if (bur.put - bur.taken == BURSTS) return; // nobody takes them
+    burst_t *q = &bur.of[bur.put % BURSTS];
+    memcpy(q->word, t->word, (size_t)t->words * sizeof *q->word);
+    q->words = t->words;
+    q->at = at;
+    bur.put++;
+}
+
+static void frame_in(int64_t pts, const uint8_t *b, size_t n) {
+    static burst_t t;
+    if (burst_ac3(&t, b, n)) burst_in(muldiv(pts, AUDIO_CLOCK, VIDEO_CLOCK), &t);
+}
+
+static void *read_bursts(void *arg) {
+    static burst_t t;
+    static ts_t ts;
+    uint8_t packet[188];
+    (void)arg;
+    if (tx.bursts == FROM_TS)
+        while (read_full(tx.burst_fd, packet, sizeof packet) && ts_take(&ts, packet, frame_in)) {}
+    else
+        while (read_full(tx.burst_fd, &t, offsetof(burst_t, word)) && t.words > 3 && t.words <= BURST_WORDS &&
+               read_full(tx.burst_fd, t.word, (size_t)t.words * sizeof *t.word)) burst_in(t.at, &t);
+    if (!atomic_load(&stopping)) complain("no more undecoded sound");
+    close(tx.burst_fd); // so that nobody waits; the decoded sound goes on
+    return NULL;
+}
+
+// One sample of both channels as AES3: a burst when there is one, else the
+// plain sound x. n: its number on the clock, next: its place in the source.
+static void aes3_out(stream_t *s, int64_t n, int64_t next, const uint32_t x[2], uint8_t *o) {
+    int at = (int)(n % AES3_BLOCK);
+    burst_t *t = NULL;
+    for (; bur.taken != bur.put; bur.taken++) {
+        t = &bur.of[bur.taken % BURSTS];
+        if (bur.word || (t->at + t->words / 2 > next - AUDIO_CLOCK / 50 && t->at < next + 5 * AUDIO_CLOCK)) break;
+        t = NULL; // far too late, or its time makes no sense
+    }
+    if (at == 0) {
+        bool data = bur.word || (t && t->at <= next + AES3_BLOCK) || (bur.any && llabs(next - bur.ended) < BURST_APART);
+        if (data != bur.data || !bur.status[0]) {
+            aes3_status(bur.status, bur.data = data);
+            tx.a.bits = data ? 16 : 24;
+            s->block_len = audio_block(s->block, &tx.a);
+            s->block_len += pep_block(s->block + s->block_len, tx.a.pep);
+            s->changes++;
+        }
+    }
+    uint32_t w[2] = {0, 0};
+    if (!bur.data) {
+        w[0] = x[0] >> 8;
+        w[1] = x[1] >> 8;
+    } else if (t && (bur.word || t->at <= next)) {
+        for (int k = 0; k < 2 && bur.word < t->words; k++) w[k] = t->word[bur.word++];
+        if (bur.word >= t->words) {
+            bur.word = 0;
+            bur.any = true;
+            bur.ended = next + 1;
+            bur.taken++;
+        }
+    }
+    put32(o, aes3_word(bur.status, at, false, bur.data, w[0]));
+    put32(o + 4, aes3_word(bur.status, at, true, bur.data, w[1]));
+}
+
 static void *send_audio(void *arg) {
     stream_t *s = arg;
     realtime(21); // sound before picture: a late packet is heard at once
-    int per = (int)((int64_t)AUDIO_CLOCK * tx.a.ptime_us / 1000000), ch = tx.a.channels, bytes = tx.a.bits / 8;
+    int per = (int)((int64_t)AUDIO_CLOCK * tx.a.ptime_us / 1000000), ch = tx.a.channels, bytes = tx.a.aes3 ? 4 : tx.a.bits / 8;
     int reports = 10000 / tx.a.ptime_us;
     uint8_t packet[1500], sealed[1500];
     size_t size = 12 + (size_t)(per * ch * bytes);
@@ -848,6 +928,11 @@ static void *send_audio(void *arg) {
             bool there = next >= 0 && next < w && next > w - RING + 960;
             if (!there) gap = true;
             const int32_t *in = snd.ring + (next < 0 ? 0 : next % RING) * ch;
+            if (tx.a.aes3) {
+                aes3_out(s, n * per + i, next, (uint32_t[2]){there ? (uint32_t)in[0] : 0, there ? (uint32_t)in[1] : 0}, o);
+                o += 8;
+                continue;
+            }
             for (int c = 0; c < ch; c++, o += bytes) {
                 int k = tx.a.mapped ? from[c] : c;
                 uint32_t x = there && k >= 0 ? (uint32_t)in[k] : 0;
@@ -968,7 +1053,7 @@ static void watch(void) {
     tell_paths("audio", &as);
 }
 
-int run_send(const net_t *n, video_t *v, audio_t *a, char **ffmpeg, char **encoder) {
+int run_send(const net_t *n, video_t *v, audio_t *a, bursts_t bursts, char **ffmpeg, char **encoder) {
     uint32_t r[3];
     bool any = false; // a stream has a path that works
     tx.net = *n;
@@ -1005,6 +1090,7 @@ int run_send(const net_t *n, video_t *v, audio_t *a, char **ffmpeg, char **encod
              (long long)(muldiv(bytes * 8, v->rn, (int64_t)v->rd * 1000) + 1), vid.count);
     }
     if (a) {
+        if ((tx.bursts = bursts) && !(bur.of = calloc(BURSTS, sizeof *bur.of))) return 1;
         if (!(snd.ring = calloc(RING, (size_t)a->channels * 4)) || (a->fec && !(as.fec = fec_tx_open(true)))) return 1;
         bool ok = open_stream(&as, a->path, a->paths, n->dscp_audio);
         if (!ok && !n->two) return 1;
@@ -1014,12 +1100,13 @@ int run_send(const net_t *n, video_t *v, audio_t *a, char **ffmpeg, char **encod
     }
     if (!any) { complain("neither of the two network ports can send"); return 1; }
     signal(SIGPIPE, SIG_IGN); // a write to an encoder that ended then just fails
-    int fds[2];
-    if (!start_ffmpeg(ffmpeg, false, fds)) return 1;
+    int fds[3];
+    if (!start_ffmpeg(ffmpeg, false, (const int[]){3, 4, BURST_FD}, fds, bursts ? 3 : 2)) return 1;
     tx.video_fd = fds[0];
     tx.audio_fd = fds[1];
+    tx.burst_fd = fds[2];
     atomic_store(&tx.last_input, now());
-    pthread_t t[6];
+    pthread_t t[7];
     int k = 0, bad = 0;
     if (v) {
         bad |= pthread_create(&t[k++], NULL, read_video, NULL);
@@ -1029,6 +1116,7 @@ int run_send(const net_t *n, video_t *v, audio_t *a, char **ffmpeg, char **encod
     }
     if (a) {
         bad |= pthread_create(&t[k++], NULL, read_audio, NULL);
+        if (bursts) bad |= pthread_create(&t[k++], NULL, read_bursts, NULL);
         bad |= pthread_create(&t[k++], NULL, send_audio, &as);
     }
     if (bad) { complain("cannot start a thread"); return 1; }

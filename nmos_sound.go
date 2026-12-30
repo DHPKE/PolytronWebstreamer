@@ -50,6 +50,10 @@ type nmosSound struct {
 
 func programSource(node, channel string) string { return nmosID(node, "source/"+channel+"/programme") }
 
+// mapped tells whether the channels of a sent stream can be chosen. AES3 may
+// hold undecoded sound, which has none that could be swapped.
+func (s NMOSSender) mapped() bool { return s.Info.Kind == "audio" && !s.Info.aes3() }
+
 // followSound takes over the places there are now, and drops planned
 // activations whose output is gone. n.mu is held.
 func (n *NMOS) followSound() {
@@ -61,7 +65,7 @@ func (n *NMOS) followSound() {
 		}
 	}
 	for _, s := range n.senders {
-		if s.Info.Kind == "audio" {
+		if s.mapped() {
 			out[id(s.Key)] = true
 		}
 	}
@@ -81,7 +85,7 @@ func (n *NMOS) followSound() {
 		list = append(list, s)
 	}
 	for _, x := range n.senders {
-		if x.Info.Kind != "audio" {
+		if !x.mapped() {
 			continue
 		}
 		s := soundStage{input: "programme-" + id(x.Key), output: "sent-" + id(x.Key), end: x.ID, label: x.Label,
@@ -96,6 +100,9 @@ func (n *NMOS) followSound() {
 		if old := n.sound.at(s.output); old != nil && old.to != s.to {
 			n.soundChanged(s)
 		}
+	}
+	if !slices.EqualFunc(list, n.sound.stages, func(a, b soundStage) bool { return a.output == b.output && a.source == b.source }) {
+		n.renew[n.deviceID()] = true // controllers read the places again
 	}
 	n.sound.stages = list
 	for id, p := range n.sound.plans {

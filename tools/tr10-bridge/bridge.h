@@ -48,6 +48,7 @@ typedef struct {
     char order[64]; // SMPTE2110.(ST)
     path_t path[2];
     int paths;
+    bool aes3;      // each sample has 32 bits, see aes3.c; bits is then what the reports say
     bool fec, mapped; // mapped: two channels are chosen, see sound.c
     pep_t *pep;
 } audio_t;
@@ -83,8 +84,9 @@ void info_clock(const char *refclk, const char *mediaclk); // NULL leaves a valu
 size_t video_block(uint8_t *b, const video_t *v, uint16_t ppih, uint16_t plev);
 size_t audio_block(uint8_t *b, const audio_t *a);
 // Sender report with info block and the media blocks, then SDES with the CNAME.
+// changes: how often the media blocks of this stream changed.
 size_t build_report(uint8_t *b, uint32_t ssrc, int64_t tai, uint32_t rtp, uint32_t packets, uint32_t octets,
-                    const uint8_t *media, size_t media_len, const char *cname);
+                    const uint8_t *media, size_t media_len, uint8_t changes, const char *cname);
 // Reads the sender report at the start of a compound packet.
 bool parse_report(const uint8_t *b, size_t n, uint32_t *ssrc, int64_t *tai, uint32_t *rtp);
 const char *protection(const uint8_t *report, size_t n, bool privacy);
@@ -200,6 +202,44 @@ size_t put_ts(uint8_t *out, bool h265, const uint8_t *data, size_t len, uint64_t
 size_t input_size(const video_t *v);           // bytes of one picture on the pipe
 void to_422p10(const uint8_t *in, const video_t *v, uint16_t *y, uint16_t *cb, uint16_t *cr);
 
+// ---- AES3 (aes3.c) ----
+enum { AES3_BLOCK = 192, BURST_WORDS = 8192, BURST_APART = 8192, // the most samples from one burst to the next, with some reserve
+       BURST_AC3 = 1, BURST_EAC3 = 16, BURST_EAC3_HDMI = 21 }; // the last one from IEC 61937
+typedef struct {
+    int64_t at; // plays at this sample
+    int words;
+    uint32_t word[BURST_WORDS]; // 24 bits each, from Pa on
+} burst_t;
+typedef struct {
+    int at, since, want; // place in the block (-1: unknown), samples since the last sign of a burst, words of this one
+    bool mark, marked;   // no plain sound, as the block says that comes in, and as the last one did
+    uint32_t last[2];
+    burst_t part;
+    void (*burst)(const burst_t *t); // NULL: nobody wants them
+} aes3_t;
+typedef struct {
+    int pid;
+    bool on;
+    int64_t pts, before, time;
+    size_t len;
+    uint8_t data[1 << 16];
+} ts_t;
+#define BURST_FD 7
+uint32_t aes3_word(const uint8_t status[24], int at, bool second, bool data, uint32_t bits);
+void aes3_status(uint8_t s[24], bool data);
+void aes3_crc(uint8_t s[24]); // fills in the last byte
+void aes3_reset(aes3_t *a); // before the first use, and when another source begins
+void aes3_lost(aes3_t *a);  // packets are missing
+bool aes3_take(aes3_t *a, uint32_t first, uint32_t second, int64_t now);
+size_t dolby_frame(const uint8_t *b, size_t n);
+#define DOLBY_PACKED (6 * 24576)
+size_t dolby_pack(const uint8_t *b, size_t n, uint8_t *out);
+bool burst_ac3(burst_t *t, const uint8_t *frame, size_t n);
+uint32_t burst_type(const burst_t *t);
+size_t burst_bytes(const burst_t *t, uint8_t *out, size_t cap);
+int burst_samples(const burst_t *t); // 0: this kind cannot be decoded here
+bool ts_take(ts_t *s, const uint8_t *packet, void (*frame)(int64_t pts, const uint8_t *b, size_t n)); // 188 bytes; false: out of step
+
 // ---- which sound goes where (sound.c) ----
 bool sound_map_open(const char *path);
 void sound_map(int channels, int from[2]); // the channel for the left and the right now, -1: silence
@@ -209,17 +249,20 @@ extern atomic_bool stopping;
 double now(void);
 bool read_full(int fd, void *buf, size_t n);
 bool write_full(int fd, const void *buf, size_t n);
-bool start_ffmpeg(char **argv, bool to_child, int ours[2]);
+// With pipes on these descriptors of FFmpeg, to or from this program.
+bool start_ffmpeg(char **argv, bool to_child, const int theirs[], int ours[], int count);
 void stop_ffmpeg(void);
-// Starts the encoder, which reads pictures from its standard input and writes FLV to its standard output.
-bool start_encoder(char **argv, int *in, int *out);
+// Starts an encoder or decoder, which reads its standard input and writes to its standard output. -1: it failed.
+pid_t start_coder(char **argv, int *in, int *out);
 // Waits for FFmpeg; tick is called every 200 ms and may stop it. Returns its exit code.
 int wait_ffmpeg(void (*tick)(void));
 void emit(const char *format, ...) __attribute__((format(printf, 1, 2))); // one JSON line
 void complain(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
-int run_send(const net_t *n, video_t *v, audio_t *a, char **ffmpeg, char **encoder);
+typedef enum { NO_BURSTS, FROM_TS, FROM_HELPER } bursts_t; // on descriptor BURST_FD
+int run_send(const net_t *n, video_t *v, audio_t *a, bursts_t bursts, char **ffmpeg, char **encoder);
 // params: parameter sets from the description, with start codes.
-int run_receive(video_t *v, audio_t *a, const uint8_t *params, size_t params_len, int argc, char **ffmpeg);
+// decoder: for Dolby inside of AES3. pass: bursts also go to descriptor BURST_FD.
+int run_receive(video_t *v, audio_t *a, const uint8_t *params, size_t params_len, char **decoder, bool pass, int argc, char **ffmpeg);
 int run_probe(video_t *v, audio_t *a);
 #endif

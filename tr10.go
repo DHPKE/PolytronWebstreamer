@@ -68,6 +68,7 @@ type TR10Output struct {
 	AudioGroup string  `json:"audioGroup"`
 	KeyID      string  `json:"keyID,omitempty"` // of the key both streams are encrypted with, empty: not encrypted
 	FEC        bool    `json:"fec,omitempty"`   // both with error correction (TR-10-6), see fec.c
+	AES3       bool    `json:"aes3,omitempty"`  // the sound as AES3 (TR-10-12), which can carry undecoded Dolby, see tr10_aes3.go
 	// A controller switched the stream off over NMOS.
 	VideoOff bool `json:"videoOff,omitempty"`
 	AudioOff bool `json:"audioOff,omitempty"`
@@ -180,7 +181,7 @@ func detectTR10(ctx context.Context) {
 		JXS     bool
 		PEP     bool
 	}
-	if err != nil || json.Unmarshal(jsonLine(out), &q) != nil || q.Version != 8 {
+	if err != nil || json.Unmarshal(jsonLine(out), &q) != nil || q.Version != 9 {
 		tr10Problem = "the tr10-bridge helper does not work or is of another version; build it again, see the README"
 		log.Printf("TR-10: %s", tr10Problem)
 		return
@@ -358,7 +359,7 @@ func tr10Stream(sdp, kind string) (StreamInfo, error) {
 			s.Path2 = StreamPath{} // the first is enough
 		}
 		// What the helper can take.
-		sample := map[string]int{"L16": 2, "L24": 3}[s.Codec]
+		sample := map[string]int{"L16": 2, "L24": 3, "AM824": 4}[s.Codec]
 		switch {
 		case s.Port < 1024 || s.Port > 65534 || s.Payload < 96 || s.Payload > 127:
 			return s, fmt.Errorf("port %d with payload type %d cannot be received", s.Port, s.Payload)
@@ -371,8 +372,11 @@ func tr10Stream(sdp, kind string) (StreamInfo, error) {
 		}
 		switch {
 		case kind == "audio":
-			if s.Codec != "L24" && s.Codec != "L16" || s.Rate != 48000 {
-				return s, fmt.Errorf("sound must be L24 or L16 with 48 kHz, not %s with %d Hz", s.Codec, s.Rate)
+			if sample == 0 || s.Rate != 48000 {
+				return s, fmt.Errorf("sound must be L24, L16 or AM824 with 48 kHz, not %s with %d Hz", s.Codec, s.Rate)
+			}
+			if s.aes3() && s.Channels%2 != 0 {
+				return s, errors.New("AES3 sound (AM824) always has pairs of channels")
 			}
 			if s.PtimeUS != 1000 && s.PtimeUS != 125 {
 				return s, errors.New("sound packets must hold 1 ms or 0.125 ms")
@@ -674,7 +678,7 @@ func tr10Describe(cfg Config, c Channel, f tr10Format, x tr10Facts) map[string]*
 		}
 	}
 	if c.TR10.Audio {
-		s := stream("audio", "L24", audioPayload)
+		s := stream("audio", c.TR10.audioCodec(), audioPayload)
 		s.Channels, s.Rate, s.PtimeUS = 2, 48000, 1000
 	}
 	return list
@@ -873,7 +877,17 @@ func (m *Manager) tr10Spec(key string, cfg Config, c Channel, r *running) procSp
 				ff = append(ff, source...)
 			}
 			if sound {
-				args = append(args, "--audio", "L24", "--channels", "2", "--sound-map", sounds.path(c.ID, "out"))
+				args = append(args, "--audio", o.audioCodec(), "--channels", "2")
+				if o.AES3 {
+					if direct && c.sendsBursts(*info) != "" {
+						args = append(args, "--bursts", c.sendsBursts(*info))
+					}
+					if direct && info.dolby > 0 {
+						ff = append(append(ff, "-map", mapDolby(*info)), tr10Bursts...)
+					}
+				} else {
+					args = append(args, "--sound-map", sounds.path(c.ID, "out"))
+				}
 				if o.FEC {
 					args = append(args, "--audio-fec")
 				}
@@ -895,6 +909,9 @@ func (m *Manager) tr10Spec(key string, cfg Config, c Channel, r *running) procSp
 				_, in, err := tr10ReceiveArgs(cfg, c, sound)
 				if err != nil {
 					return "", nil, err
+				}
+				if sound && o.AES3 && c.sendsBursts(*info) != "" {
+					in = append(in, "--pass")
 				}
 				path = *tr10BridgePath
 				ff = append(append(append([]string{"receive"}, in...), "--", *ffmpegPath), ff...)
@@ -966,6 +983,10 @@ type tr10Event struct {
 	Broken   int64
 	Repaired int64 // by the error correction
 	Frames   int64
+
+	// sound: the kind in the received AES3 stream changed
+	Undecoded int  // its type in SMPTE ST 338, 0: plain sound
+	Decoded   bool // the helper decodes it
 
 	// sent_health, received_health: every second for each stream
 	Packets, Good int64    // Good: pictures that could be decoded
@@ -1093,6 +1114,9 @@ func tr10ReceiveArgs(cfg Config, c Channel, sound bool) (v StreamInfo, args []st
 		}
 		args = append(append(args, tr10StreamArgs(a)...), key...)
 		args = append(args, "--sound-map", sounds.path(c.ID, "in"))
+		if a.aes3() {
+			args = append(append(args, "--decoder", strconv.Itoa(len(tr10Decoder)+1), *ffmpegPath), tr10Decoder...)
+		}
 	}
 	return v, args, nil
 }

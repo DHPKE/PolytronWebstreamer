@@ -315,7 +315,7 @@
         <label>Port <input name="trvPort2" inputmode="numeric" placeholder="5004" autocomplete="off"></label>
       </div>
       <div class="addr">
-        <label class="switch"><input type="checkbox" name="trAudio"> Sound (PCM)</label>
+        <label class="switch"><input type="checkbox" name="trAudio"> Sound</label>
         <label>Multicast address <input name="traHost" placeholder="Automatic" autocomplete="off" spellcheck="false"></label>
         <label>Port <input name="traPort" inputmode="numeric" placeholder="5004" autocomplete="off"></label>
       </div>
@@ -323,6 +323,10 @@
         <span class="label">and over the second port to</span>
         <label>Multicast address <input name="traHost2" placeholder="Automatic" autocomplete="off" spellcheck="false"></label>
         <label>Port <input name="traPort2" inputmode="numeric" placeholder="5004" autocomplete="off"></label>
+      </div>
+      <div id="tr10-aes3" class="stack">
+        <label class="switch"><input type="checkbox" name="trAES3"> Sound as AES3</label>
+        <p class="hint">For receivers that decode Dolby Digital themselves, such as AV receivers: when the input has it, it goes out unchanged, otherwise the usual sound does. Many devices take only the usual format; leave this off for them.</p>
       </div>
       <div class="row" id="tr10-out-sound"><label class="grow">Left sound <select name="trOutLeft"></select></label><label class="grow">Right sound <select name="trOutRight"></select></label></div>
       <label id="tr10-key">Encryption <select name="trKey"></select></label>

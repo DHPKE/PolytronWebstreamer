@@ -68,14 +68,14 @@ bool write_full(int fd, const void *buf, size_t n) {
     return true;
 }
 
-// Starts FFmpeg with pipes for picture and sound: on its descriptors 3 and 4
-// when it writes, on 5 and 6 when it reads. So a program that receives can
-// stand between a sender and its FFmpeg, which then uses all four.
+// A sender uses 3 and 4 of its FFmpeg (and 7, BURST_FD), a receiver 5 and 6. So
+// a program that receives can stand between a sender and its FFmpeg, which
+// then uses all of them.
 // The pipes would get these numbers themselves, so they are moved above 10
 // first (the same way as in ndi-bridge).
-bool start_ffmpeg(char **argv, bool to_child, int ours[2]) {
-    int p[2][2];
-    for (int k = 0; k < 2; k++) {
+bool start_ffmpeg(char **argv, bool to_child, const int theirs[], int ours[], int count) {
+    int p[4][2];
+    for (int k = 0; k < count; k++) {
         int raw[2];
         if (pipe(raw)) { complain("no pipe"); return false; }
         for (int e = 0; e < 2; e++) {
@@ -85,44 +85,47 @@ bool start_ffmpeg(char **argv, bool to_child, int ours[2]) {
         }
         fcntl(p[k][0], F_SETPIPE_SZ, 1 << 20);
     }
-    int theirs = to_child ? 0 : 1, mine = to_child ? 1 : 0;
+    int far = to_child ? 0 : 1, near = to_child ? 1 : 0;
     child = fork();
     if (child < 0) { complain("cannot start FFmpeg"); return false; }
     if (child == 0) {
         prctl(PR_SET_PDEATHSIG, SIGKILL); // FFmpeg ends with this program
-        dup2(p[0][theirs], to_child ? 5 : 3);
-        dup2(p[1][theirs], to_child ? 6 : 4);
+        for (int k = 0; k < count; k++) dup2(p[k][far], theirs[k]);
         execvp(argv[0], argv);
         perror("tr10-bridge: cannot start FFmpeg");
         _exit(127);
     }
-    for (int k = 0; k < 2; k++) {
-        close(p[k][theirs]);
-        ours[k] = p[k][mine];
+    for (int k = 0; k < count; k++) {
+        close(p[k][far]);
+        ours[k] = p[k][near];
     }
     return true;
 }
 
-bool start_encoder(char **argv, int *in, int *out) {
+pid_t start_coder(char **argv, int *in, int *out) {
     int a[2], b[2];
-    if (pipe2(a, O_CLOEXEC) || pipe2(b, O_CLOEXEC)) { complain("no pipe"); return false; }
+    if (pipe2(a, O_CLOEXEC) || pipe2(b, O_CLOEXEC)) { complain("no pipe"); return -1; }
     fcntl(a[0], F_SETPIPE_SZ, 1 << 20);
     fcntl(b[0], F_SETPIPE_SZ, 1 << 20);
     pid_t p = fork();
-    if (p < 0) { complain("cannot start the encoder"); return false; }
+    if (p < 0) {
+        complain("cannot start a second FFmpeg");
+        for (int k = 0; k < 2; k++) close(a[k]), close(b[k]);
+        return -1;
+    }
     if (p == 0) {
         prctl(PR_SET_PDEATHSIG, SIGKILL);
         dup2(a[0], 0);
         dup2(b[1], 1);
         execvp(argv[0], argv);
-        perror("tr10-bridge: cannot start the encoder");
+        perror("tr10-bridge: cannot start a second FFmpeg");
         _exit(127);
     }
     close(a[0]);
     close(b[1]);
     *in = a[1];
     *out = b[0];
-    return true;
+    return p;
 }
 
 int wait_ffmpeg(void (*tick)(void)) {

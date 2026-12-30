@@ -53,6 +53,7 @@ type running struct {
 	info      *Program
 	converted bool
 	problem   string
+	sound     string    // why there is none although a stream arrives, see tr10_aes3.go
 	watched   time.Time // when somebody last watched, see care.go
 	// NDI and OMT receivers that are connected.
 	receivers, omtReceivers int
@@ -568,6 +569,12 @@ func (m *Manager) ingestSpec(key string, cfg Config, c Channel, r *running) proc
 				}
 				if e.Event == "received_health" {
 					m.tr10.health.report(inputPlace(c.ID, e.Kind), e, time.Now())
+				} else if e.Event == "sound" {
+					name, problem := e.soundKind()
+					calmLog.print(c.ID+" TR-10 input", "the received AES3 stream carries "+name+" now")
+					r.mu.Lock()
+					r.sound = problem
+					r.mu.Unlock()
 				} else if e.Event == "received_paths" {
 					r.received.note(c.ID+" TR-10 input", e, [2]bool{true, true})
 				} else if e.Repaired > repaired { // the picture does not show it, so say that the network loses packets
@@ -578,7 +585,7 @@ func (m *Manager) ingestSpec(key string, cfg Config, c Channel, r *running) proc
 		},
 		onExit: func(detail string) {
 			r.mu.Lock()
-			r.live = false
+			r.live, r.sound = false, ""
 			r.mu.Unlock()
 			r.received.clear()
 			m.tr10Lost(c.ID)
@@ -888,6 +895,7 @@ func (m *Manager) pickEncoder(setting string) string {
 type Status struct {
 	State     string            `json:"state"` // off, starting, live, nosignal
 	Problem   string            `json:"problem"`
+	Sound     string            `json:"sound,omitempty"` // why the channel is silent
 	Input     *Program          `json:"input"`
 	Converted bool              `json:"converted"`
 	Viewers   map[string]int    `json:"viewers"`
@@ -948,7 +956,7 @@ func (m *Manager) newStatus() map[string]Status {
 	for id, r := range m.channels {
 		_, procErr := r.ingest.status()
 		r.mu.Lock()
-		s := Status{State: "starting", Problem: r.problem, Input: r.info, Converted: r.converted, Viewers: viewers[id],
+		s := Status{State: "starting", Problem: r.problem, Sound: r.sound, Input: r.info, Converted: r.converted, Viewers: viewers[id],
 			Pushes: map[string]string{}, Multicast: map[string]string{}}
 		for kind, n := range map[string]int{"ndi": r.receivers, "omt": r.omtReceivers} {
 			if n > 0 {

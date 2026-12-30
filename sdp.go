@@ -19,7 +19,7 @@ import (
 // StreamInfo describes one RTP stream, picture or sound.
 type StreamInfo struct {
 	Kind   string // "video" or "audio"
-	Codec  string // jxs, raw, h264, h265, L24, L16
+	Codec  string // jxs, raw, h264, h265, L24, L16, AM824
 	Name   string
 	Origin string // address the description comes from (o=), usually the sender's
 	Source string // the only address whose packets count (source-filter), if any
@@ -140,7 +140,7 @@ func mediaSDP(b *strings.Builder, s StreamInfo) {
 	}
 	if s.Kind == "audio" {
 		line("a=rtpmap:%d %s/%d/%d", pt, s.Codec, s.Rate, s.Channels)
-		add("channel-order", "SMPTE2110.("+channelOrder(s.Channels)+")")
+		add("channel-order", "SMPTE2110.("+channelOrder(s)+")")
 		add("FECPROFILE", fecProfile(s))
 		if s.TR10 {
 			f = append(f, "IPMX")
@@ -247,14 +247,16 @@ func ptimeText(us int) string {
 	return strconv.FormatFloat(float64(us)/1000, 'f', -1, 64)
 }
 
-func channelOrder(n int) string {
-	switch n {
-	case 1:
+func channelOrder(s StreamInfo) string {
+	switch {
+	case s.aes3():
+		return strings.TrimSuffix(strings.Repeat("AES3,", s.Channels/2), ",")
+	case s.Channels == 1:
 		return "M"
-	case 2:
+	case s.Channels == 2:
 		return "ST"
 	}
-	return fmt.Sprintf("U%02d", n)
+	return fmt.Sprintf("U%02d", s.Channels)
 }
 
 // sdpText keeps a name on its line.
@@ -497,8 +499,8 @@ func parseMedia(m string, get func(string) string) (StreamInfo, error) {
 	}
 
 	if s.Kind == "audio" {
-		if s.Codec = strings.ToUpper(enc[0]); s.Codec != "L16" && s.Codec != "L24" {
-			return s, errors.New("only uncompressed sound (L16 or L24) can be received")
+		if s.Codec = strings.ToUpper(enc[0]); s.Codec != "L16" && s.Codec != "L24" && !s.aes3() {
+			return s, errors.New("only uncompressed sound (L16 or L24) and AES3 (AM824) can be received")
 		}
 		if s.Rate = rate; rate != 48000 {
 			return s, fmt.Errorf("sound with %d Hz cannot be received, only 48000 Hz", rate)

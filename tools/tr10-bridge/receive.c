@@ -4,12 +4,15 @@
 #define _GNU_SOURCE
 #include "bridge.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 enum { SLOTS = 256, SLOT = 1600, PICTURES = 4, UNITS = 32, SOUNDS = 512, QUIET = 5 };
@@ -93,6 +96,9 @@ static struct {
     // the time of picture 0 (sound 0 without a picture), and of the newest that arrived
     atomic_llong origin, newest;
     atomic_bool placed;
+    // Dolby inside of AES3
+    char **decoder;
+    bool pass;
 } rx = {.m = PTHREAD_MUTEX_INITIALIZER, .ready = PTHREAD_COND_INITIALIZER, .sound_ready = PTHREAD_COND_INITIALIZER,
         .min_offset = INT64_MAX, .max_offset = INT64_MIN};
 
@@ -791,7 +797,192 @@ static bool next_sound(sound_t *into) {
     return ok;
 }
 
+// ---- AES3 ----
+
+// Undecoded sound takes a way of its own: a small FFmpeg decodes it, and what
+// comes back is put where the burst was. For that all the sound waits LATE
+// samples before the big FFmpeg gets it. The decoder starts with the first
+// burst, so the picture goes on when a programme changes to Dolby and back.
+enum { PLACE = 32768, LATE = 4096, DECODING = 64 }; // it may take 2 s to start
+static struct {
+    pthread_mutex_t m; // guards 'sound'
+    int32_t sound[PLACE][2];
+    aes3_t of[32]; // each pair of channels
+    int64_t next;  // the sample after the last one that came
+    int64_t hole;  // the sample after the last ones that are missing
+    int64_t heard; // the last plain one, or the last burst nothing is expected from
+    int64_t decoded; // the last one from the decoder, guarded as well
+    uint32_t rtp;
+    bool plain[32];
+    int told;      // the kind of sound the server knows about, 0: plain, 32: unknown
+    bool fine;     // and that it can be heard
+} aes = {.m = PTHREAD_MUTEX_INITIALIZER, .told = -1};
+
+static void tell_sound(int kind, bool fine) {
+    if (kind == aes.told && fine == aes.fine) return;
+    aes.told = kind;
+    aes.fine = fine;
+    emit("{\"event\":\"sound\",\"undecoded\":%d,\"decoded\":%s}", kind, fine ? "true" : "false");
+}
+
+// The pair of channels that is listened to, -1: none. Undecoded sound of
+// others does not count.
+static int chosen_pair(int from[2]) {
+    sound_map(rx.a.channels, from);
+    return from[0] >= 0 ? from[0] / 2 : from[1] >= 0 ? from[1] / 2 : -1;
+}
+
+static struct {
+    pthread_mutex_t m;
+    pid_t pid; // 0: it does not run
+    int in, out;
+    int64_t at[DECODING]; // of the bursts inside
+    unsigned given, taken;
+    double tried;
+} dec = {.m = PTHREAD_MUTEX_INITIALIZER};
+
+static void place_decoded(int64_t at, const int32_t *pcm, int n) {
+    int from[2], pair = chosen_pair(from);
+    pthread_mutex_lock(&aes.m);
+    int64_t gone = atomic_load(&rx.samples);
+    for (int i = 0; i < n; i++)
+        for (int c = 0; c < 2 && at + i >= gone; c++)
+            if (from[c] >= 0 && from[c] / 2 == pair) aes.sound[(at + i) % PLACE][c] = pcm[2 * i + from[c] % 2];
+    if (at + n > gone) aes.decoded = at + n;
+    pthread_mutex_unlock(&aes.m);
+}
+
+// Reads what the decoder makes. It ends with the decoder, and so does every
+// burst that is still inside.
+static void *read_decoder(void *arg) {
+    static _Thread_local int32_t pcm[1536 * 2];
+    int out = dec.out;
+    (void)arg;
+    while (read_full(out, pcm, sizeof pcm)) {
+        pthread_mutex_lock(&dec.m);
+        bool known = dec.taken != dec.given;
+        int64_t at = dec.at[dec.taken % DECODING];
+        if (known) dec.taken++;
+        pthread_mutex_unlock(&dec.m);
+        if (!known) break; // more than it got: nobody knows any more what belongs where
+        place_decoded(at, pcm, 1536);
+    }
+    pthread_mutex_lock(&dec.m);
+    kill(dec.pid, SIGKILL);
+    waitpid(dec.pid, NULL, 0);
+    close(dec.in);
+    close(out);
+    dec.pid = 0;
+    pthread_mutex_unlock(&dec.m);
+    return NULL;
+}
+
+static bool start_decoder(void) {
+    pthread_t t;
+    if (dec.pid) return true;
+    if (now() - dec.tried < 2) return false;
+    dec.tried = now();
+    dec.given = dec.taken = 0;
+    pid_t pid = start_coder(rx.decoder, &dec.in, &dec.out);
+    if (pid < 0) return false;
+    fcntl(dec.in, F_SETFL, O_NONBLOCK); // one that hangs must not hold up the rest
+    dec.pid = pid;
+    if (!pthread_create(&t, NULL, read_decoder, NULL)) return !pthread_detach(t);
+    complain("cannot start a thread");
+    exit(1);
+}
+
+static void decode_burst(const burst_t *t) {
+    static uint8_t data[BURST_WORDS * 3], packed[DOLBY_PACKED];
+    if (!rx.decoder || !burst_samples(t)) return;
+    size_t n = dolby_pack(data, burst_bytes(t, data, sizeof data), packed);
+    if (!n) return; // the decoder must give what is expected
+    pthread_mutex_lock(&dec.m);
+    if (start_decoder()) {
+        if (dec.given - dec.taken < DECODING) dec.at[dec.given++ % DECODING] = t->at;
+        else kill(dec.pid, SIGKILL);
+        if (write(dec.in, packed, n) != (ssize_t)n) kill(dec.pid, SIGKILL);
+    }
+    pthread_mutex_unlock(&dec.m);
+}
+
+// Hands a burst to the sender around this program. It leaves it out when that
+// one does not read. A pipe is full when its pages are, and those can be half empty.
+static void pass_burst(const burst_t *t) {
+    static int room;
+    int used;
+    size_t n = offsetof(burst_t, word) + (size_t)t->words * sizeof *t->word;
+    if (!room) room = fcntl(BURST_FD, F_GETPIPE_SZ);
+    if (ioctl(BURST_FD, FIONREAD, &used) || room / 2 - used < (int)n + 8192) return;
+    write_full(BURST_FD, t, n);
+}
+
+static void take_burst(const burst_t *t) {
+    int type = (int)burst_type(t), from[2], pair = chosen_pair(from);
+    if (type != 0 && type != 2 && type != 3) { // these only fill, or tell the time
+        bool can = burst_samples(t) && rx.decoder;
+        if (type != aes.told) tell_sound(type, can);
+        if (type != aes.told || !can) aes.heard = t->at;
+    }
+    if (rx.pass && from[0] == 2 * pair && from[1] == 2 * pair + 1) pass_burst(t); // else a person chose something else
+    decode_burst(t);
+}
+
+// Gives FFmpeg the sound up to a sample, silence where there is none.
+static bool play_aes3(int64_t to) {
+    static int32_t out[480][2];
+    for (int64_t at; (at = atomic_load(&rx.samples)) < to;) {
+        int n = to - at < 480 ? (int)(to - at) : 480;
+        pthread_mutex_lock(&aes.m);
+        for (int i = 0; i < n; i++) {
+            int32_t *p = aes.sound[(at + i) % PLACE];
+            memcpy(out[i], p, sizeof out[i]);
+            memset(p, 0, sizeof out[i]);
+        }
+        atomic_fetch_add(&rx.samples, n);
+        pthread_mutex_unlock(&aes.m);
+        if (!write_full(rx.afd, out, (size_t)n * sizeof *out)) return false;
+    }
+    return true;
+}
+
+// Takes the samples of a packet, the first of which plays at 'at'.
+static bool take_aes3(int64_t at, const uint8_t *b, int n) {
+    int ch = rx.a.channels, from[2], pair = chosen_pair(from);
+    if (!play_aes3(at - LATE)) return false; // after a jump the places would not reach that far
+    if (at != aes.next) aes.hole = aes.heard = at;
+    for (int p = 0; p < ch / 2; p++) aes.of[p].burst = p == pair ? take_burst : NULL;
+    for (int i = 0; i < n; i++, at++) {
+        bool plain[32];
+        for (int p = 0; p < ch / 2; p++) plain[p] = aes3_take(&aes.of[p], get32(b + (i * ch + 2 * p) * 4), get32(b + (i * ch + 2 * p + 1) * 4), at);
+        pthread_mutex_lock(&aes.m);
+        int64_t gone = atomic_load(&rx.samples);
+        for (int c = 0; c < 2 && at >= gone; c++) {
+            if (from[c] < 0) continue;
+            int p = from[c] / 2;
+            if (plain[p]) aes.sound[at % PLACE][c] = (int32_t)(get32(b + (i * ch + from[c]) * 4) << 8);
+            else if (aes.plain[p] && aes.hole > gone) // no sound since then: the first words of a burst were among the missing ones
+                for (int64_t k = aes.hole; k < at; k++) aes.sound[k % PLACE][c] = 0;
+        }
+        pthread_mutex_unlock(&aes.m);
+        memcpy(aes.plain, plain, sizeof plain);
+    }
+    aes.next = at;
+    if (n && pair >= 0) {
+        pthread_mutex_lock(&aes.m);
+        int64_t decoded = aes.decoded;
+        pthread_mutex_unlock(&aes.m);
+        if (aes.plain[pair]) {
+            aes.heard = at;
+            tell_sound(0, true);
+        } else if (at - (decoded > aes.heard ? decoded : aes.heard) > 3 * AUDIO_CLOCK) tell_sound(aes.told > 0 ? aes.told : 32, false);
+        else if (aes.told > 0 && decoded > aes.heard) tell_sound(aes.told, true);
+    }
+    return play_aes3(at - LATE);
+}
+
 static bool pad_sound(int64_t to) {
+    if (rx.a.aes3) return play_aes3(to);
     static const int32_t zeros[480 * 64];
     while (atomic_load(&rx.samples) < to) {
         int64_t n = to - atomic_load(&rx.samples);
@@ -816,11 +1007,12 @@ static void *write_audio(void *arg) {
     (void)arg;
     static sound_t s;
     static int32_t out[SLOT];
-    int ch = rx.a.channels, bytes = rx.a.bits / 8;
+    int ch = rx.a.channels, bytes = rx.a.aes3 ? 4 : rx.a.bits / 8;
     double quiet = now(), fits = now(), moved = 0;
     int64_t shift = 0, seen = 0; // shift: for sound whose clock has nothing to do with the picture's
     while (!atomic_load(&stopping)) {
         int64_t have = atomic_load(&rx.samples);
+        if (rx.a.aes3 && aes.next > have) have = aes.next;
         if (!next_sound(&s)) {
             if (rx.has_video) {
                 if (!fill_silence()) break;
@@ -851,6 +1043,15 @@ static void *write_audio(void *arg) {
             }
         }
         int n = s.len / (ch * bytes), skip = 0;
+        if (rx.a.aes3 && s.rtp != aes.rtp) { // a burst with a hole is of no use, and what follows keeps its place
+            int64_t hole = (int32_t)(s.rtp - aes.rtp);
+            for (int p = 0; p < ch / 2; p++) {
+                if (hole > 0 && hole < AUDIO_CLOCK) aes3_lost(&aes.of[p]);
+                else aes3_reset(&aes.of[p]);
+            }
+            if (aes.next && hole > 0 && hole < AUDIO_CLOCK && aes.next + hole > have) have = aes.next + hole;
+        }
+        aes.rtp = s.rtp + (uint32_t)n;
         int64_t at = muldiv(t - atomic_load(&rx.origin), AUDIO_CLOCK, SEC), d = at - have;
         if (d > 10 * AUDIO_CLOCK || d < -10 * AUDIO_CLOCK) {
             if (rx.has_video) { // the picture thread moves the origin when it sees the jump
@@ -859,11 +1060,17 @@ static void *write_audio(void *arg) {
             }
             atomic_store(&rx.origin, t - muldiv(have, SEC, AUDIO_CLOCK));
         } else if (d > AUDIO_CLOCK / 500) {
-            if (!pad_sound(at)) break;
+            if (rx.a.aes3) have = at;
+            else if (!pad_sound(at)) break;
         } else if (d < -AUDIO_CLOCK / 500) {
             skip = -d < n ? (int)-d : n;
+            for (int p = 0; rx.a.aes3 && p < ch / 2; p++) aes3_lost(&aes.of[p]);
         } // within 2 ms the packet simply comes next
         fits = now();
+        if (rx.a.aes3) {
+            if (!take_aes3(have, s.data + skip * ch * bytes, n - skip)) break;
+            continue;
+        }
         int k = 0;
         int from[2];
         sound_map(ch, from);
@@ -915,7 +1122,8 @@ static bool open_streams(video_t *v, audio_t *a) {
     if (a) {
         rx.has_audio = true;
         rx.a = *a;
-        rx.outs = a->mapped ? 2 : a->channels;
+        rx.outs = a->mapped || a->aes3 ? 2 : a->channels;
+        for (int p = 0; a->aes3 && p < a->channels / 2; p++) aes3_reset(&aes.of[p]);
         if (!(rx.sound = calloc(SOUNDS, sizeof *rx.sound))) return false;
         rx.as = (stream_t){.clock = AUDIO_CLOCK, .patience = 8, .take = take_audio, .lost = audio_lost, .fec = a->fec, .pep = a->pep, .codec = ""};
     }
@@ -980,7 +1188,9 @@ int run_probe(video_t *v, audio_t *a) {
     return 0;
 }
 
-int run_receive(video_t *v, audio_t *a, const uint8_t *params, size_t params_len, int argc, char **argv) {
+int run_receive(video_t *v, audio_t *a, const uint8_t *params, size_t params_len, char **decoder, bool pass, int argc, char **argv) {
+    if ((rx.pass = pass) && fcntl(BURST_FD, F_SETFD, FD_CLOEXEC)) { complain("--pass needs descriptor %d", BURST_FD); return 2; }
+    rx.decoder = decoder;
     rx.params = params;
     rx.params_len = params_len;
     if (!open_streams(v, a)) return 1;
@@ -1013,7 +1223,7 @@ int run_receive(video_t *v, audio_t *a, const uint8_t *params, size_t params_len
     if (found != 1) { complain("the FFmpeg arguments need @TR10_INPUT@ once"); return 2; }
     signal(SIGPIPE, SIG_IGN); // a write to a closed pipe then just fails
     int fds[2];
-    if (!start_ffmpeg(args, true, fds)) return 1;
+    if (!start_ffmpeg(args, true, (const int[]){5, 6}, fds, 2)) return 1;
     pthread_t t;
     rx.vfd = fds[0];
     rx.afd = fds[1];

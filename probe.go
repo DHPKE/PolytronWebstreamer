@@ -37,6 +37,7 @@ type Program struct {
 	Preview    string  `json:"preview,omitempty"`
 
 	videoIndex, audioIndex int
+	dolby                  int  // which of the sound tracks is the first one with AC-3 and 48 kHz, counted from 1; 0: none
 	ndi                    bool // picture and sound come as two raw inputs from ndi-bridge, omt-bridge or tr10-bridge
 	split                  bool // H.264 or H.265 from tr10-bridge, with the sound in a second input
 }
@@ -52,6 +53,7 @@ type probeStream struct {
 	Transfer   string `json:"color_transfer"`
 	FieldOrder string `json:"field_order"`
 	BFrames    int    `json:"has_b_frames"`
+	SampleRate string `json:"sample_rate"`
 	FrameRate  string `json:"avg_frame_rate"`
 	RealRate   string `json:"r_frame_rate"`
 }
@@ -155,7 +157,13 @@ func probe(ctx context.Context, addr, inputIP string) ([]Program, error) {
 
 func describe(streams []probeStream) (Program, bool) {
 	g := Program{videoIndex: -1, audioIndex: -1}
+	tracks := 0
 	for _, s := range streams {
+		if s.CodecType == "audio" {
+			if tracks++; g.dolby == 0 && s.CodecName == "ac3" && s.SampleRate == "48000" {
+				g.dolby = tracks
+			}
+		}
 		switch {
 		case s.CodecType == "video" && g.videoIndex < 0:
 			g.videoIndex, g.Video, g.Width, g.Height, g.PixFmt = s.Index, s.CodecName, s.Width, s.Height, s.PixFmt

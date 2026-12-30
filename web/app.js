@@ -236,6 +236,7 @@ function updateTile(t, c, s) {
   t.tr10Label.title = !state.machine.tr10 ? state.machine.tr10Problem : !sends && chosen ? "Switched off by an NMOS controller"
     : `${{...tr10Kinds, raw: "Uncompressed"}[c.tr10.video] ?? "Sound only"}${s?.tr10Kbit && c.tr10.video ? `, ${Math.round(s.tr10Kbit / 1000)} Mbit/s` : ""}`;
   if (!t.busy && !t.error.textContent && s?.tr10 && !["running", "waiting"].includes(s.tr10)) t.error.textContent = `Cannot send TR-10: ${sentence(s.tr10)}`;
+  if (!t.busy && !t.error.textContent && s?.sound) t.error.textContent = `No sound: ${sentence(s.sound)}`;
   for (const [paths, what] of [[s?.sentPaths, "output"], [s?.receivedPaths, "input"]])
     if (!t.busy && !t.error.textContent && paths && !paths.protected && paths.note) t.error.textContent = `The TR-10 ${what} has no protection now: ${sentence(paths.note)}`;
   if (!t.busy) for (const k of ["video", "audio"]) t.mcast[k].box.checked = c.multicast[k];
@@ -338,7 +339,7 @@ function openLinks(id) {
   if (tr10) {
     const ways = (first, second) => state.settings.tr10.secondIP && second ? `${first} and ${second}` : first;
     if (c.tr10.video) rows.push([true, `TR-10 picture (${tr10Kinds[c.tr10.video]})`, ways(c.tr10.videoGroup, c.tr10.videoGroup2)]);
-    if (c.tr10.audio) rows.push([true, "TR-10 sound (L24, 48 kHz, stereo)", ways(c.tr10.audioGroup, c.tr10.audioGroup2)]);
+    if (c.tr10.audio) rows.push([true, `TR-10 sound (${c.tr10.aes3 ? "AES3" : "L24"}, 48 kHz, stereo)`, ways(c.tr10.audioGroup, c.tr10.audioGroup2)]);
     api("GET", `/channels/${encodeURIComponent(id)}/tr10`).then(sdp => {
       for (const [k, label] of [["video", "TR-10 picture, SDP"], ["audio", "TR-10 sound, SDP"]]) if (sdp[k]) $("#link-list").append(textRow(label, sdp[k]));
     }).catch(() => {});
@@ -489,6 +490,7 @@ function tr10Form(form, f, c) {
   f.trMbit.value = o.mbit || "";
   f.trAudio.checked = o.audio;
   f.trFEC.checked = !!o.fec;
+  f.trAES3.checked = !!o.aes3;
   [f.trvHost.value, f.trvPort.value] = splitGroup(o.videoGroup);
   [f.traHost.value, f.traPort.value] = splitGroup(o.audioGroup);
   const second = !!settings.tr10.secondIP;
@@ -521,7 +523,7 @@ function tr10Form(form, f, c) {
   f.trVideoSDP.value = c.tr10In.video.sdp;
   f.trAudioSDP.value = c.tr10In.audio.sdp;
   const map = c.soundMap ?? {}, sound = () => {
-    const received = Number(/^a=rtpmap:\d+ L\d+\/\d+(?:\/(\d+))?/m.exec(f.trAudioSDP.value)?.[1] ?? (f.trAudioSDP.value.trim() ? 1 : 2));
+    const received = Number(/^a=rtpmap:\d+ (?:L|AM)\d+\/\d+(?:\/(\d+))?/m.exec(f.trAudioSDP.value)?.[1] ?? (f.trAudioSDP.value.trim() ? 1 : 2));
     soundChoice([f.trInLeft, f.trInRight], map.in, Array.from({length: received}, (_, i) => `Channel ${i + 1}`));
     $("#tr10-in-sound").hidden = received <= 2 && !map.in && f.trInLeft.value === "0" && f.trInRight.value === "0";
   };
@@ -529,7 +531,12 @@ function tr10Form(form, f, c) {
   sound();
   f.trAudioSDP.onchange = sound;
   soundChoice([f.trOutLeft, f.trOutRight], map.out, ["Left", "Right"]);
-  $("#tr10-out-sound").hidden = !map.out; // only a controller swaps what is sent
+  const aes3 = () => {
+    $("#tr10-aes3").hidden = !f.trAudio.checked;
+    $("#tr10-out-sound").hidden = !map.out || f.trAES3.checked; // only a controller swaps what is sent
+  };
+  f.trAudio.onchange = f.trAES3.onchange = aes3;
+  aes3();
   for (const box of [f.trInLeft, f.trInRight, f.trOutLeft, f.trOutRight]) box.dataset.was = box.value;
   found.replaceChildren(option("", "Search first, or paste the SDP below"));
   let senders = [];
@@ -579,7 +586,7 @@ $("#tr10-key-new").onclick = () => {
 function tr10Values(f, c) {
   const v = {};
   if (state.settings.tr10.enabled) v.tr10 = {video: f.trVideo.value, format: f.trFormat.value, bpp: Number(f.trBPP.value), mbit: decimal(f.trMbit.value) || 0, audio: f.trAudio.checked,
-    keyID: f.trKey.value, fec: f.trFEC.checked, videoGroup: group(f.trvHost, f.trvPort), audioGroup: group(f.traHost, f.traPort), videoGroup2: group(f.trvHost2, f.trvPort2), audioGroup2: group(f.traHost2, f.traPort2),
+    keyID: f.trKey.value, fec: f.trFEC.checked, aes3: f.trAES3.checked, videoGroup: group(f.trvHost, f.trvPort), audioGroup: group(f.traHost, f.traPort), videoGroup2: group(f.trvHost2, f.trvPort2), audioGroup2: group(f.traHost2, f.traPort2),
     // What a controller switched off stays off, unless it is chosen anew here.
     videoOff: !!c.tr10.videoOff && f.trVideo.value === c.tr10.video, audioOff: !!c.tr10.audioOff && f.trAudio.checked && c.tr10.audio};
   // A new description starts afresh; an unchanged one keeps what a controller set.

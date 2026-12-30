@@ -260,7 +260,7 @@ size_t video_block(uint8_t *b, const video_t *v, uint16_t ppih, uint16_t plev) {
 // TR-10-3 section 11.
 size_t audio_block(uint8_t *b, const audio_t *a) {
     size_t n = strnlen(a->order, sizeof a->order), words = (n + 3) / 4;
-    put16(b, 0x0002);
+    put16(b, a->aes3 ? 0x0004 : 0x0002); // TR-10-12 section 10
     put16(b + 2, (uint32_t)(5 + words - 1));
     put32(b + 4, AUDIO_CLOCK);
     b[8] = (uint8_t)a->bits;
@@ -273,7 +273,7 @@ size_t audio_block(uint8_t *b, const audio_t *a) {
 }
 
 size_t build_report(uint8_t *b, uint32_t ssrc, int64_t tai, uint32_t rtp, uint32_t packets, uint32_t octets,
-                    const uint8_t *media, size_t media_len, const char *cname) {
+                    const uint8_t *media, size_t media_len, uint8_t changes, const char *cname) {
     size_t block = 84 + media_len, n = 28 + block;
     b[0] = 0x80;
     b[1] = 200;
@@ -287,7 +287,7 @@ size_t build_report(uint8_t *b, uint32_t ssrc, int64_t tai, uint32_t rtp, uint32
     put16(b + 28, 0x5831);
     put16(b + 30, (uint32_t)(block / 4 - 1));
     pthread_mutex_lock(&info.m);
-    put32(b + 32, (uint32_t)info.version << 24);
+    put32(b + 32, (uint32_t)(uint8_t)(info.version + changes) << 24);
     put_text(b + 36, info.refclk, 64);
     put_text(b + 100, info.mediaclk, 12);
     pthread_mutex_unlock(&info.m);
