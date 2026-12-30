@@ -11,6 +11,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -37,6 +38,7 @@ const (
 	edgeTimeout   = 15 * time.Second // an edge without contact for this long is offline
 	syncEvery     = 3 * time.Second
 	maxPending    = 10
+	maxJoins      = 30 // in pendingTime
 	pendingTime   = 10 * time.Minute
 )
 
@@ -59,17 +61,26 @@ type MasterLink struct {
 	Key        string `json:"key"`
 	Name       string `json:"name"`
 	RTSPSPort  int    `json:"rtspsPort"`
-	WebPort    string `json:"webPort"`    // the master's plain web port, for viewers
-	PublicHost string `json:"publicHost"` // this edge's address for viewers, for WebRTC
+	WebPort    string `json:"webPort"`         // the master's plain web port, for viewers
+	PublicHost string `json:"publicHost"`      // this edge's address for viewers, for WebRTC
+	Nonce      string `json:"nonce,omitempty"` // of the pairing, for the code
 }
 
-// pairCode is shown on both machines, so the person accepting knows it is the
-// right edge. It includes the certificate the edge saw, which catches a
-// mix-up; with only four digits it does not stop a machine in the middle that
-// is present during pairing.
-func pairCode(id, key, pin string) string {
-	h := sha256.Sum256([]byte(id + ":" + key + ":" + pin))
-	return fmt.Sprintf("%04d", binary.BigEndian.Uint32(h[:4])%10000)
+// pairCode is shown on both machines, and a person compares it. It covers the
+// edge's key and the certificate the edge saw, so a machine in the middle has
+// another code on each side. Nobody can look for a key that gives a wanted
+// code: the edge promises its key first (keyPromise), then the master names
+// its nonce, and only then the edge shows the key. That leaves one guess for
+// each request, and addRequest limits those.
+func pairCode(id, key, pin, nonce string) string {
+	h := sha256.Sum256([]byte("code:" + id + ":" + key + ":" + pin + ":" + nonce))
+	n := binary.BigEndian.Uint64(h[:8]) % 1_000_000
+	return fmt.Sprintf("%03d %03d", n/1000, n%1000)
+}
+
+func keyPromise(id, key string) string {
+	h := sha256.Sum256([]byte("promise:" + id + ":" + key))
+	return hex.EncodeToString(h[:])
 }
 
 func hostName() string {
@@ -96,6 +107,7 @@ type Cluster struct {
 	mu sync.Mutex
 	// master side
 	pending map[string]*joinRequest
+	joins   []time.Time // of the last requests
 	edges   map[string]*edgeInfo
 	// edge side
 	link    linkState
@@ -105,9 +117,11 @@ type Cluster struct {
 }
 
 type joinRequest struct {
-	ID, Name, Key, IP, Port, Pin string
-	at                           time.Time
-	rejected                     bool
+	ID, Name, IP, Port, Pin string
+	Promise, Nonce          string // see pairCode
+	Key                     string // empty until the edge shows it
+	at                      time.Time
+	rejected                bool
 }
 
 type edgeInfo struct {
@@ -377,6 +391,11 @@ func (c *Cluster) addRequest(q joinRequest) error {
 			delete(c.pending, id)
 		}
 	}
+	c.joins = slices.DeleteFunc(c.joins, func(t time.Time) bool { return time.Since(t) > pendingTime })
+	if len(c.joins) >= maxJoins {
+		return errors.New("too many edges asked to connect, try again in ten minutes")
+	}
+	c.joins = append(c.joins, time.Now())
 	if c.pending[q.ID] == nil && len(c.pending) >= maxPending {
 		return errors.New("too many edges are waiting, accept or decline them on the master first")
 	}
@@ -394,6 +413,19 @@ func (c *Cluster) request(id string) *joinRequest {
 	}
 	cp := *p
 	return &cp
+}
+
+// reveal takes the key an edge promised. From then on people see its request.
+func (c *Cluster) reveal(id, key string) *joinRequest {
+	c.mu.Lock()
+	if p := c.pending[id]; p != nil && sameKey(p.Promise, keyPromise(id, key)) {
+		p.Key = key
+	}
+	c.mu.Unlock()
+	if p := c.request(id); p != nil && sameKey(p.Key, key) {
+		return p
+	}
+	return nil
 }
 
 // heard records a report from an edge.
@@ -625,7 +657,7 @@ func (c *Cluster) masterView(cfg Config) ([]edgeView, []requestView) {
 	requests := []requestView{}
 	for _, p := range c.pending {
 		if !p.rejected && time.Since(p.at) < pendingTime && isNewRequest(cfg, p) {
-			requests = append(requests, requestView{p.ID, p.Name, p.IP, pairCode(p.ID, p.Key, p.Pin)})
+			requests = append(requests, requestView{p.ID, p.Name, p.IP, pairCode(p.ID, p.Key, p.Pin, p.Nonce)})
 		}
 	}
 	sort.Slice(requests, func(a, b int) bool { return requests[a].Name+requests[a].ID < requests[b].Name+requests[b].ID })
@@ -636,7 +668,7 @@ func (c *Cluster) masterView(cfg Config) ([]edgeView, []requestView) {
 // disconnected while the master could not be reached.
 func isNewRequest(cfg Config, p *joinRequest) bool {
 	e := findEdge(cfg, p.ID)
-	return e == nil || !sameKey(e.Key, p.Key)
+	return p.Key != "" && (e == nil || !sameKey(e.Key, p.Key))
 }
 
 func remoteIP(r *http.Request) string {
@@ -656,7 +688,7 @@ func replyStatus(w http.ResponseWriter, code int, v any) {
 // edgeJoin receives a request from an edge that wants to connect. Anyone can
 // send one, so requests only wait for a person to accept them.
 func (s *Server) edgeJoin(w http.ResponseWriter, r *http.Request) {
-	var q struct{ ID, Name, Key, Port string }
+	var q struct{ ID, Name, Promise, Port string }
 	if !read(w, r, &q) {
 		return
 	}
@@ -664,7 +696,11 @@ func (s *Server) edgeJoin(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusConflict, errors.New("this server is not a master"))
 		return
 	}
-	if p, err := strconv.Atoi(q.Port); !edgeIDPattern.MatchString(q.ID) || !edgeKeyPattern.MatchString(q.Key) || err != nil || p < 1 || p > 65535 {
+	if q.Promise == "" {
+		fail(w, http.StatusConflict, errors.New("this edge has an older version than the master, update it first"))
+		return
+	}
+	if p, err := strconv.Atoi(q.Port); !edgeIDPattern.MatchString(q.ID) || !edgeKeyPattern.MatchString(q.Promise) || err != nil || p < 1 || p > 65535 {
 		fail(w, http.StatusBadRequest, errors.New("the request could not be read"))
 		return
 	}
@@ -672,13 +708,13 @@ func (s *Server) edgeJoin(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		name = "Edge " + remoteIP(r)
 	}
-	pin := s.cluster.certs.pinFor(r)
-	if err := s.cluster.addRequest(joinRequest{ID: q.ID, Name: name, Key: q.Key, IP: remoteIP(r), Port: q.Port, Pin: pin}); err != nil {
+	nonce := randomHex(16)
+	if err := s.cluster.addRequest(joinRequest{ID: q.ID, Name: name, Promise: q.Promise, Nonce: nonce, IP: remoteIP(r), Port: q.Port, Pin: s.cluster.certs.pinFor(r)}); err != nil {
 		fail(w, http.StatusTooManyRequests, err)
 		return
 	}
-	log.Printf("edge %q at %s asks to connect, code %s", name, remoteIP(r), pairCode(q.ID, q.Key, pin))
-	reply(w, map[string]string{"name": hostName()})
+	log.Printf("edge %q at %s asks to connect", name, remoteIP(r))
+	reply(w, map[string]string{"name": hostName(), "nonce": nonce})
 }
 
 // edgeHello tells an edge where to connect securely. It reveals nothing else.
@@ -739,12 +775,12 @@ func (s *Server) edgeSync(w http.ResponseWriter, r *http.Request) {
 			"addresses": ownAddresses(), "publicHost": host, "channels": channels, "logins": logins, "servers": s.cluster.pick(cfg, id, false)})
 		return
 	}
-	if p := s.cluster.request(id); p != nil && sameKey(key, p.Key) {
+	if p := s.cluster.reveal(id, key); p != nil {
 		if p.rejected {
 			fail(w, http.StatusForbidden, errors.New("the master declined this edge"))
 			return
 		}
-		replyStatus(w, http.StatusAccepted, map[string]string{"code": pairCode(p.ID, p.Key, p.Pin)})
+		replyStatus(w, http.StatusAccepted, true)
 		return
 	}
 	fail(w, http.StatusUnauthorized, errors.New("the master does not know this edge"))
@@ -758,7 +794,7 @@ func (s *Server) edgeLeave(w http.ResponseWriter, r *http.Request) {
 		s.removeEdge(w, id)
 		return
 	}
-	if p := s.cluster.request(id); p != nil && sameKey(key, p.Key) {
+	if p := s.cluster.reveal(id, key); p != nil {
 		s.cluster.forget(id)
 	}
 	reply(w, true)
@@ -766,7 +802,7 @@ func (s *Server) edgeLeave(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) acceptEdge(w http.ResponseWriter, r *http.Request) {
 	p := s.cluster.request(r.PathValue("id"))
-	if p == nil || p.rejected {
+	if p == nil || p.rejected || p.Key == "" {
 		fail(w, http.StatusNotFound, errors.New("this request has expired, connect the edge again"))
 		return
 	}
@@ -930,7 +966,7 @@ type fromMaster struct {
 func (c *Cluster) syncOnce(ctx context.Context, cfg Config) {
 	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
-	code := pairCode(cfg.EdgeID, cfg.Master.Key, cfg.Master.Pin)
+	code := pairCode(cfg.EdgeID, cfg.Master.Key, cfg.Master.Pin, cfg.Master.Nonce)
 	res, err := c.post(ctx, cfg, "/api/edge/sync", map[string]any{"viewers": c.engine.countViewers(ctx), "addresses": ownAddresses(), "logins": true})
 	if err != nil {
 		if errors.Is(ctx.Err(), context.Canceled) {
@@ -1155,7 +1191,7 @@ func (s *Server) connectMaster(w http.ResponseWriter, r *http.Request) {
 		id = randomHex(8)
 	}
 	key := randomHex(24)
-	b, _ := json.Marshal(map[string]string{"id": id, "name": hostName(), "key": key, "port": s.cluster.port})
+	b, _ := json.Marshal(map[string]string{"id": id, "name": hostName(), "promise": keyPromise(id, key), "port": s.cluster.port})
 	req, _ := http.NewRequestWithContext(ctx, "POST", u+"/api/edge/join", bytes.NewReader(b))
 	req.Header.Set("Content-Type", "application/json")
 	// The first contact trusts the certificate it sees and remembers it.
@@ -1176,22 +1212,26 @@ func (s *Server) connectMaster(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadGateway, errors.New("the master's certificate could not be read"))
 		return
 	}
-	var a struct{ Name string }
+	var a struct{ Name, Nonce string }
 	json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&a)
+	if !edgeKeyPattern.MatchString(a.Nonce) {
+		fail(w, http.StatusBadGateway, errors.New("the master has an older version than this edge, update it first"))
+		return
+	}
 	name, err := cleanName(a.Name)
 	if err != nil {
 		name = u
 	}
 	err = s.store.update(func(c *Config) error {
 		c.EdgeID, c.Channels = id, []Channel{}
-		c.Master = &MasterLink{URL: u, Pin: pin, Key: key, Name: name, RTSPSPort: portRTSPS}
+		c.Master = &MasterLink{URL: u, Pin: pin, Key: key, Nonce: a.Nonce, Name: name, RTSPSPort: portRTSPS}
 		return nil
 	})
 	if err != nil {
 		fail(w, http.StatusInternalServerError, err)
 		return
 	}
-	s.cluster.newLink(linkState{State: "pending", Code: pairCode(id, key, pin)})
+	s.cluster.newLink(linkState{State: "pending", Code: pairCode(id, key, pin, a.Nonce)})
 	s.manager.apply()
 	reply(w, true)
 }

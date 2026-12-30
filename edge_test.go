@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -89,12 +91,79 @@ func TestMasterURL(t *testing.T) {
 	}
 }
 
-func TestPairCodeIncludesCertificate(t *testing.T) {
-	if pairCode("e1", "k", "pin-a") == pairCode("e1", "k", "pin-b") && pairCode("e1", "k", "pin-a") == pairCode("e1", "k", "pin-c") {
-		t.Error("a different certificate should change the code")
+func TestPairCode(t *testing.T) {
+	codes := map[string]bool{}
+	for _, c := range [][4]string{{"e1", "k", "p", "n"}, {"e2", "k", "p", "n"}, {"e1", "l", "p", "n"}, {"e1", "k", "q", "n"}, {"e1", "k", "p", "m"}} {
+		code := pairCode(c[0], c[1], c[2], c[3])
+		if !regexp.MustCompile(`^\d{3} \d{3}$`).MatchString(code) {
+			t.Errorf("code %q", code)
+		}
+		codes[code] = true
 	}
-	if c := pairCode("e1", "k", "p"); len(c) != 4 || c != pairCode("e1", "k", "p") {
-		t.Errorf("code %q", c)
+	if len(codes) != 5 {
+		t.Error("ID, key, certificate and nonce must each change the code")
+	}
+}
+
+// The edge shows its key only after the master named its nonce, and nobody
+// sees or can accept a request before that.
+func TestPairing(t *testing.T) {
+	st, err := openStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.update(func(c *Config) error { c.Role = "master"; return nil })
+	s := &Server{store: st, cluster: newCluster(st, nil, newManager(t.Context(), st, nil, ""), testCerts(t), "8080", "")}
+	id, key := "0011223344556677", strings.Repeat("ab", 24)
+	call := func(h http.HandlerFunc, body, auth string) (int, string) {
+		r, w := httptest.NewRequest("POST", "/", strings.NewReader(body)), httptest.NewRecorder()
+		r.SetPathValue("id", id)
+		r.Header.Set("Authorization", "Bearer "+auth)
+		h(w, r)
+		return w.Code, w.Body.String()
+	}
+	join := func(promise string) (int, string) {
+		return call(s.edgeJoin, `{"id":"`+id+`","name":"Edge","port":"8080","promise":"`+promise+`"}`, "")
+	}
+	seen := func() int { _, q := s.cluster.masterView(st.get()); return len(q) }
+
+	if code, _ := call(s.edgeJoin, `{"id":"`+id+`","name":"Edge","port":"8080","key":"`+key+`"}`, ""); code != http.StatusConflict {
+		t.Error("an older edge must be told to update", code)
+	}
+	code, first := join(keyPromise(id, key))
+	if code != 200 || seen() != 0 {
+		t.Fatal(code, seen())
+	}
+	if code, _ := call(s.acceptEdge, "", ""); code != http.StatusNotFound {
+		t.Error("accepted without a key")
+	}
+	if code, _ := call(s.edgeSync, `{}`, id+":"+strings.Repeat("cd", 24)); code != http.StatusUnauthorized || seen() != 0 {
+		t.Error("another key than the promised one", code)
+	}
+	if code, _ := call(s.edgeSync, `{}`, id+":"+key); code != http.StatusAccepted || seen() != 1 {
+		t.Fatal(code, seen())
+	}
+	_, q := s.cluster.masterView(st.get())
+	var a struct{ Nonce string }
+	json.Unmarshal([]byte(first), &a)
+	if q[0].Code != pairCode(id, key, s.cluster.certs.pinFor(httptest.NewRequest("GET", "/", nil)), a.Nonce) {
+		t.Error("the edge would show another code")
+	}
+	if code, second := join(keyPromise(id, key)); code != 200 || second == first || seen() != 0 {
+		t.Error("each request needs a nonce of its own")
+	}
+	call(s.edgeSync, `{}`, id+":"+key)
+	if code, _ := call(s.acceptEdge, "", ""); code != 200 || st.get().Edges[0].Key != key {
+		t.Error("not accepted")
+	}
+	if code, _ := call(s.edgeSync, `{}`, id+":"+key); code != 200 {
+		t.Error("the accepted edge", code)
+	}
+	for range maxJoins {
+		code, _ = join(keyPromise(id, key))
+	}
+	if code != http.StatusTooManyRequests {
+		t.Error("requests must be limited, or one of them gets the wanted code", code)
 	}
 }
 

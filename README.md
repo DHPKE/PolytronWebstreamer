@@ -82,13 +82,13 @@ Raw pictures (NDI, OMT, JPEG XS, uncompressed) and everything browsers cannot pl
 
 ### Edge servers
 
-Edges take viewers off the master. Install the server the same way on another machine and choose **Edge** on the first start. The edge lists the masters it finds on the local network; press **Connect to master**, or type the master's address. The master then shows a request with a four-digit code: press **Accept** if the edge shows the same code.
+Edges take viewers off the master. Install the server the same way on another machine and choose **Edge** on the first start. The edge lists the masters it finds on the local network; press **Connect to master**, or type the master's address. The master then shows a request with a six-digit code: press **Accept** only if the edge shows the same code. Both need the same version for this step; edges that are connected already stay connected through an update.
 
 From then on the edge fetches each channel once from the master and serves viewers itself. The player page `/watch/<channel>` and the HLS address on the master send each new viewer to the least busy edge, and the player moves to another server when one fails. RTMP and SRT devices stay on the server they connect to, so give them an edge's address.
 
 Under **Edges** on the master you can change the address viewers use to reach an edge, for example when it has a public name, or remove it.
 
-Edges and master talk over HTTPS and RTSPS with their own certificates, so the connection is encrypted even across the internet. Do the pairing (Connect and Accept) on a trusted network: the four-digit code catches a mix-up, but not someone who intercepts the connection at that moment. Open the ports below on the master for edges that are not on the local network, and connect them with the typed address.
+Edges and master talk over HTTPS and RTSPS with their own certificates, so the connection is encrypted even across the internet. Compare the code when you accept an edge: somebody who intercepts the connection at that moment has another code on each side, and only one chance in a million for each attempt. Open the ports below on the master for edges that are not on the local network, and connect them with the typed address.
 
 ### Channels with login
 
