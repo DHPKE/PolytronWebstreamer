@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto"
 	"crypto/rand"
@@ -304,6 +305,8 @@ type authNet struct {
 	registry   string
 	fetches    int
 	otherNames bool
+	method     string
+	fail       func(r *http.Request, typ string) bool
 }
 
 func newAuthNet(t *testing.T, ca *testCA) *authNet {
@@ -344,7 +347,7 @@ func newAuthNet(t *testing.T, ca *testCA) *authNet {
 			}
 			a.registers++
 			a.clients["own"], a.approved = "own secret", false
-			answer(w, 201, obj{"client_id": "own", "client_secret": "own secret", "client_secret_expires_at": 0, "grant_types": []string{"client_credentials"}, "token_endpoint_auth_method": "client_secret_basic"})
+			answer(w, 201, obj{"client_id": "own", "client_secret": "own secret", "client_secret_expires_at": 0, "grant_types": []string{"client_credentials"}, "token_endpoint_auth_method": cmp.Or(a.method, "client_secret_basic")})
 		case "/token":
 			id, secret, _ := r.BasicAuth()
 			r.ParseForm()
@@ -376,7 +379,15 @@ func newAuthNet(t *testing.T, ca *testCA) *authNet {
 			if len(a.got) == 0 {
 				w.WriteHeader(404)
 			}
+		case a.fail != nil && a.fail(r, string(b)):
+			w.WriteHeader(503)
 		case r.Method == "DELETE":
+			p := strings.Split(r.URL.Path, "/")
+			for k := range a.got {
+				if strings.Contains(k, "/"+p[len(p)-1]+"/") {
+					delete(a.got, k)
+				}
+			}
 			w.WriteHeader(204)
 		default:
 			var q struct {
@@ -384,6 +395,11 @@ func newAuthNet(t *testing.T, ca *testCA) *authNet {
 				Data struct{ ID, Version string }
 			}
 			json.Unmarshal(b, &q)
+			for k := range a.got { // the new version replaces the old one
+				if strings.HasPrefix(k, q.Type+"/"+q.Data.ID+"/") {
+					delete(a.got, k)
+				}
+			}
 			a.got[q.Type+"/"+q.Data.ID+"/"+q.Data.Version] = true
 			w.WriteHeader(201)
 		}
@@ -405,8 +421,9 @@ func TestLogin(t *testing.T) {
 	n, _ := testNMOS(t)
 	n.cfg.Security, n.cfg.Host, n.cfg.Issuer = "auth", "node.example.com", a.issuer
 	start := func() *client {
+		n.cfg.Login = login.count()
 		n.secure(certs, login)
-		return &client{n: n, base: "https://" + a.registry + "/x-nmos/registration/v1.3", addr: a.registry, sent: map[string]string{}}
+		return &client{n: n, base: "https://" + a.registry + "/x-nmos/registration/v1.3", addr: a.registry, registered: &registered{sent: map[string]string{}}}
 	}
 	ctx := context.Background()
 	c := start()
@@ -420,7 +437,9 @@ func TestLogin(t *testing.T) {
 	if c.register(ctx) || !strings.Contains(n.explain(c), "could not register at the sign-in server") {
 		t.Fatal(n.explain(c))
 	}
-	login.set(loginData{Initial: "start"}, true)
+	login.typed(loginData{Initial: loginClient{Secret: "start"}})
+	c = start()
+	n.auth.refresh(ctx)
 	for range 3 {
 		if c.register(ctx) || !strings.Contains(n.explain(c), "waiting for approval") {
 			t.Fatal(n.explain(c))
@@ -430,18 +449,21 @@ func TestLogin(t *testing.T) {
 	if !c.register(ctx) || a.registers != 1 {
 		t.Fatal(n.explain(c), a.registers)
 	}
-	if d := loadLogin(dir).get(); d.ClientID != "own" || !sameIssuer(d.Issuer, a.issuer) {
+	if d := loadLogin(dir).get(); d.Own[a.issuer].ID != "own" || d.Initial.Issuer != a.issuer {
 		t.Fatalf("saved: %+v", d)
 	}
 	if x := must(os.Stat(filepath.Join(dir, "nmos-oauth.json"))); x.Mode().Perm() != 0o600 {
 		t.Error(x.Mode())
 	}
 	// The typed one, with characters that must be written in a special way.
-	login.set(loginData{ClientID: "typed", Secret: "s:e&c ret"}, true)
+	login.typed(loginData{Typed: loginClient{ID: "typed", Secret: "s:e&c ret"}})
 	c = start()
 	n.auth.refresh(ctx)
 	if !c.register(ctx) || len(a.tokens) != 2 {
 		t.Fatal(n.explain(c), len(a.tokens))
+	}
+	if d := loadLogin(dir).get(); d.Typed.Issuer != a.issuer {
+		t.Fatalf("not tied to the server that accepted it: %+v", d)
 	}
 	c.health(ctx)
 	if len(a.tokens) != 2 {
@@ -476,11 +498,25 @@ func TestLogin(t *testing.T) {
 		}
 	}
 	// A client that was registered at one sign-in server is not shown to another.
-	login.set(loginData{ClientID: "own", Secret: "own secret", Issuer: "https://before.example.com"}, true)
+	for _, d := range []loginData{{Own: map[string]loginClient{"https://before.example.com": {ID: "own", Secret: "own secret"}}, Initial: loginClient{Secret: "start", Issuer: "https://before.example.com"}},
+		{Typed: loginClient{ID: "typed", Secret: "s:e&c ret", Issuer: "https://before.example.com"}}} {
+		login.typed(d)
+		c = start()
+		n.auth.refresh(ctx)
+		before := len(a.tokens)
+		if c.health(ctx) != 0 || a.registers != 1 || len(a.tokens) != before || c.failed == nil {
+			t.Error(n.explain(c), a.registers)
+		}
+	}
+	// An answer that cannot be used does not lead to one client after the other.
+	login.typed(loginData{Initial: loginClient{Secret: "start"}})
+	a.set(func() { a.method = "client_secret_post" })
 	c = start()
 	n.auth.refresh(ctx)
-	if c.health(ctx) != 0 || a.registers != 1 || !strings.Contains(n.explain(c), "could not register") {
-		t.Error(n.explain(c))
+	for range 3 {
+		if c.health(ctx) != 0 || a.registers != 2 || !strings.Contains(n.explain(c), "does not offer the way") {
+			t.Error(n.explain(c), a.registers)
+		}
 	}
 	// A server that calls itself something else is not trusted.
 	a.set(func() { a.otherNames = true })
@@ -537,27 +573,242 @@ func TestNewKeys(t *testing.T) {
 func TestLoginSettings(t *testing.T) {
 	for issuer, ok := range map[string]bool{"": true, "https://auth.example.com": true, "https://auth.example.com:8443/realms/a": true, "http://auth.example.com": false, "auth.example.com": false,
 		"https://u:p@auth.example.com": false, "https://auth.example.com/?a": false, "https://": false} {
-		c := TR10Config{Security: "auth", Host: "node.example.com", Issuer: issuer}
+		c := TR10Config{Enabled: true, Security: "auth", Host: "node.example.com", Issuer: issuer}
 		if err := c.check(); (err == nil) != ok {
 			t.Errorf("%s: %v", issuer, err)
 		}
 	}
-	m := &Manager{tr10Notify: func() {}}
-	s := &Server{nmos: &nmosService{m: m, login: loadLogin(t.TempDir())}}
-	put := func(body string) int {
-		w := httptest.NewRecorder()
-		s.changeLogin(w, httptest.NewRequest("PUT", "/api/nmos/login", strings.NewReader(body)))
-		return w.Code
-	}
-	for body, code := range map[string]int{`{"clientID":"a"}`: 400, `{"secret":"a"}`: 400, `{"clientID":"a","secret":"b","initial":"c"}`: 400, `{"clientID":"a\nb","secret":"b"}`: 400, `{"initial":"a\r\nb"}`: 400, `{}`: 200} {
-		if got := put(body); got != code {
-			t.Errorf("%s: %d", body, got)
+	for in, ok := range map[loginInput]bool{{"a", "", ""}: false, {"", "a", ""}: false, {"a", "b", "c"}: false, {"a\nb", "b", ""}: false, {"", "", "a b"}: false,
+		{"", "", "a\r\nb"}: false, {}: true, {" id ", "hidden", ""}: true, {"", "", "x"}: true} {
+		if _, err := in.data(""); (err == nil) != ok {
+			t.Errorf("%q: %v", in, err)
 		}
 	}
-	if put(`{"clientID":" id ","secret":"hidden"}`) != 200 || s.nmos.login.count() != 2 {
-		t.Error(s.nmos.login.count())
+	l := loadLogin(t.TempDir())
+	l.typed(must(loginInput{" id ", "hidden", ""}.data("https://auth.example.com")))
+	if l.count() != 1 || l.get().Typed != (loginClient{ID: "id", Secret: "hidden", Issuer: "https://auth.example.com"}) {
+		t.Error(l.count(), l.get())
 	}
-	if b := string(must(json.Marshal(s.nmos.loginView()))); strings.Contains(b, "hidden") || !strings.Contains(b, `"clientID":"id"`) {
+	if b := string(must(json.Marshal(l.view()))); strings.Contains(b, "hidden") || !strings.Contains(b, `"clientID":"id"`) {
 		t.Error(b)
+	}
+	s := &Server{nmos: &nmosService{m: &Manager{tr10Notify: func() {}}, login: l}}
+	w := httptest.NewRecorder()
+	if s.forgetLogin(w, nil); w.Code != 200 || l.count() != 2 || l.get().Typed.ID != "" {
+		t.Error(w.Code, l.get())
+	}
+	// Each lost answer waits longer, up to a limit.
+	for _, want := range []time.Duration{1, 2, 4} {
+		l.postpone("a", time.Minute, "x")
+		if d := time.Until(l.later["a"].at); d < want*time.Minute-time.Second || d > want*time.Minute || l.wait("a") == nil || l.wait("b") != nil {
+			t.Error(want, d)
+		}
+	}
+	for range 20 {
+		l.postpone("a", time.Minute, "x")
+	}
+	if l.later["a"].pause != longestPause {
+		t.Error(l.later["a"].pause)
+	}
+}
+
+// Two sign-in servers: the second one is asked when the first one is away.
+func TestTwoSignInServers(t *testing.T) {
+	ca, certs := newTestCA(t, "Test CA"), testCerts(t)
+	certs.setTrust(ca.pem())
+	a, b := newAuthNet(t, ca), newAuthNet(t, ca)
+	login := loadLogin(t.TempDir())
+	login.typed(loginData{Initial: loginClient{Secret: "start"}})
+	n, _ := testNMOS(t)
+	n.cfg.Security, n.cfg.Host = "auth", "node.example.com"
+	n.cfg.Login = login.count()
+	n.secure(certs, login)
+	ctx := context.Background()
+	sa, sb := must(n.auth.load(ctx, a.issuer)), must(n.auth.load(ctx, b.issuer))
+	n.auth.servers = []authServer{sa, sb}
+	get := func(from *authNet) error {
+		t.Helper()
+		tok, err := n.ticket.get(ctx, true)
+		if (err == nil) != from.tokens[tok] {
+			t.Fatal("a token of the other one", err)
+		}
+		return err
+	}
+	if err := get(a); err == nil || !strings.Contains(err.Error(), "waiting for approval") || b.registers != 0 {
+		t.Fatal(err, b.registers)
+	}
+	a.approved = true
+	if err := get(a); err != nil {
+		t.Fatal(err)
+	}
+	// The token is good: nobody else is asked, whatever is wrong with the first one.
+	dead, old, ended := sa, sa, func() { n.ticket.expires, n.ticket.renew = time.Time{}, time.Time{} }
+	dead.tokenURL = "https://localhost:1/token"
+	old.old = true
+	for _, list := range [][]authServer{{dead, sb}, {sb, dead}, {sb}} {
+		n.auth.servers = list
+		n.ticket.renew = time.Time{}
+		if tok, err := n.ticket.get(ctx, false); err != nil || !a.tokens[tok] || len(b.tokens) != 0 || b.registers != 0 {
+			t.Fatal(err, b.registers)
+		}
+	}
+	n.auth.servers = []authServer{old, sb}
+	if err := get(a); err != nil {
+		t.Fatal(err)
+	}
+	// It ended: the second one takes over, without ever seeing the token for registering at the first one.
+	ended()
+	n.auth.servers = []authServer{dead, sb}
+	if _, err := n.ticket.get(ctx, false); err == nil || b.registers != 0 {
+		t.Fatal("registered with the token of the first one")
+	}
+	login.change(func(d *loginData) { d.Own[b.issuer] = loginClient{ID: "typed", Secret: "s:e&c ret"} })
+	if err := get(b); err != nil {
+		t.Fatal(err)
+	}
+	// The first one is back, but the present token is of the second one.
+	n.auth.servers = []authServer{sa, sb}
+	if err := get(b); err != nil {
+		t.Fatal(err)
+	}
+	ended()
+	if err := get(a); err != nil || a.registers != 1 {
+		t.Fatal(err, a.registers)
+	}
+	// The first one answers, but refuses: the second one knows this server already.
+	a.set(func() { a.approved = false })
+	ended()
+	if err := get(b); err != nil {
+		t.Fatal(err)
+	}
+	// Another node takes over what this one had.
+	next, _ := testNMOS(t)
+	next.cfg = n.cfg
+	next.secure(certs, login)
+	if next.inherit(n); len(next.auth.servers) != 2 || next.ticket.token != n.ticket.token || next.ticket.from != sb.issuer {
+		t.Error("nothing taken over")
+	}
+	next.cfg.Issuer = "https://other.example.com"
+	next.secure(certs, login)
+	if next.inherit(n); len(next.auth.servers) != 0 || next.ticket.token != "" {
+		t.Error("taken over from another sign-in server")
+	}
+	// Something new was typed in, perhaps for other settings than those of this node.
+	before := len(a.tokens) + len(b.tokens)
+	login.typed(loginData{Typed: loginClient{ID: "typed", Secret: "s:e&c ret"}})
+	ended()
+	if _, err := n.ticket.get(ctx, false); err == nil || len(a.tokens)+len(b.tokens) != before || login.get().Typed.Issuer != "" {
+		t.Error("used by a node with older settings", err)
+	}
+}
+
+// A secret without a sign-in server belongs to the first one that may have read it.
+func TestSecretStaysWithOne(t *testing.T) {
+	ca, certs := newTestCA(t, "Test CA"), testCerts(t)
+	certs.setTrust(ca.pem())
+	b := newAuthNet(t, ca)
+	reached := 0
+	gone := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached++
+		c, _, _ := w.(http.Hijacker).Hijack() // it was read, and no answer comes
+		c.Close()
+	}))
+	cert := must(tls.X509KeyPair(func() ([]byte, []byte) { c, k := ca.sign(testKey, time.Hour, "localhost"); return []byte(c), []byte(k) }()))
+	gone.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
+	gone.StartTLS()
+	defer gone.Close()
+	at := strings.Replace(gone.URL, "127.0.0.1", "localhost", 1)
+	ctx := context.Background()
+	for _, d := range []loginData{{Typed: loginClient{ID: "typed", Secret: "s:e&c ret"}}, {Initial: loginClient{Secret: "start"}}} {
+		login := loadLogin(t.TempDir())
+		login.typed(d)
+		n, _ := testNMOS(t)
+		n.cfg.Security, n.cfg.Host, n.cfg.Login = "auth", "node.example.com", login.count()
+		n.secure(certs, login)
+		a := authServer{issuer: at, tokenURL: at + "/token", registerURL: at + "/register"}
+		n.auth.servers = []authServer{a, must(n.auth.load(ctx, b.issuer))}
+		reached = 0
+		for range 2 {
+			if _, err := n.ticket.get(ctx, false); err == nil || len(b.tokens) != 0 || b.registers != 0 {
+				t.Errorf("sent to both: %v", err)
+			}
+		}
+		if x := login.get(); reached == 0 || cmp.Or(x.Typed.Issuer, x.Initial.Issuer) != at {
+			t.Errorf("%d %+v", reached, x)
+		}
+	}
+	if reached != 1 {
+		t.Error("registered again at once: ", reached)
+	}
+}
+
+// Whatever a registry did not take is sent again, and what it did not give back is taken back again.
+func TestRegistryFailsHalfway(t *testing.T) {
+	ca, certs := newTestCA(t, "Test CA"), testCerts(t)
+	certs.setTrust(ca.pem())
+	a := newAuthNet(t, ca)
+	login := loadLogin(t.TempDir())
+	login.typed(loginData{Typed: loginClient{ID: "typed", Secret: "s:e&c ret"}})
+	n, m := testNMOS(t)
+	n.cfg.Security, n.cfg.Host = "auth", "node.example.com"
+	n.cfg.Login = login.count()
+	n.secure(certs, login)
+	ctx, cancel := context.WithCancel(context.Background())
+	n.auth.servers = []authServer{must(n.auth.load(ctx, a.issuer))}
+	n.cfg.Registry = a.registry
+	n.cfg.IP = "127.0.0.1"
+	done := make(chan struct{})
+	n.reg.wake()
+	go func() { n.discover(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+	all := func(want bool, what string) {
+		t.Helper()
+		for range 400 {
+			ok := true
+			a.set(func() {
+				for _, r := range n.snapshot() {
+					ok = ok && a.got[r.kind+"/"+r.id+"/"+r.version]
+				}
+				ok = ok && len(a.got) == len(n.snapshot())
+			})
+			if ok == want {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("%s: %v", what, a.got)
+	}
+	all(true, "registered")
+	// The registry restarts empty and fails once in the middle of the new registration.
+	posts := 0
+	a.set(func() {
+		a.got = map[string]bool{}
+		a.fail = func(r *http.Request, _ string) bool {
+			if r.Method == "POST" {
+				posts++
+			}
+			return posts == 4
+		}
+	})
+	n.reg.wake()
+	all(true, "after a failure halfway")
+	if posts < 5 {
+		t.Fatal("nothing failed")
+	}
+	// A sender goes while the registry refuses to forget it.
+	refused := 0
+	a.set(func() {
+		a.fail = func(r *http.Request, _ string) bool {
+			if r.Method == "DELETE" {
+				refused++
+			}
+			return r.Method == "DELETE" && refused < 3
+		}
+	})
+	m.store.update(func(c *Config) error { c.Channels[0].TR10.Audio = false; return nil })
+	n.refresh()
+	all(true, "a sender that went")
+	if refused < 3 {
+		t.Fatal(refused)
 	}
 }

@@ -315,6 +315,10 @@ func (s *nmosService) current() (*NMOS, string) {
 }
 
 func (s *nmosService) config() (NMOSConfig, bool) {
+	logins := 0 // first: with a newer one the settings may be older than the login
+	if s.login != nil {
+		logins = s.login.count()
+	}
 	cfg := s.m.store.get()
 	if !cfg.TR10.Enabled || !tr10Ready || cfg.Role == "edge" {
 		return NMOSConfig{}, false
@@ -351,35 +355,46 @@ func (s *nmosService) config() (NMOSConfig, bool) {
 		trust = s.certs.nmosTrust().pin
 	}
 	if cfg.TR10.Security == "auth" {
-		issuer, login = cfg.TR10.Issuer, s.login.count()
+		issuer, login = cfg.TR10.Issuer, logins
 	}
 	return NMOSConfig{NodeID: cfg.TR10.NodeID, Label: hostName(), IP: ip, Port: port, Registry: cfg.TR10.Registry, Browse: cfg.TR10.Browse,
 		MAC: mac, PortName: name, Clock: ptp.now(), IP2: second, MAC2: mac2, PortName2: port2,
 		Security: cfg.TR10.Security, Host: cfg.TR10.Host, Trust: trust, Issuer: issuer, Login: login}, name != ""
 }
 
+// unfit says why a node cannot run with HTTPS. A running one ends then too, so
+// that it does not stay in the registry while nobody can reach it.
+func (s *nmosService) unfit(c NMOSConfig) error {
+	if c.Security == "" {
+		return nil
+	}
+	_, err := s.certs.nmosCertificate(c.Host)
+	return err
+}
+
 func (s *nmosService) run(ctx context.Context) {
+	var before *NMOS
 	for ctx.Err() == nil {
 		want, on := s.config()
 		if !on {
 			s.pause(ctx, 10*time.Second)
 			continue
 		}
-		if want.Security != "" {
-			if _, err := s.certs.nmosCertificate(want.Host); err != nil {
-				s.mu.Lock()
-				s.problem = err.Error()
-				s.mu.Unlock()
-				calmLog.print("NMOS", err.Error())
-				s.pause(ctx, 10*time.Second)
-				continue
-			}
+		if err := s.unfit(want); err != nil {
+			s.mu.Lock()
+			s.problem = err.Error()
+			s.mu.Unlock()
+			calmLog.print("NMOS", err.Error())
+			s.pause(ctx, 10*time.Second)
+			continue
 		}
 		run, stop := context.WithCancel(ctx)
 		n := newNMOS(want, tr10Backend{s.m, want.NodeID})
 		if n.secured() {
 			n.secure(s.certs, s.login)
+			n.inherit(before)
 		}
+		before = n
 		s.mu.Lock()
 		s.nmos, s.problem = n, ""
 		s.mu.Unlock()
@@ -392,12 +407,12 @@ func (s *nmosService) run(ctx context.Context) {
 			case err = <-done:
 				ended = true
 			case <-s.wake:
-				if now, on := s.config(); !on || now != want {
+				if now, on := s.config(); !on || now != want || s.unfit(want) != nil {
 					stop()
 					err, ended = <-done, true
 				}
 			case <-time.After(10 * time.Second): // for example another address of the network port
-				if now, on := s.config(); !on || now != want {
+				if now, on := s.config(); !on || now != want || s.unfit(want) != nil {
 					stop()
 					err, ended = <-done, true
 				}
@@ -435,11 +450,6 @@ func (s *nmosService) view() map[string]string {
 	n, problem := s.current()
 	if n == nil {
 		return map[string]string{"problem": problem}
-	}
-	if n.secured() {
-		if _, err := s.certs.nmosCertificate(n.cfg.Host); err != nil { // it expired or was removed
-			return map[string]string{"problem": err.Error()}
-		}
 	}
 	v := map[string]string{"state": n.State(), "url": n.base() + "/x-nmos/"}
 	if n.auth != nil {

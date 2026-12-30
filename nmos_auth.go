@@ -58,6 +58,7 @@ type authServer struct {
 	issuer                         string // as tokens name it
 	keysURL, tokenURL, registerURL string
 	keys                           []*rsa.PublicKey
+	old                            bool // it did not answer the last time
 }
 
 type nmosAuth struct {
@@ -155,6 +156,7 @@ func (a *nmosAuth) refresh(ctx context.Context) error {
 				continue
 			}
 			s = old[i]
+			s.old = true
 		}
 		if !slices.ContainsFunc(list, func(o authServer) bool { return o.issuer == s.issuer }) {
 			list = append(list, s)

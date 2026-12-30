@@ -114,12 +114,80 @@ func TestNMOSTrust(t *testing.T) {
 	}
 }
 
+// A file with the old and the new root goes on working when the old one ends.
+func TestTrustRotation(t *testing.T) {
+	c := testCerts(t)
+	old := func() string {
+		tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "Old CA"}, NotBefore: time.Now().Add(-2 * time.Hour), NotAfter: time.Now().Add(-time.Hour), IsCA: true, BasicConstraintsValid: true}
+		return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: must(x509.CreateCertificate(rand.Reader, tmpl, tmpl, &testKey.PublicKey, testKey))}))
+	}()
+	if c.setTrust(old) == nil {
+		t.Error("an expired root was installed")
+	}
+	ca := newTestCA(t, "New CA")
+	for _, both := range []string{old + ca.pem(), ca.pem() + old} {
+		if err := c.setTrust(both); err != nil {
+			t.Fatal(err)
+		}
+		if again := must(loadCerts(strings.TrimSuffix(c.dir, "/tls"))).nmosTrust(); again.pin == "" || len(again.view().Names) != 2 || !again.view().Expires.Equal(ca.cert.NotAfter) {
+			t.Errorf("%+v", again.info)
+		}
+	}
+	writeFile(c.trustFile(), []byte(old))
+	if again := must(loadCerts(strings.TrimSuffix(c.dir, "/tls"))).nmosTrust(); again.view() == nil || again.view().Expires.After(time.Now()) {
+		t.Error("an expired root is not shown any more")
+	}
+}
+
+// Without its certificate a node ends, and comes back with a new one.
+func TestNodeNeedsCertificate(t *testing.T) {
+	_, m := testNMOS(t)
+	ready := tr10Ready
+	tr10Ready = true
+	defer func() { tr10Ready = ready }()
+	port := must(net.Listen("tcp", "127.0.0.1:0"))
+	m.store.cfg.MulticastIP = "127.0.0.1"
+	m.store.cfg.TR10 = TR10Config{Enabled: true, Security: "tls", Host: "node.example.com", Registry: "127.0.0.1:1", Port: port.Addr().(*net.TCPAddr).Port}
+	port.Close()
+	ca, certs := newTestCA(t, "Test CA"), testCerts(t)
+	s := newNMOSService(m, certs, loadLogin(t.TempDir()))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { s.run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+	runs := func(want bool) {
+		t.Helper()
+		for range 200 {
+			if n, problem := s.current(); (n != nil) == want && (want || problem != "") {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		n, problem := s.current()
+		t.Fatal(n != nil, problem)
+	}
+	runs(false)
+	for range 2 {
+		if err := certs.setSite(ca.sign(testKey, time.Hour, "node.example.com")); err != nil {
+			t.Fatal(err)
+		}
+		s.look()
+		runs(true)
+		certs.removeSite()
+		s.look()
+		runs(false)
+	}
+}
+
 func TestSecuritySettings(t *testing.T) {
 	for _, x := range []struct {
 		security, host string
 		ok             bool
 	}{{"", "", true}, {"tls", "Node.Example.com.", true}, {"tls", "", false}, {"tls", "192.0.2.1", false}, {"tls", "a b", false}, {"on", "node.example.com", false}} {
-		c := TR10Config{Security: x.security, Host: x.host}
+		if u := (TR10Config{Security: x.security, Host: x.host, Issuer: "nonsense"}); x.security != "on" && (u.check() != nil || u.Issuer != "") {
+			t.Errorf("not in use, but it stops other changes: %+v", u)
+		}
+		c := TR10Config{Enabled: true, Security: x.security, Host: x.host}
 		if err := c.check(); (err == nil) != x.ok {
 			t.Errorf("%+v: %v", x, err)
 		} else if x.ok && x.host != "" && c.Host != "node.example.com" {

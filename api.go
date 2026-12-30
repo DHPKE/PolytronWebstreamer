@@ -128,7 +128,7 @@ func (s *Server) handler() http.Handler {
 	admin("DELETE /api/certificate", s.removeCertificate)
 	only("master", "PUT /api/nmos/root", s.uploadTrust)
 	only("master", "DELETE /api/nmos/root", s.removeTrust)
-	only("master", "PUT /api/nmos/login", s.changeLogin)
+	only("master", "DELETE /api/nmos/login", s.forgetLogin)
 	only("master", "POST /api/scan", s.scan)
 	only("master", "GET /api/ndi/sources", s.listSources(ndiSources))
 	only("master", "GET /api/omt/sources", s.listSources(omtSources))
@@ -458,7 +458,7 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 		"https":     https,
 		"machine": map[string]any{"ports": networkPorts(), "encoders": s.manager.encoders,
 			"ndi": ndiVersion, "ndiProblem": ndiProblem, "omt": omtVersion, "omtProblem": omtProblem,
-			"tr10": tr10Ready, "tr10JXS": tr10JXS, "tr10PEP": tr10PEP, "tr10Problem": tr10Problem, "nmos": s.nmos.view(), "nmosRoot": s.certs.nmosTrust().info, "nmosLogin": s.nmos.loginView(), "ptp": ptp.view()},
+			"tr10": tr10Ready, "tr10JXS": tr10JXS, "tr10PEP": tr10PEP, "tr10Problem": tr10Problem, "nmos": s.nmos.view(), "nmosRoot": s.certs.nmosTrust().view(), "nmosLogin": s.nmos.loginView(), "ptp": ptp.view()},
 		"outputs": map[string]int{"rtmp": portRTMP, "srt": portSRT, "rtsp": portRTSP},
 	})
 }
@@ -679,7 +679,9 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 		MulticastTTL                 int
 		AES67                        bool
 		TR10                         *TR10Config // missing: as it was
+		NMOSLogin                    *loginInput // missing: as it was
 	}
+	var login loginData
 	if !read(w, r, &q) {
 		return
 	}
@@ -753,6 +755,11 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 					return err
 				}
 			}
+			if q.NMOSLogin != nil {
+				if login, err = q.NMOSLogin.data(q.TR10.Issuer); err != nil {
+					return err
+				}
+			}
 			c.TR10 = *q.TR10
 			if err := checkKeys(c); err != nil {
 				return err
@@ -766,6 +773,13 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		fail(w, http.StatusBadRequest, err)
 		return
+	}
+	// Only now, or the secret could go to the sign-in server from before.
+	if q.TR10 != nil && q.NMOSLogin != nil {
+		if e := s.nmos.login.typed(login); e != nil {
+			err = fmt.Errorf("saved, but not the sign-in for the registry: %v", e)
+		}
+		s.nmos.look()
 	}
 	// The settings are saved, so the channels must follow them whatever fails now.
 	// The NDI file comes before apply(), which restarts the NDI programs that read it.
@@ -803,6 +817,7 @@ func (s *Server) removeCertificate(w http.ResponseWriter, _ *http.Request) {
 		fail(w, http.StatusInternalServerError, err)
 		return
 	}
+	s.nmos.look()
 	reply(w, true)
 }
 

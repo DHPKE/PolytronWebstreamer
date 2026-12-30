@@ -28,19 +28,27 @@ import (
 
 // checkSecurity looks at the settings for HTTPS.
 func (t *TR10Config) checkSecurity() error {
-	t.Host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(t.Host), "."))
-	t.Issuer = strings.TrimSpace(t.Issuer)
+	t.Host, t.Issuer = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(t.Host), ".")), strings.TrimSpace(t.Issuer)
 	if t.Security != "" && t.Security != "tls" && t.Security != "auth" {
 		return errors.New("unknown protection for NMOS")
 	}
-	if t.Host != "" && (!hostPattern.MatchString(t.Host) || net.ParseIP(t.Host) != nil) {
+	// What is not in use, and perhaps not even shown, must not stop other
+	// changes. It is checked when it is needed.
+	badHost, badIssuer := t.Host != "" && (!hostPattern.MatchString(t.Host) || net.ParseIP(t.Host) != nil), t.Issuer != "" && issuerURL(t.Issuer) != nil
+	uses := t.Enabled && t.Security != ""
+	switch {
+	case uses && badHost:
 		return errors.New("enter the name of this server for NMOS over HTTPS, not an address, such as streamer.example.com")
-	}
-	if t.Security != "" && t.Host == "" {
+	case uses && t.Host == "":
 		return errors.New("NMOS over HTTPS needs the name of this server that its certificate is for, such as streamer.example.com")
-	}
-	if t.Issuer != "" {
+	case uses && t.Security == "auth" && badIssuer:
 		return issuerURL(t.Issuer)
+	}
+	if badHost {
+		t.Host = ""
+	}
+	if badIssuer {
+		t.Issuer = ""
 	}
 	return nil
 }
@@ -75,8 +83,26 @@ type nmosTrust struct {
 	pool *x509.CertPool
 	pin  string // changes with the content, empty: none installed
 	info *certInfo
+	ends []time.Time
 }
 
+// view gives the end of the first certificate that is still valid, or of the
+// last one when they all ended.
+func (t nmosTrust) view() *certInfo {
+	if t.info == nil {
+		return nil
+	}
+	i, now := certInfo{Names: t.info.Names}, time.Now()
+	for _, e := range t.ends {
+		if valid, had := e.After(now), i.Expires.After(now); i.Expires.IsZero() || valid && (!had || e.Before(i.Expires)) || !valid && !had && e.After(i.Expires) {
+			i.Expires = e
+		}
+	}
+	return &i
+}
+
+// readTrust reads root certificates. Expired ones stay beside others: a file
+// with the old and the new root must go on working when the old one ends.
 func readTrust(b []byte) (nmosTrust, error) {
 	none := nmosTrust{pool: x509.NewCertPool()}
 	t := nmosTrust{pool: x509.NewCertPool(), info: &certInfo{Names: []string{}}}
@@ -95,14 +121,9 @@ func readTrust(b []byte) (nmosTrust, error) {
 		if err != nil || !c.IsCA {
 			return none, errors.New("this is not a root certificate")
 		}
-		if time.Now().After(c.NotAfter) {
-			return none, errors.New("this root certificate has expired")
-		}
 		t.pool.AddCert(c)
 		t.info.Names = append(t.info.Names, cmpName(c))
-		if t.info.Expires.IsZero() || c.NotAfter.Before(t.info.Expires) {
-			t.info.Expires = c.NotAfter
-		}
+		t.ends = append(t.ends, c.NotAfter)
 	}
 	if len(t.info.Names) == 0 {
 		return none, errors.New("this is not a certificate in a PEM file")
@@ -150,6 +171,9 @@ func (c *Certs) setTrust(text string) error {
 	t, err := readTrust(b)
 	if err != nil {
 		return err
+	}
+	if time.Now().After(t.view().Expires) {
+		return errors.New("this root certificate has expired")
 	}
 	if err := writeFile(c.trustFile(), b); err != nil {
 		return err

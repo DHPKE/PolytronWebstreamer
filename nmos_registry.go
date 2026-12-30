@@ -236,7 +236,7 @@ func (n *NMOS) discover(ctx context.Context) {
 	pause := time.Second
 	// The registries may share their data, so what the last one got is kept, and
 	// the next one is asked first whether it knows this server.
-	var last *client
+	known, reachedOne := &registered{sent: map[string]string{}}, false
 	failed, why := map[string]time.Time{}, ""
 	for ctx.Err() == nil {
 		list := n.find(ctx, nmosRegister)
@@ -254,11 +254,7 @@ func (n *NMOS) discover(ctx context.Context) {
 		reached := false
 		why = ""
 		for _, addr := range list {
-			c := &client{n: n, base: n.proto() + "://" + addr + "/x-nmos/registration/v1.3", addr: addr, sent: map[string]string{}}
-			if last != nil {
-				c.sent, c.order = last.sent, last.order
-				c.moved = true
-			}
+			c := &client{n: n, base: n.proto() + "://" + addr + "/x-nmos/registration/v1.3", addr: addr, registered: known, moved: reachedOne}
 			ok := c.stay(ctx)
 			if ctx.Err() != nil {
 				if ok {
@@ -271,7 +267,7 @@ func (n *NMOS) discover(ctx context.Context) {
 				why = n.explain(c)
 			}
 			if ok {
-				reached, last = true, c
+				reached, reachedOne = true, true
 				break // look at the present list
 			}
 		}
@@ -380,25 +376,35 @@ func (n *NMOS) announce() {
 	}
 }
 
+// registered is what the registries got, also when it was only a part.
+type registered struct {
+	sent  map[string]string // versions by "kind/id"
+	order []string          // parents first
+}
+
 // client is the registration with one registry.
 type client struct {
 	n          *NMOS
 	addr, base string
-	sent       map[string]string // versions by "kind/id"
-	order      []string
-	moved      bool  // another registry of the same network had us
-	failed     error // why the last request got no answer
-	refused    bool  // the registry does not accept our sign-in
+	*registered
+	moved   bool  // another registry of the same network had us
+	failed  error // why the last request got no answer
+	refused bool  // the registry does not accept our sign-in
 }
 
 func (c *client) post(ctx context.Context, r resource) int {
 	return c.call(ctx, "POST", c.base+"/resource", obj{"type": r.kind, "data": r.body})
 }
 
-func (c *client) remove(ctx context.Context, key string) int {
+// remove takes a resource back. False: the registry did not take it.
+func (c *client) remove(ctx context.Context, key string) bool {
 	kind, id, _ := strings.Cut(key, "/")
+	code := c.call(ctx, "DELETE", c.base+"/resource/"+kind+"s/"+id, nil)
+	if code == 0 || code >= 500 || c.refused {
+		return false
+	}
 	delete(c.sent, key)
-	return c.call(ctx, "DELETE", c.base+"/resource/"+kind+"s/"+id, nil)
+	return true
 }
 
 func (c *client) health(ctx context.Context) int {
@@ -407,13 +413,19 @@ func (c *client) health(ctx context.Context) int {
 
 func good(code int) bool { return code >= 200 && code < 300 }
 
-// register sends everything, as a node the registry has not seen.
+// register sends everything, as a node the registry has not seen. What another
+// registry got stays noted without its version, so that sync takes back there
+// what went meanwhile.
 func (c *client) register(ctx context.Context) bool {
-	c.sent, c.order = map[string]string{}, nil
+	for key := range c.sent {
+		c.sent[key] = ""
+	}
 	list := c.n.snapshot()
 	code := c.post(ctx, list[0])
 	if code == http.StatusOK { // it still knows us from before, perhaps with old streams
-		c.remove(ctx, "node/"+list[0].id)
+		if !c.remove(ctx, "node/"+list[0].id) {
+			return false
+		}
 		code = c.post(ctx, list[0])
 	}
 	if !good(code) {
@@ -440,8 +452,8 @@ func (c *client) sync(ctx context.Context) bool {
 	}
 	for i := len(c.order) - 1; i >= 0; i-- { // children first
 		if key := c.order[i]; !have[key] {
-			if _, ok := c.sent[key]; ok {
-				c.remove(ctx, key)
+			if _, ok := c.sent[key]; ok && !c.remove(ctx, key) {
+				return false // or the registry would list it for ever
 			}
 			c.order = slices.Delete(c.order, i, i+1)
 		}
@@ -479,15 +491,18 @@ func (c *client) stay(ctx context.Context) bool {
 	fresh := true
 	if c.moved { // ask first whether this registry knows us already
 		switch code := c.health(ctx); {
-		case good(code):
+		case good(code) && len(c.sent) > 0: // otherwise it may have old streams
 			fresh = false
 			if !c.sync(ctx) { // what changed meanwhile
 				return false
 			}
-		case code != http.StatusNotFound:
+		case !good(code) && code != http.StatusNotFound:
 			return false
 		}
 	}
+	// From the start: a slow registration must not hold up the first heartbeat.
+	beat := time.NewTicker(nmosHeartbeat)
+	defer beat.Stop()
 	if fresh && !c.register(ctx) {
 		return false
 	}
@@ -495,8 +510,6 @@ func (c *client) stay(ctx context.Context) bool {
 		c.n.dns.withdraw(nmosNodeService, c.n.dnsName()) // with a registry nobody needs it
 	}
 	c.n.reg.set("registered at " + c.addr)
-	beat := time.NewTicker(nmosHeartbeat)
-	defer beat.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -524,7 +537,7 @@ func (c *client) leave() {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	for _, key := range slices.Backward(slices.Clone(c.order)) {
-		if _, ok := c.sent[key]; ok && c.remove(ctx, key) == 0 {
+		if _, ok := c.sent[key]; ok && !c.remove(ctx, key) {
 			return
 		}
 	}

@@ -587,13 +587,18 @@ $("#open-settings").onclick = () => {
     if (confirm("Remove the root certificate? This server then no longer registers over HTTPS."))
       run(form, $("#nmos-root-remove"), "", async () => { await api("DELETE", "/nmos/root"); showRoot(null); refresh(); });
   };
-  const login = machine.nmosLogin ?? {}, typedID = login.own ? "" : login.clientID ?? "";
+  const login = machine.nmosLogin ?? {}, typedID = login.clientID ?? "";
   f.nmosIssuer.value = settings.tr10.issuer ?? "";
   f.nmosClient.value = typedID;
-  f.nmosClient.placeholder = login.own ? `${login.clientID} (registered by this server)` : "";
+  f.nmosClient.placeholder = login.own && !typedID ? `${login.own} (registered by this server)` : "";
   f.nmosSecret.value = f.nmosInitial.value = "";
   f.nmosSecret.placeholder = typedID ? "saved" : "";
   f.nmosInitial.placeholder = login.initial ? "saved" : "only when the sign-in server asks for one";
+  $("#nmos-again").hidden = !!typedID;
+  $("#nmos-again").onclick = () => {
+    if (confirm("Forget the client this server registered at the sign-in server, and the token for registering? It then registers as a new client, which may have to be approved there."))
+      run(form, $("#nmos-again"), "", async () => { await api("DELETE", "/nmos/login"); f.nmosClient.placeholder = f.nmosInitial.placeholder = ""; refresh(); });
+  };
   const showSecure = () => {
     const kind = f.tr10Security.value;
     $("#nmos-secure").hidden = kind === "off";
@@ -612,11 +617,11 @@ $("#open-settings").onclick = () => {
     e.preventDefault();
     run(form, form.querySelector(".primary"), "", async () => {
       if (f.nmosRoot.files[0] && f.tr10.checked && f.tr10Security.value !== "off") await api("PUT", "/nmos/root", {certificate: await f.nmosRoot.files[0].text()});
-      if (f.tr10.checked && f.tr10Security.value === "auth" && (f.nmosClient.value.trim() !== typedID || f.nmosSecret.value || f.nmosInitial.value))
-        await api("PUT", "/nmos/login", {clientID: f.nmosClient.value, secret: f.nmosSecret.value, initial: f.nmosInitial.value});
+      const newLogin = f.tr10.checked && f.tr10Security.value === "auth" && (f.nmosClient.value.trim() !== typedID || f.nmosSecret.value || f.nmosInitial.value);
       await api("PUT", "/settings", {inputIP: f.inputIP.value, encoder: f.encoder.value, publicHost: f.publicHost.value,
         multicastIP: f.multicastIP.value, multicastTTL: Number(f.multicastTTL.value), aes67: f.aes67.checked, ptpClock: f.ptpClock.value,
         ndiDiscovery: f.ndiDiscovery.value, omtDiscovery: f.omtDiscovery.value,
+        nmosLogin: newLogin ? {clientID: f.nmosClient.value, secret: f.nmosSecret.value, initial: f.nmosInitial.value} : undefined,
         tr10: {enabled: f.tr10.checked, port: Number(f.tr10Port.value) || 0, registry: f.tr10Registry.value, browse: f.tr10Browse.value, ptpDomain: f.tr10PTP.value.trim(), security: f.tr10Security.value, host: f.tr10Host.value.trim(), issuer: f.nmosIssuer.value.trim(), secondIP: f.tr10Second.value, keys: [...$("#tr10-keys").children].map(r => r.value())}});
       d.close();
       refresh();
