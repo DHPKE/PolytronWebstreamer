@@ -20,6 +20,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -34,6 +35,7 @@ type NMOSSender struct {
 	Label string // the channel's name
 	Role  string // Video or Audio
 	Info  StreamInfo
+	Off   [2]bool // paths that are switched off; only with two network ports
 	On    bool
 	Input bool // the channel has a signal
 }
@@ -50,6 +52,8 @@ type NMOSReceiver struct {
 	Group  string // what is received, empty: nothing yet
 	Port   int
 	Source string
+	Path2  StreamPath  // the same for the second path
+	Off    [2]bool     // paths that are switched off; only with two network ports
 	Info   *StreamInfo // what the SDP says
 	Keys   []string    // IDs of the keys it can use, nil: it takes only streams that are not encrypted
 }
@@ -60,13 +64,20 @@ func (r NMOSReceiver) refuses(s StreamInfo) error { return s.refused(r.Keys != n
 type NMOSBackend interface {
 	Senders() []NMOSSender
 	Receivers() []NMOSReceiver
-	// SetSender switches a stream and moves it. An empty group asks for an automatic one.
-	SetSender(id, group string, port int, on bool) error
+	// SetSender switches a stream and moves it: to one place for each network port.
+	SetSender(id string, to []NMOSPlace, on bool) error
 	SetReceiver(id string, r TR10Receive) error
 	// Adapt changes the format of a sender until the next start; an empty kind goes back to the settings.
 	Adapt(id, kind, format string) error
 	Formats(id string) []StreamInfo // what Adapt could give, the present one first
 	Adapted(id string) bool
+}
+
+// NMOSPlace is where a path of a stream goes. An empty group asks for an automatic one.
+type NMOSPlace struct {
+	Group string
+	Port  int
+	Off   bool
 }
 
 type NMOSConfig struct {
@@ -76,6 +87,16 @@ type NMOSConfig struct {
 	Browse            string // "", dns or mdns
 	MAC, PortName     string
 	Clock             ptpState
+	// The second network port, for redundant streams. NMOS itself stays on the first.
+	IP2, MAC2, PortName2 string
+}
+
+// ips are the addresses of the network ports, one for each path of a stream.
+func (c NMOSConfig) ips() []string {
+	if c.IP2 == "" {
+		return []string{c.IP}
+	}
+	return []string{c.IP, c.IP2}
 }
 
 type obj = map[string]any
@@ -119,18 +140,23 @@ type endpoint struct {
 type connection struct {
 	Peer   *string // receiver_id or sender_id
 	Enable bool
-	Params obj
+	Params []obj   // for each path
 	SDP    *string // transport file of a receiver
 	Type   *string
 }
 
 func (c connection) clone() connection {
-	p := obj{}
-	for k, v := range c.Params {
-		p[k] = v
+	p := make([]obj, len(c.Params))
+	for i := range p {
+		p[i] = maps.Clone(c.Params[i])
 	}
 	c.Params = p
 	return c
+}
+
+// flows tells whether at least one path is switched on.
+func (c connection) flows() bool {
+	return c.Enable && slices.ContainsFunc(c.Params, func(p obj) bool { return p["rtp_enabled"] == true })
 }
 
 type NMOS struct {
@@ -222,38 +248,54 @@ func (n *NMOS) refresh() {
 }
 
 func (n *NMOS) followSender(s NMOSSender) {
-	p := obj{"source_ip": n.cfg.IP, "destination_ip": s.Info.Group, "source_port": tr10SourcePort, "destination_port": s.Info.Port, "rtp_enabled": true}
-	if s.Info.Encrypted {
-		maps.Copy(p, pepParams(s.Info.Privacy))
+	var list []obj
+	for i, ip := range n.cfg.ips() {
+		to := s.Info.onPath(i)
+		p := obj{"source_ip": ip, "destination_ip": to.Group, "source_port": tr10SourcePort, "destination_port": to.Port, "rtp_enabled": !s.Off[i]}
+		if s.Info.Encrypted {
+			maps.Copy(p, pepParams(s.Info.Privacy))
+		}
+		list = append(list, p)
 	}
-	n.follow(s.ID, "sender", s.On, p, nil, "")
+	n.follow(s.ID, "sender", s.On, list, nil, "")
 }
 
 func (n *NMOS) followReceiver(r NMOSReceiver) {
-	p := obj{"source_ip": nil, "multicast_ip": nil, "interface_ip": n.cfg.IP, "destination_port": 5004, "rtp_enabled": true, "ext_link_offset_delay": 0}
-	if r.Group != "" {
-		p["multicast_ip"], p["destination_port"] = r.Group, r.Port
-	}
-	if r.Source != "" {
-		p["source_ip"] = r.Source
-	}
-	if r.Keys != nil {
-		used := Privacy{KeyID: r.Keys[0]}
-		if r.Info != nil && r.Info.Encrypted {
-			used = r.Info.Privacy // also of one that is refused now, so that switching on says why
+	var list []obj
+	for i, ip := range n.cfg.ips() {
+		p := obj{"source_ip": nil, "multicast_ip": nil, "interface_ip": ip, "destination_port": 5004, "rtp_enabled": !r.Off[i], "ext_link_offset_delay": 0}
+		group, port, source := r.Group, r.Port, r.Source
+		if i == 1 {
+			group, port, source = r.Path2.Group, r.Path2.Port, r.Path2.Source
+			if group == "" && r.Group != "" {
+				p["rtp_enabled"] = false // a stream with one path
+			}
 		}
-		maps.Copy(p, pepParams(used))
+		if group != "" {
+			p["multicast_ip"], p["destination_port"] = group, port
+		}
+		if source != "" {
+			p["source_ip"] = source
+		}
+		if r.Keys != nil {
+			used := Privacy{KeyID: r.Keys[0]}
+			if r.Info != nil && r.Info.Encrypted {
+				used = r.Info.Privacy // also of one that is refused now, so that switching on says why
+			}
+			maps.Copy(p, pepParams(used))
+		}
+		list = append(list, p)
 	}
 	var sdp *string
 	if r.SDP != "" {
 		sdp = &r.SDP
 	}
-	n.follow(r.ID, "receiver", r.On, p, sdp, r.Sender)
+	n.follow(r.ID, "receiver", r.On, list, sdp, r.Sender)
 }
 
 // follow brings an endpoint in line with the backend, unless it is already:
 // what a controller activated comes back from the backend unchanged.
-func (n *NMOS) follow(id, kind string, on bool, params obj, sdp *string, peer string) {
+func (n *NMOS) follow(id, kind string, on bool, params []obj, sdp *string, peer string) {
 	e := n.ends[id]
 	text, _ := json.Marshal([]any{on, params, sdp, peer})
 	if e != nil && e.seen == string(text) {
@@ -274,13 +316,15 @@ func (n *NMOS) follow(id, kind string, on bool, params obj, sdp *string, peer st
 			c.Peer = e.active.Peer
 		}
 		if !on && !e.active.Enable { // switched off in other words
-			c.Params["rtp_enabled"] = e.active.Params["rtp_enabled"]
+			for i, p := range c.Params {
+				p["rtp_enabled"] = e.active.Params[i]["rtp_enabled"]
+			}
 		}
 	}
-	changed := e.active.Params != nil && takePrivacy(e.active.Params, c.Params)
+	changed := e.active.Params != nil && takeAllPrivacy(e.active.Params, c.Params)
 	e.seen, e.active = string(text), c
 	if changed && e.staged.Params != nil && (kind == "sender" || e.timer == nil) { // a planned activation brings its own
-		takePrivacy(e.staged.Params, c.Params)
+		takeAllPrivacy(e.staged.Params, c.Params)
 	}
 	n.delay(id, e)
 	if e.timer == nil && !e.touched { // an activation keeps what was staged
@@ -293,27 +337,34 @@ func ptr[T any](v T) *T { return &v }
 // linkOffset is the delay of a receiver in microseconds: until a picture or a
 // packet of sound is complete, with the time it waits for late packets. It
 // cannot be changed, so it is both the smallest and the largest value.
-func linkOffset(r NMOSReceiver) int {
+func (n *NMOS) linkOffset(r NMOSReceiver) int {
 	if r.Info == nil {
 		return 0
 	}
-	if r.Kind == "audio" {
-		return 10_000
+	wait := 0
+	if n.cfg.IP2 != "" {
+		wait = 12_000 // for the copy on the other path (MERGE_WAIT in bridge.h)
 	}
-	return int(int64(r.Info.RateD)*1_000_000/int64(max(r.Info.RateN, 1))) + 2000
+	if r.Kind == "audio" {
+		return 10_000 + wait
+	}
+	return int(int64(r.Info.RateD)*1_000_000/int64(max(r.Info.RateN, 1))) + 2000 + wait
 }
 
 func (n *NMOS) receiving(id string, e *endpoint) bool {
-	return e.active.Enable && e.active.Params["rtp_enabled"] == true && n.receivers[id].Info != nil
+	return e.active.flows() && n.receivers[id].Info != nil
 }
 
 func (n *NMOS) delay(id string, e *endpoint) {
 	if e.kind != "receiver" {
 		return
 	}
-	e.active.Params["ext_link_offset_delay"] = 0
+	wait := 0
 	if n.receiving(id, e) {
-		e.active.Params["ext_link_offset_delay"] = linkOffset(n.receivers[id])
+		wait = n.linkOffset(n.receivers[id])
+	}
+	for _, p := range e.active.Params {
+		p["ext_link_offset_delay"] = wait
 	}
 }
 
@@ -349,11 +400,16 @@ func (n *NMOS) publish() {
 		}
 		return t
 	}
+	interfaces, bindings := []obj{{"chassis_id": mac, "port_id": mac, "name": c.PortName}}, []string{c.PortName}
+	if c.IP2 != "" { // in the order of the paths
+		interfaces = append(interfaces, obj{"chassis_id": mac, "port_id": strings.ToLower(c.MAC2), "name": c.PortName2})
+		bindings = append(bindings, c.PortName2)
+	}
 	add("node", obj{"id": c.NodeID, "label": c.Label, "description": "Polytron Webstreamer", "tags": tags(nil),
 		"href": n.base() + "/", "hostname": hostLabel(c.Label), "caps": obj{}, "services": []obj{},
 		"api":        obj{"versions": []string{"v1.3"}, "endpoints": []obj{{"host": c.IP, "port": c.Port, "protocol": "http", "authorization": false}}},
 		"clocks":     []obj{nmosClock(c.Clock)},
-		"interfaces": []obj{{"chassis_id": mac, "port_id": mac, "name": c.PortName}}})
+		"interfaces": interfaces})
 
 	var ids [2][]string
 	for id := range n.senders {
@@ -395,7 +451,7 @@ func (n *NMOS) publish() {
 	for _, id := range ids[0] {
 		s, e := n.senders[id], n.ends[id]
 		body := obj{"id": id, "label": s.Label + " " + s.Role, "description": "", "tags": group(s.Label, s.Role), "device_id": device, "privacy": s.Info.Encrypted,
-			"flow_id": nmosID(c.NodeID, "flow/"+s.Key), "transport": "urn:x-nmos:transport:rtp.mcast", "interface_bindings": []string{c.PortName},
+			"flow_id": nmosID(c.NodeID, "flow/"+s.Key), "transport": "urn:x-nmos:transport:rtp.mcast", "interface_bindings": bindings,
 			"manifest_href": n.base() + nmosConnect + "/single/senders/" + id + "/transportfile",
 			"caps":          n.versioned(id, n.senderCaps(s)), "subscription": obj{"receiver_id": nil, "active": e.active.Enable}} // the ID is for unicast only
 		if s.Info.Kind == "video" {
@@ -417,7 +473,7 @@ func (n *NMOS) publish() {
 			peer = nil
 		}
 		add("receiver", obj{"id": id, "label": r.Label + " " + r.Role, "description": "", "tags": group(r.Label, r.Role), "device_id": device,
-			"format": "urn:x-nmos:format:" + r.Kind, "transport": "urn:x-nmos:transport:rtp.mcast", "interface_bindings": []string{c.PortName},
+			"format": "urn:x-nmos:format:" + r.Kind, "transport": "urn:x-nmos:transport:rtp.mcast", "interface_bindings": bindings,
 			"caps": caps, "subscription": obj{"sender_id": peer, "active": e.active.Enable}})
 	}
 	for id := range n.resources {

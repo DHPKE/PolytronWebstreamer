@@ -89,6 +89,184 @@ static void test_pep(void) {
     unlink(path[0]); unlink(path[1]); unlink(other);
 }
 
+// ---- two paths ----
+
+static struct {
+    int given, lost, restarts, wrong;
+    uint32_t last; // number in the last packet
+    int64_t t;
+} got;
+
+// Every packet holds its number, and those after a new start begin at a million.
+static void got_packet(void *ctx, uint8_t *b, int len) {
+    (void)ctx;
+    uint32_t n = get32(b + 12);
+    if (len != 100 || (got.given && n <= got.last) || get16(b + 2) != ((n + 65000) & 0xffff)) got.wrong++;
+    got.given++;
+    got.last = n;
+}
+static void got_loss(void *ctx, int n) { (void)ctx; got.lost += n; }
+static void got_restart(void *ctx, uint32_t ssrc) { (void)ctx; (void)ssrc; got.restarts++; }
+
+static const int PTS[2] = {96, 98};
+static merge_t *merge_new(int slots) {
+    memset(&got, 0, sizeof got);
+    got.t = 1000 * SEC;
+    return merge_open(slots, PTS, (merge_out_t){NULL, got_packet, got_loss, got_restart});
+}
+
+static void put(merge_t *m, int path, uint32_t n, uint32_t ssrc) {
+    uint8_t b[100] = {0x80, (uint8_t)PTS[path]};
+    put16(b + 2, (n + 65000) & 0xffff); // the 16 bits run over soon
+    put32(b + 8, ssrc);
+    put32(b + 12, n);
+    merge_in(m, path, b, sizeof b, got.t);
+}
+
+// Sends the packets from..to, one every 'step' ns, on two paths. drop tells
+// what a path loses; the second is 'lag' ns behind. Arrivals come in lots.
+typedef bool (*drop_t)(int path, uint32_t n);
+static void both(merge_t *m, uint32_t from, uint32_t to, int64_t step, int64_t lag, uint32_t ssrc, drop_t drop) {
+    int64_t t0 = got.t;
+    uint32_t next[2] = {from, from};
+    while (next[0] < to || next[1] < to) {
+        got.t += 200000;
+        for (int k = 0; k < 2; k++)
+            for (; next[k] < to && t0 + (int64_t)(next[k] - from) * step + k * lag <= got.t; next[k]++)
+                if (!drop || !drop(k, next[k])) put(m, k, next[k], ssrc);
+        merge_tick(m, got.t);
+    }
+    for (int i = 0; i < 100; i++) merge_tick(m, got.t += 200000);
+}
+
+static bool drop_apart(int path, uint32_t n) { return path ? n % 50 == 7 : n % 40 == 11; } // never the same: 40a+11 = 50b+7 has no solution
+static bool drop_same(int path, uint32_t n) { return n == 5000 || n == 5001 || (path == 0 && n % 100 == 3); }
+static bool drop_second(int path, uint32_t n) { return path && n >= 3000 && n < 9000; }
+static bool drop_first(int path, uint32_t n) { return !path && n >= 3000 && n < 9000; }
+static bool drop_all_second(int path, uint32_t n) { (void)n; return path; }
+
+static void test_merge(void) {
+    enum { N = 20000, STEP = 10000 }; // 100,000 packets a second
+    struct { const char *name; int64_t lag; drop_t drop; int lost; } runs[] = {
+        {"equal", 0, NULL, 0}, {"9 ms apart", 9 * SEC / 1000, NULL, 0}, {"each loses others", 9 * SEC / 1000, drop_apart, 0},
+        {"both lose the same", 5 * SEC / 1000, drop_same, 2}, {"second stops and returns", 9 * SEC / 1000, drop_second, 0},
+        {"first stops and returns", 9 * SEC / 1000, drop_first, 0}, {"second never comes", 0, drop_all_second, 0},
+    };
+    for (size_t i = 0; i < sizeof runs / sizeof *runs; i++) {
+        merge_t *m = merge_new(4096);
+        both(m, 0, N, STEP, runs[i].lag, 7, runs[i].drop);
+        if (got.given != N - runs[i].lost || got.lost != runs[i].lost || got.wrong || got.restarts) {
+            printf("FAILED %s: given %d, lost %d, wrong %d, restarts %d\n", runs[i].name, got.given, got.lost, got.wrong, got.restarts);
+            failed = 1;
+        }
+        merge_stats_t *s = merge_stats(m);
+        if (runs[i].drop == drop_apart) CHECK(s->lost[0] == 500 && s->lost[1] == 400);
+        if (!runs[i].drop) CHECK(s->pairs == N && llabs(s->apart / N - runs[i].lag) <= 400000 && !s->late && !s->lost[0] && !s->lost[1]);
+        merge_close(m);
+    }
+    { // a new start of the sender: the slower path still brings old packets
+        merge_t *m = merge_new(4096);
+        both(m, 0, 3000, STEP, 0, 7, NULL);
+        got.t += 60 * SEC / 1000;
+        for (uint32_t n = 0; n < 1000; n++) {
+            got.t += STEP;
+            put(m, 0, 1000000 + n, 8);
+            put(m, 1, 2000 + n, 7);
+        }
+        for (uint32_t n = 0; n < 1000; n++) put(m, 1, 1000000 + n, 8);
+        CHECK(got.given == 4000 && got.restarts == 1 && !got.wrong && merge_stats(m)->foreign == 1000);
+        // The same sender goes on far ahead, and far behind.
+        got.t += 60 * SEC / 1000;
+        put(m, 0, 1020000, 8);
+        CHECK(got.given == 4001 && got.restarts == 2 && !got.wrong);
+        got.t += 60 * SEC / 1000;
+        got.given = 0;
+        put(m, 1, 1006000, 8);
+        CHECK(got.given == 1 && got.restarts == 3);
+        got.t += 2 * SEC; // a little behind, after a long silence
+        got.given = 0;
+        put(m, 1, 1005990, 8);
+        CHECK(got.given == 1 && got.restarts == 4);
+        // One damaged number changes nothing.
+        put(m, 0, 1030000, 8);
+        put(m, 1, 1005991, 8);
+        CHECK(got.given == 2 && got.restarts == 4 && !merge_waits(m));
+        merge_close(m);
+    }
+    { // both paths miss so much that the numbers seem to come from before
+        merge_t *m = merge_new(16384);
+        both(m, 0, 20000, STEP, 0, 7, NULL);
+        got.t += 220 * SEC / 1000;
+        got.given = 0;
+        atomic_store(&merge_stats(m)->lost[1], 5000);
+        both(m, 20000 + 57000, 20000 + 57000 + 9000, STEP, 0, 7, NULL);
+        CHECK(got.given >= 9000 - 20 && got.restarts == 1 && !got.wrong && merge_stats(m)->lost[1] == 5000);
+        merge_close(m);
+    }
+    { // few packets, and the second path far behind: copies stay copies
+        merge_t *m = merge_new(256);
+        for (uint32_t n = 0; n < 300; n += 30) {
+            for (uint32_t i = 0; i < 30; i++) if (i != 5) put(m, 0, n + i, 7);
+            merge_tick(m, got.t += 60 * SEC / 1000);
+            for (uint32_t i = 0; i < 30; i++) put(m, 1, n + i, 7);
+            merge_tick(m, got.t += 140 * SEC / 1000);
+        }
+        CHECK(got.given == 290 && got.lost == 10 && !got.wrong && !got.restarts);
+        merge_close(m);
+    }
+    { // the program was held up: the missing packet waits in the socket of the other path
+        merge_t *m = merge_new(256);
+        put(m, 0, 0, 7);
+        put(m, 0, 2, 7);
+        got.t += 2 * MERGE_WAIT;
+        put(m, 0, 3, 7);
+        put(m, 1, 1, 7);
+        merge_tick(m, got.t);
+        CHECK(got.given == 4 && !got.lost);
+        merge_close(m);
+    }
+    { // more packets than fit wait behind a gap: it is given up early
+        merge_t *m = merge_new(256);
+        put(m, 0, 0, 7);
+        for (uint32_t n = 2; n < 600; n++) put(m, 0, n, 7);
+        CHECK(got.given == 599 && got.lost == 1 && !got.wrong && !got.restarts);
+        put(m, 0, 610, 7); // a gap is given up after 12 ms, not before
+        merge_tick(m, got.t + MERGE_WAIT - 1);
+        CHECK(got.given == 599);
+        merge_tick(m, got.t + MERGE_WAIT);
+        CHECK(got.given == 600 && got.lost == 11);
+        merge_close(m);
+    }
+    { // another order on one path
+        merge_t *m = merge_new(256);
+        put(m, 0, 0, 7);
+        for (uint32_t n = 1; n < 1000; n += 3) { put(m, 0, n + 2, 7); put(m, 0, n, 7); put(m, 0, n + 1, 7); }
+        CHECK(got.given == 1000 && !got.lost && !got.wrong && !merge_stats(m)->lost[0]);
+        merge_close(m);
+    }
+    { // one waits already when an earlier one comes that still has a gap before it
+        merge_t *m = merge_new(256);
+        put(m, 0, 0, 7);
+        put(m, 0, 5, 7);
+        put(m, 1, 3, 7);
+        merge_tick(m, got.t + MERGE_WAIT);
+        CHECK(got.given == 3 && got.lost == 3 && !got.wrong && !merge_waits(m));
+        merge_close(m);
+    }
+    { // whatever comes, nothing may break
+        merge_t *m = merge_new(256);
+        for (int i = 0; i < 3000000; i++) {
+            uint8_t b[100] = {0x80, (uint8_t)PTS[i & 1]};
+            put16(b + 2, (uint32_t)(rand() % 8 ? i / 2 + rand() % 600 : rand()));
+            put32(b + 8, rand() % 5000 ? 7 : 8);
+            got.t += rand() % 100000 ? rand() % 100000 : 70 * SEC / 1000;
+            merge_in(m, i & 1, b, sizeof b, got.t);
+        }
+        CHECK(got.given > 100000);
+        merge_close(m);
+    }
+}
+
 int main(void) {
     uint8_t b[512], m[128];
     // TR-10-3 section 12
@@ -150,6 +328,7 @@ int main(void) {
     CHECK(muldiv(-1, 1, 2) == -1 && muldiv(1700000000 * SEC, 90000, SEC) == 153000000000000);
 
     if (pep_available()) test_pep();
+    test_merge();
 
     { // the colour formats FFmpeg delivers
         video_t c = {.input = "yuv422p", .w = 4, .h = 2};

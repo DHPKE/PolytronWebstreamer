@@ -5,6 +5,7 @@ package main
 // channels hold everything, so it survives a restart.
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -51,16 +52,20 @@ func (b tr10Backend) Senders() []NMOSSender {
 		}
 		v, a := b.m.tr10.describe(cfg, c)
 		live := b.m.tr10.live(c.ID)
-		add := func(i *StreamInfo, kind string, off bool) {
+		two := tr10Second(cfg) != ""
+		add := func(i *StreamInfo, kind string, off bool, paths [2]bool) {
+			if !two {
+				paths = [2]bool{}
+			}
 			if i != nil {
 				if i.Encrypted && cfg.TR10.secret(i.Privacy.KeyID) == "" {
 					return // it cannot be sent, and must not look like one that is not encrypted
 				}
-				list = append(list, NMOSSender{ID: b.sender(c, kind), Key: c.ID + "/" + kind, Label: c.Name, Role: tr10Roles[kind], Info: *i, On: !off, Input: live})
+				list = append(list, NMOSSender{ID: b.sender(c, kind), Key: c.ID + "/" + kind, Label: c.Name, Role: tr10Roles[kind], Info: *i, Off: paths, On: !off, Input: live})
 			}
 		}
-		add(v, "video", c.TR10.VideoOff)
-		add(a, "audio", c.TR10.AudioOff)
+		add(v, "video", c.TR10.VideoOff, c.TR10.VideoPathOff)
+		add(a, "audio", c.TR10.AudioOff, c.TR10.AudioPathOff)
 	}
 	return list
 }
@@ -68,6 +73,7 @@ func (b tr10Backend) Senders() []NMOSSender {
 func (b tr10Backend) Receivers() []NMOSReceiver {
 	var list []NMOSReceiver
 	cfg := b.m.store.get()
+	two := tr10Second(cfg) != ""
 	for _, c := range cfg.Channels {
 		if !c.Enabled || c.URL != tr10Scheme {
 			continue
@@ -78,14 +84,25 @@ func (b tr10Backend) Receivers() []NMOSReceiver {
 				t = c.TR10In.Audio
 			}
 			r := NMOSReceiver{ID: b.receiver(c, kind), Label: c.Name, Kind: kind, Role: tr10Roles[kind],
-				On: !t.Off && (t.SDP != "" || t.Group != ""), SDP: t.SDP, Sender: t.Sender}
+				On: !t.Off && (t.SDP != "" || t.Group != "" || two && t.Group2 != ""), SDP: t.SDP, Sender: t.Sender}
 			if c.TR10In.Encrypted {
 				r.Keys = cfg.TR10.keyIDs()
 			}
+			if two {
+				r.Off = t.PathOff
+			}
 			if s, err := t.stream(kind); err == nil {
-				r.Info, r.Group, r.Port, r.Source = &s, s.Group, s.Port, s.Source
-			} else if ip, port, err := splitGroup(t.Group, true); err == nil {
-				r.Group, r.Port, r.Source = ip.String(), port, t.Source
+				if !two {
+					s.Path2 = StreamPath{}
+				}
+				r.Info, r.Group, r.Port, r.Source, r.Path2 = &s, s.Group, s.Port, s.Source, s.Path2
+			} else {
+				if ip, port, err := splitGroup(t.Group, true); err == nil {
+					r.Group, r.Port, r.Source = ip.String(), port, t.Source
+				}
+				if ip, port, err := splitGroup(t.Group2, true); err == nil && two {
+					r.Path2 = StreamPath{Group: ip.String(), Port: port, Source: t.Source2}
+				}
 			}
 			list = append(list, r)
 		}
@@ -112,7 +129,7 @@ func (b tr10Backend) change(match func(c Channel) bool, input, on bool, fn func(
 				}
 			}
 		}
-		return checkChannels(cfg.Channels)
+		return checkChannels(cfg.Channels, tr10Second(*cfg) != "")
 	})
 	if err == nil && !found {
 		err = errors.New("this stream does not exist any more")
@@ -126,21 +143,27 @@ func (b tr10Backend) change(match func(c Channel) bool, input, on bool, fn func(
 	return err
 }
 
-func (b tr10Backend) SetSender(id, group string, port int, on bool) error {
+func (b tr10Backend) SetSender(id string, places []NMOSPlace, on bool) error {
 	video := false
 	return b.change(func(c Channel) bool {
 		video = b.sender(c, "video") == id
 		return video || b.sender(c, "audio") == id
 	}, false, on, func(c *Channel) error {
-		to, off := &c.TR10.AudioGroup, &c.TR10.AudioOff
+		o := &c.TR10
+		groups, off, paths := []*string{&o.AudioGroup, &o.AudioGroup2}, &o.AudioOff, &o.AudioPathOff
 		if video {
-			to, off = &c.TR10.VideoGroup, &c.TR10.VideoOff
+			groups, off, paths = []*string{&o.VideoGroup, &o.VideoGroup2}, &o.VideoOff, &o.VideoPathOff
 		}
 		*off = !on
-		if group != "" {
-			*to = fmt.Sprintf("%s:%d", group, port)
-		} else if host, _, ok := strings.Cut(*to, ":"); ok {
-			*to = fmt.Sprintf("%s:%d", host, port) // "auto" keeps the group it has
+		for i, p := range places {
+			if p.Group != "" {
+				*groups[i] = fmt.Sprintf("%s:%d", p.Group, p.Port)
+			} else if host, _, ok := strings.Cut(*groups[i], ":"); ok {
+				*groups[i] = fmt.Sprintf("%s:%d", host, p.Port) // "auto" keeps the group it has
+			}
+			if len(places) > 1 {
+				paths[i] = on && p.Off
+			}
 		}
 		return nil
 	})
@@ -219,7 +242,7 @@ func (b tr10Backend) Formats(id string) []StreamInfo {
 	if now == nil {
 		return nil
 	}
-	_, _, speed := portOf(tr10IP(cfg))
+	speed := tr10Speed(cfg)
 	list := []StreamInfo{*now}
 	seen := map[string]bool{now.Codec + tr10Format{now.Width, now.Height, now.RateN, now.RateD}.String(): true}
 	for _, kind := range []string{c.TR10.Video, "jxs", "raw", "h264", "h265"} {
@@ -304,8 +327,18 @@ func (s *nmosService) config() (NMOSConfig, bool) {
 	if port == 0 {
 		port = nmosPort
 	}
+	second := tr10Second(cfg)
+	port2, mac2 := "", ""
+	if second != "" {
+		// A port that is gone for a while changes nothing, see tr10_paths.go.
+		if name, mac = portKnown(ip); name == "" {
+			return NMOSConfig{}, false // never seen yet
+		}
+		port2, mac2 = portKnown(second)
+		port2, mac2 = cmp.Or(port2, cfg.TR10.SecondPort, "second"), cmp.Or(mac2, "00-00-00-00-00-00")
+	}
 	return NMOSConfig{NodeID: cfg.TR10.NodeID, Label: hostName(), IP: ip, Port: port, Registry: cfg.TR10.Registry, Browse: cfg.TR10.Browse,
-		MAC: mac, PortName: name, Clock: ptp.now()}, name != ""
+		MAC: mac, PortName: name, Clock: ptp.now(), IP2: second, MAC2: mac2, PortName2: port2}, name != ""
 }
 
 func (s *nmosService) run(ctx context.Context) {

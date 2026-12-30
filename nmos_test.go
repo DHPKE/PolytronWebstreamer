@@ -38,9 +38,9 @@ var canceled = func() context.Context {
 // quietBackend stores changes without starting programs.
 type quietBackend struct{ tr10Backend }
 
-func (b quietBackend) SetSender(id, group string, port int, on bool) error {
+func (b quietBackend) SetSender(id string, to []NMOSPlace, on bool) error {
 	b.m = &Manager{ctx: canceled, store: b.m.store}
-	return b.tr10Backend.SetSender(id, group, port, on)
+	return b.tr10Backend.SetSender(id, to, on)
 }
 func (b quietBackend) SetReceiver(id string, r TR10Receive) error {
 	b.m = &Manager{ctx: canceled, store: b.m.store}
@@ -334,7 +334,7 @@ func TestNMOSToolFindings(t *testing.T) {
 		t.Error("the abilities of the sender have no steady version")
 	}
 	ask(t, n, "PATCH", nmosConnect+"/single/receivers/"+recv+"/staged", `{"transport_params":[{"destination_port":6002}],"activation":{"mode":"activate_immediate"}}`)
-	if p := n.ends[recv].active.Params["destination_port"]; p != 6002 {
+	if p := n.ends[recv].active.Params[0]["destination_port"]; p != 6002 {
 		t.Error("the port of a receiver without a group:", p)
 	}
 	_, sdp := ask(t, n, "GET", single+"/transportfile", "")

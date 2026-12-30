@@ -133,10 +133,11 @@ func (c *Caretaker) followPorts() {
 	ports, old := networkPorts(), c.store.get()
 	inIP, inName := followPort(old.InputIP, old.InputPort, ports)
 	outIP, outName := followPort(old.MulticastIP, old.MulticastPort, ports)
-	moved := inIP != old.InputIP || outIP != old.MulticastIP
+	twoIP, twoName := followPort(old.TR10.SecondIP, old.TR10.SecondPort, ports)
+	moved := inIP != old.InputIP || outIP != old.MulticastIP || twoIP != old.TR10.SecondIP
 	if !moved {
 		c.moved = 0
-		if inName == old.InputPort && outName == old.MulticastPort {
+		if inName == old.InputPort && outName == old.MulticastPort && twoName == old.TR10.SecondPort {
 			return
 		}
 	} else if c.moved++; c.moved < 2 {
@@ -144,10 +145,11 @@ func (c *Caretaker) followPorts() {
 	}
 	c.moved = 0
 	err := c.store.update(func(cfg *Config) error {
-		if cfg.InputIP != old.InputIP || cfg.MulticastIP != old.MulticastIP {
+		if cfg.InputIP != old.InputIP || cfg.MulticastIP != old.MulticastIP || cfg.TR10.SecondIP != old.TR10.SecondIP {
 			return errors.New("the settings were changed meanwhile")
 		}
 		cfg.InputIP, cfg.InputPort, cfg.MulticastIP, cfg.MulticastPort = inIP, inName, outIP, outName
+		cfg.TR10.SecondIP, cfg.TR10.SecondPort = twoIP, twoName
 		return nil
 	})
 	if err != nil {
@@ -155,7 +157,7 @@ func (c *Caretaker) followPorts() {
 		return
 	}
 	if moved {
-		log.Printf("the network ports have new addresses: input %q, multicast %q", inIP, outIP)
+		log.Printf("the network ports have new addresses: input %q, multicast %q, second %q", inIP, outIP, twoIP)
 		c.manager.apply()
 	}
 }

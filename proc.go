@@ -313,7 +313,7 @@ func readLines(r io.Reader) (lines <-chan string, stop func()) {
 // watchProgress reads ffmpeg's -progress output and returns when no new video
 // arrives for the given time, which makes the caller restart ffmpeg. The
 // result is empty when ffmpeg itself ended.
-func watchProgress(r io.Reader, stall time.Duration, onAdvance func()) string {
+func watchProgress(r io.Reader, stall time.Duration, onAdvance func(), onOther func(line string)) string {
 	lines, stop := readLines(r)
 	defer stop()
 	timer := time.NewTimer(2 * stall) // starting takes longer
@@ -324,6 +324,12 @@ func watchProgress(r io.Reader, stall time.Duration, onAdvance func()) string {
 		case l, ok := <-lines:
 			if !ok {
 				return ""
+			}
+			if strings.HasPrefix(l, "{") { // a helper in front of ffmpeg reports too
+				if onOther != nil {
+					onOther(l)
+				}
+				continue
 			}
 			k, v, _ := strings.Cut(l, "=")
 			if k == "frame" && strings.TrimSpace(v) != "0" && v != last {

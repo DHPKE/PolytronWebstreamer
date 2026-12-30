@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -57,6 +58,8 @@ type running struct {
 	receivers, omtReceivers int
 
 	gpu, ndiGPU, omtGPU, tr10GPU gpuGuard // of the input and of the NDI, OMT and TR-10 senders
+
+	sent, received pathWatch // redundant TR-10 streams
 }
 
 // gpuGuard keeps a graphics chip that stopped working from keeping a channel
@@ -299,7 +302,7 @@ func (m *Manager) applyChannel(cfg Config, c Channel) {
 		key += "|" + cfg.NDIDiscovery // the receiver finds its source through the Discovery Server
 	}
 	if c.URL == tr10Scheme {
-		key += fmt.Sprintf("|%v|%+v|%s", cfg.TR10.Enabled, c.TR10In, tr10IP(cfg)) + inputKeys(cfg, c)
+		key += fmt.Sprintf("|%v|%+v|%s|%s", cfg.TR10.Enabled, c.TR10In, tr10IP(cfg), cfg.TR10.SecondIP) + inputKeys(cfg, c)
 	}
 	if r.ingest == nil || r.ingest.key != key {
 		if r.ingest != nil {
@@ -442,7 +445,7 @@ func (m *Manager) followSpec(id, key string, r *running, output func() []string)
 				"-i", m.engine.internalURL(mainPath(id))}
 			return *ffmpegPath, append(args, output()...), nil
 		},
-		onStdout: func(rd io.Reader) string { return watchProgress(rd, stallTime, func() {}) },
+		onStdout: func(rd io.Reader) string { return watchProgress(rd, stallTime, func() {}, nil) },
 		redact: func(s string) string {
 			// The key can hold a stream key, for example for YouTube.
 			return m.engine.redact(strings.ReplaceAll(s, key, "the destination"))
@@ -541,12 +544,18 @@ func (m *Manager) ingestSpec(key string, cfg Config, c Channel, r *running) proc
 				r.mu.Lock()
 				r.live = true
 				r.mu.Unlock()
+			}, func(line string) {
+				var e tr10Event
+				if json.Unmarshal([]byte(line), &e) == nil && e.Event == "received_paths" {
+					r.received.note(c.ID+" TR-10 input", e, [2]bool{true, true})
+				}
 			})
 		},
 		onExit: func(detail string) {
 			r.mu.Lock()
 			r.live = false
 			r.mu.Unlock()
+			r.received.clear()
 			m.tr10Lost(c.ID)
 			r.gpu.setCPU(false) // the next run may wait for its input for days
 			if !began.IsZero() {
@@ -862,6 +871,9 @@ type Status struct {
 	OMT       string            `json:"omt,omitempty"`
 	TR10      string            `json:"tr10,omitempty"`
 	TR10Kbit  int               `json:"tr10Kbit,omitempty"`
+	// Of redundant TR-10 streams: how the two paths are doing.
+	Sent     *PathStatus `json:"sentPaths,omitempty"`
+	Received *PathStatus `json:"receivedPaths,omitempty"`
 }
 
 // status is asked for by every open administration and website, so the
@@ -899,6 +911,14 @@ func (m *Manager) newStatus() map[string]Status {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	res := map[string]Status{}
+	var linked [2]bool
+	channel := map[string]Channel{}
+	if cfg := m.store.get(); tr10Second(cfg) != "" {
+		linked = tr10Linked(cfg)
+		for _, c := range cfg.Channels {
+			channel[c.ID] = c
+		}
+	}
 	for id, r := range m.channels {
 		_, procErr := r.ingest.status()
 		r.mu.Lock()
@@ -938,7 +958,11 @@ func (m *Manager) newStatus() map[string]Status {
 		if r.tr10 != nil {
 			s.TR10 = outputState(r.tr10, live)
 			s.TR10Kbit = m.tr10.kbit(id)
+			o := channel[id].TR10
+			s.Sent = r.sent.view(linked).oneWay(o.VideoPathOff, o.AudioPathOff)
 		}
+		in := channel[id].TR10In
+		s.Received = r.received.view([2]bool{true, true}).oneWay(in.Video.PathOff, in.Audio.PathOff)
 		res[id] = s
 	}
 	return res

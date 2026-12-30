@@ -93,9 +93,9 @@ func (f *ptpFollower) run(ctx context.Context, m *Manager, dataDir string) {
 	same := 0
 	for {
 		cfg := m.store.get()
-		want, device := "", ""
+		name, want, device := "", "", ""
 		if cfg.TR10.Enabled && tr10Ready && cfg.Role != "edge" {
-			name, _, _ := portOf(tr10IP(cfg))
+			name, _, _ = portOf(tr10IP(cfg))
 			if device = ptpDevice(name); device != "" {
 				want = name + " " + strconv.Itoa(cfg.TR10.ptpDomain())
 			}
@@ -117,9 +117,19 @@ func (f *ptpFollower) run(ctx context.Context, m *Manager, dataDir string) {
 		} else {
 			last, same = now, 1
 		}
+		// Redundant streams go on over the second port when the first is gone,
+		// and must not start anew for that. The port's clock runs on by itself.
+		patience, ended := 6, want == ""
+		if tr10Second(cfg) != "" && cfg.TR10.Enabled {
+			patience = 24
+			ended = want == "" && name != "" // another port, one without a clock
+			if !portLinked(tr10IP(cfg)) && now.GM == "" {
+				same = 0
+			}
+		}
 		f.mu.Lock()
 		f.problem = problem
-		changed := now != f.state && (now.GM != "" && same >= 2 || same >= 6 || want == "")
+		changed := now != f.state && (now.GM != "" && same >= 2 || same >= patience || ended)
 		if changed {
 			f.state = now
 		}

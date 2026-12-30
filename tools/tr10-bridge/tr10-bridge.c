@@ -10,6 +10,8 @@
 // to 4, or reads (receive) them from 5 and 6. The server reads the JSON lines on
 // stdout. For H.264 and H.265 a second FFmpeg encodes (send --encoder, see
 // send.c), and the receiving one gets MPEG-TS instead of raw pictures.
+// With --if2 and the options that end with 2 a stream takes a second path too,
+// over another network port (SMPTE ST 2022-7).
 // The settings of a stream come from the server, which also writes
 // and reads the SDP; this program never sees one.
 #define _GNU_SOURCE
@@ -19,7 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define BRIDGE_VERSION 4
+#define BRIDGE_VERSION 5
 
 static int usage(const char *wrong) {
     if (wrong) complain("wrong or missing: %s", wrong);
@@ -29,7 +31,8 @@ static int usage(const char *wrong) {
             "         --video jxs|raw|h264|h265 --size WxH --rate N/D [--interlaced] [--bpp 4] [--in yuv420p|yuv422p|yuv422p10le|gbrp]\n"
             "         [--sampling YCbCr-4:2:2|RGB] [--colorimetry BT709] [--tcs SDR] [--range NARROW] --video-group ADDR:PORT [--video-source ADDR] [--video-pt 96]\n"
             "         --audio L24|L16 [--channels 2] [--ptime 1000] [--order 'SMPTE2110.(ST)'] --audio-group ADDR:PORT [--audio-source ADDR] [--audio-pt 97]\n"
-            "         [--kbit N --encoder COUNT ffmpeg ARGS...] [--params HEX] [--video-key FILE] [--audio-key FILE] [-- ffmpeg ARGS...]\n");
+            "         [--kbit N --encoder COUNT ffmpeg ARGS...] [--params HEX] [--video-key FILE] [--audio-key FILE] [-- ffmpeg ARGS...]\n"
+            "         for a second path: --if2 ADDR, --video-group2, --video-source2, --video-pt2, --audio-group2, --audio-source2, --audio-pt2\n");
     return 2;
 }
 
@@ -39,6 +42,26 @@ static bool group(const char *s, struct sockaddr_in *to) {
     if (sscanf(s, "%63[0-9.]:%d", host, &port) != 2 || port < 1024 || port > 65534) return false;
     *to = (struct sockaddr_in){.sin_family = AF_INET, .sin_port = htons((uint16_t)port)};
     return inet_pton(AF_INET, host, &to->sin_addr) == 1;
+}
+
+// The end of an option such as --video-group2.
+static bool path_option(const char *name, path_t *p, const char *x) {
+    if (!strcmp(name, "group") || !strcmp(name, "group2")) return group(x, &p->to);
+    if (!strcmp(name, "source") || !strcmp(name, "source2")) return inet_pton(AF_INET, x, &p->source) == 1;
+    if (!strcmp(name, "pt") || !strcmp(name, "pt2")) return (p->pt = atoi(x)) >= 96 && p->pt < 128;
+    return false;
+}
+
+// Puts the paths that have a group first, and returns how many there are. -1: the network port is missing.
+static int settle(path_t p[2], const struct in_addr port[2], path_t out[2]) {
+    int n = 0;
+    for (int k = 0; k < 2; k++) {
+        if (!p[k].to.sin_port) continue;
+        if (!port[k].s_addr) return -1;
+        out[n] = p[k];
+        out[n++].ifaddr = port[k];
+    }
+    return n;
 }
 
 // Parameter sets as hexadecimal digits, with a comma between them; they get start codes.
@@ -73,6 +96,8 @@ int main(int argc, char **argv) {
     static video_t v = {.pt = VIDEO_PT, .input = "yuv420p", .bpp = 4, .sampling = "YCbCr-4:2:2", .colorimetry = "BT709", .tcs = "SDR", .range = "NARROW"};
     static audio_t a = {.pt = AUDIO_PT, .channels = 2, .ptime_us = 1000, .order = "SMPTE2110.(ST)"};
     static net_t n = {.ttl = 16, .dscp_video = 36, .dscp_audio = 34};
+    path_t vp[2] = {{.pt = VIDEO_PT}, {.pt = VIDEO_PT}}, ap[2] = {{.pt = AUDIO_PT}, {.pt = AUDIO_PT}};
+    struct in_addr port[2] = {0};
     char **encoder = NULL;
     const char *phc = NULL, *refclk = "localmac=00-00-00-00-00-00";
     int i = 2;
@@ -82,7 +107,11 @@ int main(int argc, char **argv) {
         if (strcmp(o, "--interlaced") == 0) { v.interlaced = true; continue; }
         const char *x = i + 1 < argc ? argv[++i] : "";
         bool ok = false;
-        if (strcmp(o, "--if") == 0) ok = inet_pton(AF_INET, x, &n.ifaddr) == 1;
+        size_t size = strlen(o);
+        if (strcmp(o, "--if") == 0) ok = inet_pton(AF_INET, x, &port[0]) == 1;
+        else if (strcmp(o, "--if2") == 0) ok = inet_pton(AF_INET, x, &port[1]) == 1;
+        else if (strncmp(o, "--video-", 8) == 0 && strcmp(o, "--video-key")) ok = path_option(o + 8, o[size - 1] == '2' ? &vp[1] : &vp[0], x);
+        else if (strncmp(o, "--audio-", 8) == 0 && strcmp(o, "--audio-key")) ok = path_option(o + 8, o[size - 1] == '2' ? &ap[1] : &ap[0], x);
         else if (strcmp(o, "--ttl") == 0) ok = (n.ttl = atoi(x)) > 0 && n.ttl < 256;
         else if (strcmp(o, "--phc") == 0) { phc = x; ok = true; }
         else if (strcmp(o, "--refclk") == 0) { refclk = x; ok = *x && strlen(x) <= 64; }
@@ -107,10 +136,6 @@ int main(int argc, char **argv) {
         else if (strcmp(o, "--colorimetry") == 0) ok = TEXT(v.colorimetry, x);
         else if (strcmp(o, "--tcs") == 0) ok = TEXT(v.tcs, x);
         else if (strcmp(o, "--range") == 0) ok = TEXT(v.range, x);
-        else if (strcmp(o, "--video-group") == 0) ok = group(x, &v.to);
-        else if (strcmp(o, "--video-source") == 0) ok = inet_pton(AF_INET, x, &v.source) == 1;
-        else if (strcmp(o, "--video-pt") == 0) ok = (v.pt = atoi(x)) >= 96 && v.pt < 128;
-        else if (strcmp(o, "--audio-pt") == 0) ok = (a.pt = atoi(x)) >= 96 && a.pt < 128;
         else if (strcmp(o, "--audio") == 0) { a.bits = !strcmp(x, "L24") ? 24 : !strcmp(x, "L16") ? 16 : 0; ok = a.bits; }
         else if (strcmp(o, "--channels") == 0) ok = (a.channels = atoi(x)) >= 1 && a.channels <= 64;
         else if (strcmp(o, "--ptime") == 0) ok = (a.ptime_us = atoi(x)) == 1000 || a.ptime_us == 125;
@@ -120,26 +145,27 @@ int main(int argc, char **argv) {
             if (!(*to = pep_open(x, strcmp(cmd, "send") == 0))) return 1;
             ok = true;
         }
-        else if (strcmp(o, "--audio-group") == 0) ok = group(x, &a.to);
-        else if (strcmp(o, "--audio-source") == 0) ok = inet_pton(AF_INET, x, &a.source) == 1;
         if (!ok) return usage(o);
     }
     bool rgb = !strcmp(v.sampling, "RGB");
     v.depth = rgb || !strcmp(v.sampling, "YCbCr-4:2:0") ? 8 : 10;
     video_t *video = *v.codec ? &v : NULL;
     audio_t *audio = a.bits ? &a : NULL;
-    if (!n.ifaddr.s_addr) return usage("--if");
+    if ((v.paths = settle(vp, port, v.path)) < 0 || (a.paths = settle(ap, port, a.path)) < 0) return usage("--if or --if2");
+    n.two = port[1].s_addr != 0;
+    v.pt = vp[0].pt;
+    a.pt = ap[0].pt;
     if (!video && !audio) return usage("--video or --audio");
-    if (video && (!v.w || !v.rn || !v.to.sin_port)) return usage("--size, --rate or --video-group");
+    if (video && (!v.w || !v.rn || !v.paths)) return usage("--size, --rate or --video-group");
     if (video && !strcmp(cmd, "send") && rgb != !strcmp(v.input, "gbrp")) return usage("--in for this --sampling");
     if (video && !strcmp(cmd, "send") && is_coded(video) && (!encoder || !v.kbit || strcmp(v.input, "yuv420p"))) return usage("--encoder, --kbit or --in");
     if (video && !is_coded(video) && !strcmp(v.sampling, "YCbCr-4:2:0")) return usage("--sampling");
     if (video && !strcmp(v.codec, "jxs") && !jxs_available()) { complain("built without JPEG XS"); return 1; }
-    if (audio && (!a.to.sin_port || (int64_t)a.channels * a.bits / 8 * 48 * a.ptime_us / 1000 > (a.pep ? 1440 - PEP_HEADER : 1440))) return usage("--audio-group, or too many channels");
+    if (audio && (!a.paths || (int64_t)a.channels * a.bits / 8 * 48 * a.ptime_us / 1000 > (a.pep ? 1440 - PEP_HEADER : 1440))) return usage("--audio-group, or too many channels");
     if (!clock_open(phc)) return 1;
     info_clock(refclk, NULL);
     if (strcmp(cmd, "send") == 0 && i < argc) return run_send(&n, video, audio, argv + i, encoder);
-    if (strcmp(cmd, "receive") == 0 && i < argc) return run_receive(&n, video, audio, params, params_len, argc - i, argv + i);
-    if (strcmp(cmd, "probe") == 0) return run_probe(&n, video, audio);
+    if (strcmp(cmd, "receive") == 0 && i < argc) return run_receive(video, audio, params, params_len, argc - i, argv + i);
+    if (strcmp(cmd, "probe") == 0) return run_probe(video, audio);
     return usage("command");
 }

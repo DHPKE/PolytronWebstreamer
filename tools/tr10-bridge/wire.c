@@ -139,50 +139,50 @@ void realtime(int priority) {
 
 // ---- sockets ----
 
-int open_sender(const net_t *n, const struct sockaddr_in *to, int port_offset, int dscp) {
+int open_sender(const net_t *n, const path_t *p, int port_offset, int dscp, bool quiet) {
     int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
     int tos = dscp << 2, buf = 4 << 20;
     unsigned char ttl = (unsigned char)n->ttl;
     // All streams leave from the same port, which NMOS names to controllers.
-    struct sockaddr_in from = {.sin_family = AF_INET, .sin_addr = n->ifaddr, .sin_port = htons((uint16_t)(SOURCE_PORT + port_offset))}, dst = *to;
+    struct sockaddr_in from = {.sin_family = AF_INET, .sin_addr = p->ifaddr, .sin_port = htons((uint16_t)(SOURCE_PORT + port_offset))}, dst = p->to;
     int on = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
-    dst.sin_port = htons((uint16_t)(ntohs(to->sin_port) + port_offset));
+    dst.sin_port = htons((uint16_t)(ntohs(p->to.sin_port) + port_offset));
     setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, sizeof tos);
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof buf);
     setsockopt(fd, IPPROTO_IP, IP_TTL, &n->ttl, sizeof n->ttl);
     if (setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof ttl) ||
-        setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &n->ifaddr, sizeof n->ifaddr) ||
+        setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &p->ifaddr, sizeof p->ifaddr) ||
         bind(fd, (struct sockaddr *)&from, sizeof from) || connect(fd, (struct sockaddr *)&dst, sizeof dst)) {
-        complain("cannot send from %s: %s", inet_ntoa(n->ifaddr), strerror(errno));
+        if (!quiet) complain("cannot send from %s: %s", inet_ntoa(p->ifaddr), strerror(errno));
         close(fd);
         return -1;
     }
     return fd;
 }
 
-int open_receiver(const net_t *n, const struct sockaddr_in *group, struct in_addr source, int port_offset) {
+int open_receiver(const path_t *p, int port_offset, bool quiet) {
     int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
     int on = 1, off = 0, buf = 16 << 20;
-    struct sockaddr_in at = *group;
-    at.sin_port = htons((uint16_t)(ntohs(group->sin_port) + port_offset));
-    bool multicast = IN_MULTICAST(ntohl(group->sin_addr.s_addr));
-    if (!multicast) at.sin_addr = n->ifaddr;
+    struct sockaddr_in at = p->to;
+    at.sin_port = htons((uint16_t)(ntohs(p->to.sin_port) + port_offset));
+    bool multicast = IN_MULTICAST(ntohl(p->to.sin_addr.s_addr));
+    if (!multicast) at.sin_addr = p->ifaddr;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
     if (setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &buf, sizeof buf)) setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof buf);
     setsockopt(fd, IPPROTO_IP, IP_MULTICAST_ALL, &off, sizeof off);
     int bad = bind(fd, (struct sockaddr *)&at, sizeof at);
-    if (!bad && multicast && source.s_addr) {
-        struct ip_mreq_source r = {.imr_multiaddr = at.sin_addr, .imr_interface = n->ifaddr, .imr_sourceaddr = source};
+    if (!bad && multicast && p->source.s_addr) {
+        struct ip_mreq_source r = {.imr_multiaddr = at.sin_addr, .imr_interface = p->ifaddr, .imr_sourceaddr = p->source};
         bad = setsockopt(fd, IPPROTO_IP, IP_ADD_SOURCE_MEMBERSHIP, &r, sizeof r);
     } else if (!bad && multicast) {
-        struct ip_mreq r = {.imr_multiaddr = at.sin_addr, .imr_interface = n->ifaddr};
+        struct ip_mreq r = {.imr_multiaddr = at.sin_addr, .imr_interface = p->ifaddr};
         bad = setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &r, sizeof r);
     }
     if (bad) {
-        complain("cannot receive %s: %s", inet_ntoa(at.sin_addr), strerror(errno));
+        if (!quiet) complain("cannot receive %s: %s", inet_ntoa(at.sin_addr), strerror(errno));
         close(fd);
         return -1;
     }

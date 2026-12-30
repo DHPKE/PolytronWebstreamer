@@ -150,7 +150,13 @@ For professional AV-over-IP devices that follow the technical recommendations TR
 - **JPEG XS is covered by patents** (pool: Vectis IP); H.264 and H.265 have patent pools too. Whoever sells or operates a product with them has to clear that. `JXS=no sh install.sh` builds everything without JPEG XS. The library (SVT-JPEG-XS) is under the BSD-2-Clause-Patent license. JPEG XS needs an x86 processor.
 - **HDR:** PQ, HLG and BT.2020 sources are sent and announced as they are, and received the same way. They are not converted to ordinary pictures (SDR), so they look pale in players that cannot show HDR.
 - **Encryption** (Privacy Encryption Protocol, VSF TR-10-13): under **Settings → TR-10** make a key with **New key**, or enter the one of the other device, and choose it under **Edit → TR-10 output → Encryption**. Both devices need the same key with the same ID. A channel with **Receive encrypted streams** takes only encrypted ones; its other outputs, the website included, show the content without that protection. Only 128-bit keys are supported, and no key exchange over ECDH. Receivers go on by themselves when this server restarts; with Docker only if `docker-compose.yml` hands `/etc/machine-id` to the container (see the comment there), otherwise connect them again. The protocol does not notice a wrong key by itself: a coded picture then stays away with a message, uncompressed pictures and sound are noise. NMOS itself is not protected and names the ID of a key, never the key.
-- **Not supported:** content protection (HDCP; such streams are refused with a message), forward error correction, redundant streams (ST 2022-7), USB and serial data, InfoFrames, compressed or AES3 sound, more than one picture and one sound stream per channel. H.265 encoded by an Intel or AMD chip carries no buffer timing data (HRD), because the driver does not write any.
+- **Two networks** (redundant streams after SMPTE ST 2022-7): choose a **Second network port** under **Settings → TR-10**. Every stream then goes out over both ports at the same time, over the second one to a group of its own (from `239.255.41.1:5004` for pictures and `239.255.51.1:5004` for sound), and a stream that arrives over both is put together from the two. When a cable or a switch fails, the picture goes on without a gap, and the channel says that it has no protection now. Good to know:
+  - Connect the second port to a second switch, with addresses of another subnet. Each network carries the full bit rate.
+  - One network may be up to 10 ms behind the other. Receiving takes 12 ms longer with two ports.
+  - NMOS and the PTP clock use the first port. While that network is down the streams go on, but no controller reaches the server.
+  - Changing one of the two paths over NMOS restarts the stream, so the picture stops for a moment.
+  - When senders are in other subnets behind a router, Linux may refuse packets on the second port. Set `net.ipv4.conf.<port>.rp_filter=2` then.
+- **Not supported:** content protection (HDCP; such streams are refused with a message), forward error correction, USB and serial data, InfoFrames, compressed or AES3 sound, more than one picture and one sound stream per channel. H.265 encoded by an Intel or AMD chip carries no buffer timing data (HRD), because the driver does not write any.
 
 ### Without a Polytron
 
@@ -181,7 +187,7 @@ Use Docker inside WSL 2 for development with the test channels. Real multicast f
 | 8060 TCP | NMOS (only with TR-10 switched on) |
 | 6400 to 6600 TCP | OMT sources |
 | 319 and 320 UDP | PTP, multicast (only with TR-10 switched on and a network port with a clock) |
-| 5004 and 5005 UDP | TR-10 pictures and sound, multicast in and out (`239.255.40.x`, `239.255.50.x`, or the groups set per channel) |
+| 5004 and 5005 UDP | TR-10 pictures and sound, multicast in and out (`239.255.40.x`, `239.255.50.x`, with a second network port also `239.255.41.x` and `239.255.51.x`, or the groups set per channel) |
 | 5004 UDP out | Multicast channels and AES67 (`239.255.20.x`, `239.255.30.x`, or the groups set per channel) |
 
 ## Develop

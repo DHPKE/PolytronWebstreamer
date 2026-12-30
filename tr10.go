@@ -44,6 +44,10 @@ type TR10Config struct {
 	PTPDomain string `json:"ptpDomain"` // of the network's clock, empty: 127
 	NodeID    string `json:"nodeID"`    // UUID, made once
 
+	// A second network port makes every stream redundant, see tr10_paths.go.
+	SecondIP   string `json:"secondIP,omitempty"`
+	SecondPort string `json:"secondPort,omitempty"` // its name, see Caretaker.followPorts
+
 	Keys []TR10Key `json:"keys,omitempty"` // for encrypted streams
 }
 
@@ -60,6 +64,13 @@ type TR10Output struct {
 	// A controller switched the stream off over NMOS.
 	VideoOff bool `json:"videoOff,omitempty"`
 	AudioOff bool `json:"audioOff,omitempty"`
+
+	// The way over the second network port, and which of the two a controller
+	// switched off. Both off is the same as VideoOff or AudioOff.
+	VideoGroup2  string  `json:"videoGroup2,omitempty"`
+	AudioGroup2  string  `json:"audioGroup2,omitempty"`
+	VideoPathOff [2]bool `json:"videoPathOff,omitzero"`
+	AudioPathOff [2]bool `json:"audioPathOff,omitzero"`
 }
 
 func (o TR10Output) any() bool { return o.Video != "" || o.Audio }
@@ -83,6 +94,11 @@ type TR10Receive struct {
 	Off    bool   `json:"off,omitempty"`
 	// Of an encrypted stream, instead of what the SDP says.
 	Privacy Privacy `json:"privacy,omitzero"`
+	// The same for the second path. Once either group is set, the paths are
+	// what these fields say, not what the SDP says.
+	Group2  string  `json:"group2,omitempty"`
+	Source2 string  `json:"source2,omitempty"`
+	PathOff [2]bool `json:"pathOff,omitzero"`
 }
 
 // stream describes what to receive.
@@ -93,8 +109,22 @@ func (t TR10Receive) stream(kind string) (StreamInfo, error) {
 		s.Privacy = t.Privacy
 		s.Privacy.Full, s.Privacy.Short = full, short
 	}
-	if err != nil || t.Group == "" {
+	if err != nil || t.Group == "" && t.Group2 == "" {
 		return s, err
+	}
+	second := StreamPath{Payload: cmp.Or(s.Path2.Payload, s.Payload), TTL: cmp.Or(s.Path2.TTL, s.TTL)}
+	s.Path2 = StreamPath{}
+	if t.Group2 != "" {
+		host, port, err := splitGroup(t.Group2, true)
+		if err != nil {
+			return s, err
+		}
+		s.Path2 = second
+		s.Path2.Group, s.Path2.Port, s.Path2.Source = host.String(), port, t.Source2
+	}
+	if t.Group == "" {
+		s.Group, s.Source = "", ""
+		return s, nil
 	}
 	host, port, err := splitGroup(t.Group, true)
 	s.Group, s.Port, s.Source = host.String(), port, t.Source
@@ -148,7 +178,7 @@ func detectTR10(ctx context.Context) {
 		JXS     bool
 		PEP     bool
 	}
-	if err != nil || json.Unmarshal(jsonLine(out), &q) != nil || q.Version != 4 {
+	if err != nil || json.Unmarshal(jsonLine(out), &q) != nil || q.Version != 5 {
 		tr10Problem = "the tr10-bridge helper does not work or is of another version; build it again, see the README"
 		log.Printf("TR-10: %s", tr10Problem)
 		return
@@ -268,8 +298,10 @@ func checkTR10(c *Channel) error {
 	}
 	for kind, x := range map[string]TR10Receive{"video": c.TR10In.Video, "audio": c.TR10In.Audio} {
 		if x.SDP == "" {
-			if _, _, err := splitGroup(x.Group, true); x.Group != "" && err != nil {
-				return err
+			for _, g := range []string{x.Group, x.Group2} {
+				if _, _, err := splitGroup(g, true); g != "" && err != nil {
+					return err
+				}
 			}
 			continue
 		}
@@ -290,6 +322,9 @@ func tr10Stream(sdp, kind string) (StreamInfo, error) {
 	for _, s := range list {
 		if s.Kind != kind {
 			continue
+		}
+		if p := s.Path2; p.Port < 1024 || p.Port > 65534 || p.Payload < 96 {
+			s.Path2 = StreamPath{} // the first is enough
 		}
 		// What the helper can take.
 		sample := map[string]int{"L16": 2, "L24": 3}[s.Codec]
@@ -330,7 +365,12 @@ func tr10Groups(c Channel) []string {
 	var list []string
 	for kind, x := range map[string]TR10Receive{"video": c.TR10In.Video, "audio": c.TR10In.Audio} {
 		if s, err := x.stream(kind); err == nil {
-			list = append(list, net.JoinHostPort(s.Group, strconv.Itoa(s.Port)))
+			if s.Group != "" {
+				list = append(list, net.JoinHostPort(s.Group, strconv.Itoa(s.Port)))
+			}
+			if s.Path2.Group != "" {
+				list = append(list, net.JoinHostPort(s.Path2.Group, strconv.Itoa(s.Path2.Port)))
+			}
 		}
 	}
 	return list
@@ -342,18 +382,31 @@ func tr10Groups(c Channel) []string {
 func portOf(ip string) (name, mac string, speed int) {
 	ports.Lock()
 	defer ports.Unlock()
-	if ports.ip != ip || time.Since(ports.at) > 3*time.Second { // asking the system is slow
-		ports.name, ports.mac, ports.speed = findPort(ip)
-		ports.ip, ports.at = ip, time.Now()
+	p := ports.of[ip]
+	if time.Since(p.at) > 3*time.Second { // asking the system is slow
+		p.name, p.mac, p.speed = findPort(ip)
+		p.at = time.Now()
+		if p.name != "" {
+			p.known, p.knownMAC = p.name, p.mac
+		}
+		if ports.of == nil || len(ports.of) > 20 {
+			ports.of = map[string]portInfo{}
+		}
+		ports.of[ip] = p
 	}
-	return ports.name, ports.mac, ports.speed
+	return p.name, p.mac, p.speed
+}
+
+type portInfo struct {
+	name, mac       string
+	speed           int
+	known, knownMAC string // as it was when it was there the last time
+	at              time.Time
 }
 
 var ports struct {
 	sync.Mutex
-	ip, name, mac string
-	speed         int
-	at            time.Time
+	of map[string]portInfo
 }
 
 func findPort(ip string) (name, mac string, speed int) {
@@ -567,13 +620,14 @@ var jxsSublevels = map[uint16]string{0x80: "Full", 0x10: "Sublev12bpp", 0x0c: "S
 // tr10Describe makes the descriptions of a channel's streams.
 func tr10Describe(cfg Config, c Channel, f tr10Format, x tr10Facts) (video, audio *StreamInfo) {
 	ip := tr10IP(cfg)
-	_, mac, _ := portOf(ip)
+	mac := tr10MAC(cfg)
 	base := StreamInfo{Name: c.Name, Origin: ip, Source: ip, TTL: multicastTTL(cfg), RefClk: tr10RefClock(mac), MediaClk: "direct=0", TR10: true}
 	if o := c.TR10; o.Video != "" {
 		s := base
 		g, port, _ := splitGroup(o.VideoGroup, true)
 		s.Kind, s.Codec, s.Group, s.Port, s.Payload = "video", o.Video, g.String(), port, videoPayload
 		s.SessionID = uint64(sessionID(c.ID + "/tr10/video"))
+		s.secondWay(cfg, o.VideoGroup2)
 		s.Width, s.Height, s.RateN, s.RateD = f.W, f.H, f.N, f.D
 		s.Sampling, s.Depth, s.Colorimetry, s.TCS, s.Range = "YCbCr-4:2:2", 10, cmp.Or(x.colorimetry, "BT709"), cmp.Or(x.tcs, "SDR"), "NARROW"
 		s.BitrateKbit = x.kbit
@@ -591,6 +645,7 @@ func tr10Describe(cfg Config, c Channel, f tr10Format, x tr10Facts) (video, audi
 		g, port, _ := splitGroup(c.TR10.AudioGroup, true)
 		s.Kind, s.Codec, s.Group, s.Port, s.Payload = "audio", "L24", g.String(), port, audioPayload
 		s.SessionID = uint64(sessionID(c.ID + "/tr10/audio"))
+		s.secondWay(cfg, c.TR10.AudioGroup2)
 		s.Channels, s.Rate, s.PtimeUS = 2, 48000, 1000
 		audio = &s
 	}
@@ -601,7 +656,9 @@ func (m *Manager) applyTR10(cfg Config, c Channel, r *running) {
 	c.TR10 = m.tr10.output(c)
 	key := ""
 	if o := c.TR10; cfg.TR10.Enabled && tr10Ready && (o.Video != "" && !o.VideoOff || o.Audio && !o.AudioOff) {
-		key = fmt.Sprintf("tr10|%v|%s|%+v|%s|%d|%s|%s|%d|%+v|%s|%s", ptp.now(), cfg.Encoder, o, tr10IP(cfg), multicastTTL(cfg), c.Name,
+		// Only the settings of the second port count, not whether it works: a
+		// new start would interrupt the path that still does.
+		key = fmt.Sprintf("tr10|%v|%s|%+v|%s|%s|%d|%s|%s|%d|%+v|%s|%s", ptp.now(), cfg.Encoder, o, tr10IP(cfg), cfg.TR10.SecondIP, multicastTTL(cfg), c.Name,
 			c.URL, c.Program, c.TR10In, cfg.InputIP, cfg.NDIDiscovery) + m.tr10.sendMark(cfg, c) + inputKeys(cfg, c)
 	}
 	if r.tr10 != nil && r.tr10.key != key {
@@ -724,9 +781,9 @@ func (m *Manager) tr10Spec(key string, cfg Config, c Channel, r *running) procSp
 			}
 			o := c.TR10
 			format = tr10FormatOf(o, *info)
-			ip := tr10IP(cfg)
-			_, mac, speed := portOf(ip)
-			args := []string{"send", "--if", ip, "--ttl", strconv.Itoa(multicastTTL(cfg)), "--refclk", tr10RefClock(mac)}
+			speed := tr10Fastest(cfg, o.VideoPathOff)
+			args := append([]string{"send"}, tr10Ports(cfg)...)
+			args = append(args, "--ttl", strconv.Itoa(multicastTTL(cfg)), "--refclk", tr10RefClock(tr10MAC(cfg)))
 			if clock := ptp.now(); clock.Device != "" {
 				args = append(args, "--phc", clock.Device)
 			}
@@ -753,7 +810,8 @@ func (m *Manager) tr10Spec(key string, cfg Config, c Channel, r *running) procSp
 					return "", nil, fmt.Errorf("this picture needs about %d Mbit/s, the network port has %d", need, speed)
 				}
 				args = append(args, "--video", o.Video, "--size", fmt.Sprintf("%dx%d", format.W, format.H),
-					"--rate", fmt.Sprintf("%d/%d", format.N, format.D), "--bpp", fmt.Sprint(o.bpp()), "--video-group", o.VideoGroup)
+					"--rate", fmt.Sprintf("%d/%d", format.N, format.D), "--bpp", fmt.Sprint(o.bpp()))
+				args = append(args, tr10SendTo(cfg, "video", o.VideoGroup, o.VideoGroup2, o.VideoPathOff)...)
 				colorimetry, tcs := tr10Colorimetry(*info)
 				args = append(args, "--colorimetry", colorimetry, "--tcs", tcs)
 				hw := m.pickEncoder(m.store.get().Encoder)
@@ -784,7 +842,8 @@ func (m *Manager) tr10Spec(key string, cfg Config, c Channel, r *running) procSp
 				ff = append(ff, source...)
 			}
 			if sound {
-				args = append(args, "--audio", "L24", "--channels", "2", "--audio-group", o.AudioGroup)
+				args = append(args, "--audio", "L24", "--channels", "2")
+				args = append(args, tr10SendTo(cfg, "audio", o.AudioGroup, o.AudioGroup2, o.AudioPathOff)...)
 				// Without sound in the channel the helper sends silence.
 				if r.hasAudio() {
 					ff = append(ff, "-map", mapA, "-af", "aresample=async=1000:first_pts=0", "-ac", "2", "-ar", "48000",
@@ -821,6 +880,9 @@ func (m *Manager) tr10Spec(key string, cfg Config, c Channel, r *running) procSp
 		},
 		onStdout: func(rd io.Reader) string {
 			return watchTR10(rd, r.isLive, func(e tr10Event) {
+				if e.Event == "sent_paths" {
+					r.sent.note(c.ID+" TR-10 output", e, tr10Linked(cfg))
+				}
 				if e.Event == "started" {
 					ppih, _ := strconv.ParseUint(e.Ppih, 16, 16)
 					plev, _ := strconv.ParseUint(e.Plev, 16, 16)
@@ -839,6 +901,7 @@ func (m *Manager) tr10Spec(key string, cfg Config, c Channel, r *running) procSp
 			})
 		},
 		onExit: func(detail string) {
+			r.sent.clear()
 			r.tr10GPU.setCPU(false)
 			if !chip.IsZero() {
 				r.tr10GPU.result(time.Since(chip), detail, c.ID+" TR-10")
@@ -870,6 +933,8 @@ type tr10Event struct {
 	Lost   int64
 	Broken int64
 	Frames int64
+
+	tr10PathEvent // sent_paths, received_paths
 }
 
 // watchTR10 reads the helper's reports. It returns when the helper ended
@@ -908,11 +973,18 @@ func watchTR10(rd io.Reader, live func() bool, on func(tr10Event)) string {
 
 // tr10StreamArgs are the helper's options for one received stream.
 func tr10StreamArgs(s StreamInfo) []string {
-	group := net.JoinHostPort(s.Group, strconv.Itoa(s.Port))
-	args := []string{"--" + s.Kind, s.Codec, "--" + s.Kind + "-group", group, "--" + s.Kind + "-pt", strconv.Itoa(s.Payload)}
-	if s.Source != "" {
-		args = append(args, "--"+s.Kind+"-source", s.Source)
+	args := []string{"--" + s.Kind, s.Codec}
+	path := func(group string, port, payload int, source, end string) {
+		if group == "" {
+			return
+		}
+		args = append(args, "--"+s.Kind+"-group"+end, net.JoinHostPort(group, strconv.Itoa(port)), "--"+s.Kind+"-pt"+end, strconv.Itoa(payload))
+		if source != "" {
+			args = append(args, "--"+s.Kind+"-source"+end, source)
+		}
 	}
+	path(s.Group, s.Port, s.Payload, s.Source, "")
+	path(s.Path2.Group, s.Path2.Port, s.Path2.Payload, s.Path2.Source, "2")
 	if s.Kind == "audio" {
 		return append(args, "--channels", strconv.Itoa(s.Channels), "--ptime", strconv.Itoa(s.PtimeUS))
 	}
@@ -953,7 +1025,7 @@ func tr10ReceiveArgs(cfg Config, c Channel, sound bool) (v StreamInfo, args []st
 	case c.TR10In.Video.SDP == "" || c.TR10In.Video.Off:
 		return v, nil, errors.New("waiting for a connection: paste the sender's SDP or connect it with an NMOS controller")
 	}
-	if v, err = c.TR10In.Video.stream("video"); err == nil {
+	if v, err = c.TR10In.Video.use(cfg, "video"); err == nil {
 		err = v.refused(c.TR10In.Encrypted, cfg.TR10.keyIDs())
 	}
 	if err == nil {
@@ -966,7 +1038,7 @@ func tr10ReceiveArgs(cfg Config, c Channel, sound bool) (v StreamInfo, args []st
 		return v, nil, errors.New("the tr10-bridge helper was built without JPEG XS, see the README")
 	}
 	if sound && c.TR10In.Audio.SDP != "" && !c.TR10In.Audio.Off {
-		a, err := c.TR10In.Audio.stream("audio")
+		a, err := c.TR10In.Audio.use(cfg, "audio")
 		if err == nil {
 			err = a.refused(c.TR10In.Encrypted, cfg.TR10.keyIDs())
 		}
@@ -1036,7 +1108,7 @@ func tr10Receive(ctx context.Context, cfg Config, c Channel) (p Program, args []
 
 func tr10VideoArgs(cfg Config, v StreamInfo) ([]string, error) {
 	key, err := receiveKey(cfg, v)
-	return append(append([]string{"--if", tr10IP(cfg)}, tr10StreamArgs(v)...), key...), err
+	return append(append(tr10Ports(cfg), tr10StreamArgs(v)...), key...), err
 }
 
 // tr10Sound: a channel has sound also when it is silent now, because the helper fills in silence.
@@ -1051,10 +1123,10 @@ func tr10Loop(list []Channel) error {
 	sent := map[string]string{}
 	for _, c := range list {
 		if c.TR10.Video != "" {
-			sent[c.TR10.VideoGroup] = c.Name
+			sent[c.TR10.VideoGroup], sent[c.TR10.VideoGroup2] = c.Name, c.Name
 		}
 		if c.TR10.Audio {
-			sent[c.TR10.AudioGroup] = c.Name
+			sent[c.TR10.AudioGroup], sent[c.TR10.AudioGroup2] = c.Name, c.Name
 		}
 	}
 	for _, c := range list {

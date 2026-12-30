@@ -552,7 +552,7 @@ func (s *Server) addChannels(w http.ResponseWriter, r *http.Request) {
 				Enabled: true, Convert: "auto", Outputs: Outputs{HLS: true, WebRTC: true}, Pushes: []Push{}})
 		}
 		// A search over the server's own multicast groups finds its output; receiving that would loop.
-		return checkChannels(c.Channels)
+		return checkChannels(c.Channels, tr10Second(*c) != "")
 	})
 	s.finish(w, err)
 }
@@ -620,10 +620,10 @@ func (s *Server) changeChannel(w http.ResponseWriter, r *http.Request) {
 			}
 			// What a controller set belongs to the description it brought.
 			if old := c.Channels[i].TR10In; n.TR10In.Video.SDP != old.Video.SDP {
-				n.TR10In.Video.Privacy = Privacy{}
+				n.TR10In.Video.Privacy, n.TR10In.Video.PathOff = Privacy{}, [2]bool{}
 			}
 			if old := c.Channels[i].TR10In; n.TR10In.Audio.SDP != old.Audio.SDP {
-				n.TR10In.Audio.Privacy = Privacy{}
+				n.TR10In.Audio.Privacy, n.TR10In.Audio.PathOff = Privacy{}, [2]bool{}
 			}
 			if err := n.TR10In.refuseNew(c.Channels[i].TR10In, c.TR10.keyIDs()); err != nil {
 				return err
@@ -632,7 +632,7 @@ func (s *Server) changeChannel(w http.ResponseWriter, r *http.Request) {
 			if err := checkKeys(c); err != nil {
 				return err
 			}
-			return checkChannels(c.Channels)
+			return checkChannels(c.Channels, tr10Second(*c) != "")
 		}
 		return errNoChannel
 	}))
@@ -716,6 +716,7 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 		if q.PTPClock != "" && !ptpPattern.MatchString(q.PTPClock) {
 			return errors.New("enter the PTP clock as its ID and domain, such as 00-1D-C1-FF-FE-12-34-56:0, or leave it empty")
 		}
+		was := *c
 		// The caretaker finds the names of the ports.
 		if c.InputIP != q.InputIP {
 			c.InputPort = ""
@@ -734,12 +735,18 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 			if err := q.TR10.newKeys(c.TR10.Keys); err != nil {
 				return err
 			}
+			if q.TR10.SecondPort = ""; q.TR10.SecondIP == c.TR10.SecondIP {
+				q.TR10.SecondPort = c.TR10.SecondPort
+			}
 			c.TR10 = *q.TR10
 			if err := checkKeys(c); err != nil {
 				return err
 			}
 		}
-		return nil
+		if err := checkPorts(*c, was); err != nil {
+			return err
+		}
+		return secondPortChanged(c, was)
 	})
 	if err != nil {
 		fail(w, http.StatusBadRequest, err)

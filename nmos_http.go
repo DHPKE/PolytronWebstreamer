@@ -232,7 +232,7 @@ func (n *NMOS) connectionAPI(w http.ResponseWriter, r *http.Request, p []string)
 	}
 	switch p[3] {
 	case "constraints":
-		return n.get(w, r, []obj{n.limits(id, e)})
+		return n.get(w, r, n.limits(id, e))
 	case "active":
 		return n.get(w, r, e.show(e.active, e.activeAct))
 	case "transporttype":
@@ -319,7 +319,7 @@ func strictJSON(rd io.Reader, v any) error {
 }
 
 func (e *endpoint) show(c connection, a activation) obj {
-	res := obj{"master_enable": c.Enable, "activation": a, "transport_params": []obj{c.Params}}
+	res := obj{"master_enable": c.Enable, "activation": a, "transport_params": c.Params}
 	if e.kind == "sender" {
 		res["receiver_id"] = c.Peer
 		return res
@@ -332,29 +332,33 @@ func (e *endpoint) show(c connection, a activation) obj {
 const multicastRegex = `^2(2[4-9]|3[0-9])\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$`
 
 // limits are the IS-05 constraints: what the parameters can be set to.
-func (n *NMOS) limits(id string, e *endpoint) obj {
-	if e.kind == "sender" {
-		l := obj{"source_ip": obj{"enum": []string{n.cfg.IP}}, "destination_ip": obj{"pattern": multicastRegex},
-			"source_port": obj{"enum": []int{tr10SourcePort}}, "destination_port": obj{"minimum": 1024, "maximum": 65534}, "rtp_enabled": obj{}}
-		if i := n.senders[id].Info; i.Encrypted {
-			maps.Copy(l, pepLimits(i.Privacy, nil))
+func (n *NMOS) limits(id string, e *endpoint) (list []obj) {
+	for _, ip := range n.cfg.ips() {
+		if e.kind == "sender" {
+			l := obj{"source_ip": obj{"enum": []string{ip}}, "destination_ip": obj{"pattern": multicastRegex},
+				"source_port": obj{"enum": []int{tr10SourcePort}}, "destination_port": obj{"minimum": 1024, "maximum": 65534}, "rtp_enabled": obj{}}
+			if i := n.senders[id].Info; i.Encrypted {
+				maps.Copy(l, pepLimits(i.Privacy, nil))
+			}
+			list = append(list, l)
+			continue
 		}
-		return l
+		l := obj{"source_ip": obj{}, "multicast_ip": obj{}, "interface_ip": obj{"enum": []string{ip}},
+			"destination_port": obj{"minimum": 1024, "maximum": 65534}, "rtp_enabled": obj{}, "ext_link_offset_delay": obj{}}
+		if n.receiving(id, e) {
+			d := n.linkOffset(n.receivers[id])
+			l["ext_link_offset_delay"] = obj{"minimum": d, "maximum": d}
+		}
+		if r := n.receivers[id]; r.Keys != nil {
+			maps.Copy(l, pepLimits(Privacy{}, r.Keys))
+		}
+		list = append(list, l)
 	}
-	l := obj{"source_ip": obj{}, "multicast_ip": obj{}, "interface_ip": obj{"enum": []string{n.cfg.IP}},
-		"destination_port": obj{"minimum": 1024, "maximum": 65534}, "rtp_enabled": obj{}, "ext_link_offset_delay": obj{}}
-	if n.receiving(id, e) {
-		d := linkOffset(n.receivers[id])
-		l["ext_link_offset_delay"] = obj{"minimum": d, "maximum": d}
-	}
-	if r := n.receivers[id]; r.Keys != nil {
-		maps.Copy(l, pepLimits(Privacy{}, r.Keys))
-	}
-	return l
+	return list
 }
 
 // checkParam refuses values the transport parameters cannot have.
-func (n *NMOS) checkParam(id string, e *endpoint, name string, v any) error {
+func (n *NMOS) checkParam(id string, e *endpoint, path int, name string, v any) error {
 	bad := refuse(http.StatusBadRequest, "%s cannot be %v", name, v)
 	auto := v == "auto"
 	text, _ := v.(string)
@@ -378,7 +382,7 @@ func (n *NMOS) checkParam(id string, e *endpoint, name string, v any) error {
 	}
 	switch e.kind + " " + name {
 	case "sender source_ip", "receiver interface_ip":
-		ok = auto || text == n.cfg.IP
+		ok = auto || text == n.cfg.ips()[path]
 	case "sender destination_ip":
 		if auto {
 			return nil
@@ -393,13 +397,13 @@ func (n *NMOS) checkParam(id string, e *endpoint, name string, v any) error {
 	case "receiver source_ip":
 		ok = v == nil || ip4 != nil && !ip4.IsMulticast() && !ip4.IsUnspecified()
 	case "receiver multicast_ip":
-		if v == nil || auto {
+		if v == nil || auto && path == 0 { // the schema has no "auto" here; kept for controllers that send it
 			return nil
 		}
 		return group()
 	case "receiver ext_link_offset_delay":
 		if ok = auto || isNum && num >= 0; ok && isNum && n.receiving(id, e) {
-			ok = int(num) == linkOffset(n.receivers[id])
+			ok = int(num) == n.linkOffset(n.receivers[id])
 		}
 	}
 	if !ok {
@@ -478,33 +482,51 @@ func (n *NMOS) patch(id string, e *endpoint, body []byte) (int, obj, error) {
 			if ok, _, what := keeps(s, receiverSets(n.receivers[id])); !ok {
 				return bad("this stream cannot be received because of its %s", what)
 			}
-			next.Params["multicast_ip"], next.Params["destination_port"], next.Params["source_ip"] = s.Group, s.Port, nil
-			if s.Source != "" {
-				next.Params["source_ip"] = s.Source
-			}
-			if s.Encrypted {
-				maps.Copy(next.Params, pepParams(s.Privacy))
-			}
-			if err := n.checkParam(id, e, "multicast_ip", s.Group); err != nil {
-				return 0, nil, err
+			for i, p := range next.Params {
+				from := s.onPath(i)
+				if len(next.Params) > 1 { // a description with one path is for the first
+					p["rtp_enabled"] = from.Group != ""
+				}
+				if from.Group == "" {
+					p["multicast_ip"], p["source_ip"] = nil, nil
+				} else {
+					p["multicast_ip"], p["destination_port"], p["source_ip"] = from.Group, from.Port, nil
+					if err := n.checkParam(id, e, i, "multicast_ip", from.Group); err != nil {
+						return 0, nil, err
+					}
+				}
+				if from.Source != "" {
+					p["source_ip"] = from.Source
+				}
+				if s.Encrypted {
+					maps.Copy(p, pepParams(s.Privacy))
+				}
 			}
 		}
 	}
 	if raw, ok := keys["transport_params"]; ok {
 		var legs []map[string]any
-		if json.Unmarshal(raw, &legs) != nil || len(legs) > 1 || legs == nil {
+		if json.Unmarshal(raw, &legs) != nil || len(legs) != len(next.Params) {
+			if len(next.Params) > 1 {
+				return bad("transport_params must be a list with two entries, one for each network port; {} leaves a path as it is")
+			}
 			return bad("transport_params must be a list with one entry: this server has one network port for the streams")
 		}
-		for _, leg := range legs {
+		for i, leg := range legs {
 			for name, v := range leg {
-				if err := n.checkParam(id, e, name, v); err != nil {
+				if err := n.checkParam(id, e, i, name, v); err != nil {
 					return 0, nil, err
 				}
 				if f, ok := v.(float64); ok {
 					v = int(f)
 				}
-				next.Params[name] = v
+				next.Params[i][name] = v
 			}
+		}
+	}
+	for name, v := range next.Params[0] { // both paths carry the same packets (TR-10-13 section 13)
+		if last := next.Params[len(next.Params)-1]; (strings.HasPrefix(name, pepParam) || name == "ext_link_offset_delay") && last[name] != v {
+			return bad("%s must be the same for both paths", name)
 		}
 	}
 
@@ -591,20 +613,26 @@ func parseTAI(s *string) (time.Duration, error) {
 func (n *NMOS) activate(id string, e *endpoint, plan activation) error {
 	e.stagedAct = activation{}
 	c := e.staged.clone()
-	on := c.Enable && c.Params["rtp_enabled"] == true
-	port, ok := c.Params["destination_port"].(int)
-	if !ok {
-		port = 5004 // "auto"
+	on := c.flows()
+	port := func(p obj) int {
+		if port, ok := p["destination_port"].(int); ok {
+			return port
+		}
+		return 5004 // "auto"
 	}
 	if e.kind == "sender" {
 		if ok, _, what := keeps(n.senders[id].Info, e.constraints); !ok && on {
 			return refuse(http.StatusLocked, "the stream does not keep the active constraints (%s)", what)
 		}
-		group, _ := c.Params["destination_ip"].(string)
-		if group == "auto" {
-			group = ""
+		var to []NMOSPlace
+		for _, p := range c.Params {
+			group, _ := p["destination_ip"].(string)
+			if group == "auto" {
+				group = ""
+			}
+			to = append(to, NMOSPlace{Group: group, Port: port(p), Off: p["rtp_enabled"] != true})
 		}
-		if err := n.backend.SetSender(id, group, port, on); err != nil {
+		if err := n.backend.SetSender(id, to, on); err != nil {
 			return refuse(http.StatusInternalServerError, "%v", err)
 		}
 	} else {
@@ -615,16 +643,27 @@ func (n *NMOS) activate(id string, e *endpoint, plan activation) error {
 		if c.Peer != nil {
 			r.Sender = *c.Peer
 		}
-		group, _ := c.Params["multicast_ip"].(string)
-		if group == "auto" {
-			group = n.receivers[id].Group
-		}
-		if group != "" {
-			r.Group = net.JoinHostPort(group, strconv.Itoa(port))
-			r.Source, _ = c.Params["source_ip"].(string)
+		for i, p := range c.Params {
+			group, _ := p["multicast_ip"].(string)
+			if group == "auto" {
+				group = n.receivers[id].Group
+			}
+			place, source := "", ""
+			if group != "" {
+				place = net.JoinHostPort(group, strconv.Itoa(port(p)))
+				source, _ = p["source_ip"].(string)
+			}
+			if i == 0 {
+				r.Group, r.Source = place, source
+			} else {
+				r.Group2, r.Source2 = place, source
+			}
+			if len(c.Params) > 1 && on {
+				r.PathOff[i] = p["rtp_enabled"] != true
+			}
 		}
 		if n.receivers[id].Keys != nil {
-			r.Privacy = paramsPrivacy(c.Params)
+			r.Privacy = paramsPrivacy(c.Params[0])
 		}
 		if s, err := r.stream(n.receivers[id].Kind); on && err == nil {
 			if err := n.receivers[id].refuses(s); err != nil {
@@ -644,7 +683,7 @@ func (n *NMOS) activate(id string, e *endpoint, plan activation) error {
 // settle fills in the parameters the backend chose, and notes its state so
 // that the next refresh finds nothing new.
 func (n *NMOS) settle(id string, e *endpoint) {
-	enable, rtp, peer := e.active.Enable, e.active.Params["rtp_enabled"], e.active.Peer
+	enable, peer := e.active.Enable, e.active.Peer
 	asked := e.active.Params
 	e.seen = "" // also when the backend has what it had: "auto" must become a value
 	if e.kind == "sender" {
@@ -662,13 +701,15 @@ func (n *NMOS) settle(id string, e *endpoint) {
 			}
 		}
 	}
-	for name, v := range asked { // the backend does not keep everything, such as a port without a group
-		if v != "auto" && !(e.kind == "sender" && strings.HasPrefix(name, pepParam)) { // a sender may have taken a new key
-			e.active.Params[name] = v
+	for i := range asked { // the backend does not keep everything, such as a port without a group
+		for name, v := range asked[i] {
+			if v != "auto" && !(e.kind == "sender" && strings.HasPrefix(name, pepParam)) { // a sender may have taken a new key
+				e.active.Params[i][name] = v
+			}
 		}
 	}
-	takePrivacy(e.staged.Params, e.active.Params)
-	e.active.Enable, e.active.Peer, e.active.Params["rtp_enabled"] = enable, peer, rtp
+	takeAllPrivacy(e.staged.Params, e.active.Params)
+	e.active.Enable, e.active.Peer = enable, peer
 	n.delay(id, e)
 }
 
@@ -854,7 +895,7 @@ func (n *NMOS) constrain(id string, e *endpoint, sets []obj) error {
 		kind, format = f.Codec, tr10Format{f.Width, f.Height, f.RateN, max(f.RateD, 1)}.String()
 	}
 	if len(sets) == 0 || best > 0 {
-		on := e.active.Enable && e.active.Params["rtp_enabled"] == true
+		on := e.active.flows()
 		if on && (best > 0 || n.backend.Adapted(id)) {
 			return refuse(http.StatusLocked, "the sender is active, switch it off before its format changes")
 		}

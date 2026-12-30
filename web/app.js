@@ -236,6 +236,8 @@ function updateTile(t, c, s) {
   t.tr10Label.title = !state.machine.tr10 ? state.machine.tr10Problem : !sends && chosen ? "Switched off by an NMOS controller"
     : `${{...tr10Kinds, raw: "Uncompressed"}[c.tr10.video] ?? "Sound only"}${s?.tr10Kbit && c.tr10.video ? `, ${Math.round(s.tr10Kbit / 1000)} Mbit/s` : ""}`;
   if (!t.busy && !t.error.textContent && s?.tr10 && !["running", "waiting"].includes(s.tr10)) t.error.textContent = `Cannot send TR-10: ${sentence(s.tr10)}`;
+  for (const [paths, what] of [[s?.sentPaths, "output"], [s?.receivedPaths, "input"]])
+    if (!t.busy && !t.error.textContent && paths && !paths.protected && paths.note) t.error.textContent = `The TR-10 ${what} has no protection now: ${sentence(paths.note)}`;
   if (!t.busy) for (const k of ["video", "audio"]) t.mcast[k].box.checked = c.multicast[k];
   for (const [key] of formats) {
     if (!t.busy) t.switches[key].box.checked = c.outputs[key];
@@ -267,7 +269,7 @@ async function setTR10(id, box) {
     : {video: state.machine.tr10JXS ? "jxs" : "raw", audio: true};
   t.busy++;
   try {
-    await api("PUT", `/channels/${encodeURIComponent(id)}`, {tr10: {...stream, videoOff: false, audioOff: false}});
+    await api("PUT", `/channels/${encodeURIComponent(id)}`, {tr10: {...stream, videoOff: false, audioOff: false, videoPathOff: [false, false], audioPathOff: [false, false]}});
     Object.assign(c.tr10, stream, {videoOff: false, audioOff: false});
     t.error.textContent = "";
   } catch (e) {
@@ -320,8 +322,9 @@ function openLinks(id) {
   ].filter(r => r[0]);
   const tr10 = state.settings.tr10.enabled && (c.tr10.video || c.tr10.audio);
   if (tr10) {
-    if (c.tr10.video) rows.push([true, `TR-10 picture (${tr10Kinds[c.tr10.video]})`, c.tr10.videoGroup]);
-    if (c.tr10.audio) rows.push([true, "TR-10 sound (L24, 48 kHz, stereo)", c.tr10.audioGroup]);
+    const ways = (first, second) => state.settings.tr10.secondIP && second ? `${first} and ${second}` : first;
+    if (c.tr10.video) rows.push([true, `TR-10 picture (${tr10Kinds[c.tr10.video]})`, ways(c.tr10.videoGroup, c.tr10.videoGroup2)]);
+    if (c.tr10.audio) rows.push([true, "TR-10 sound (L24, 48 kHz, stereo)", ways(c.tr10.audioGroup, c.tr10.audioGroup2)]);
     api("GET", `/channels/${encodeURIComponent(id)}/tr10`).then(sdp => {
       for (const [k, label] of [["video", "TR-10 picture, SDP"], ["audio", "TR-10 sound, SDP"]]) if (sdp[k]) $("#link-list").append(textRow(label, sdp[k]));
     }).catch(() => {});
@@ -460,6 +463,10 @@ function tr10Form(form, f, c) {
   f.trAudio.checked = o.audio;
   [f.trvHost.value, f.trvPort.value] = splitGroup(o.videoGroup);
   [f.traHost.value, f.traPort.value] = splitGroup(o.audioGroup);
+  const second = !!settings.tr10.secondIP;
+  [f.trvHost2.value, f.trvPort2.value] = splitGroup(o.videoGroup2 ?? "");
+  [f.traHost2.value, f.traPort2.value] = splitGroup(o.audioGroup2 ?? "");
+  for (const row of form.querySelectorAll(".tr10-second")) row.hidden = !second;
   const need = () => {
     const kind = f.trVideo.value, coded = kind === "h264" || kind === "h265";
     f.trMbit.closest("label").hidden = !coded;
@@ -471,7 +478,7 @@ function tr10Form(form, f, c) {
     const bits = {jxs: Number(f.trBPP.value) || 4, h264: 0.1, h265: 0.065}[kind] ?? 20;
     const mbit = Math.ceil((coded && decimal(f.trMbit.value) || pixels * bits / 1e6) * 1.03);
     $("#tr10-need").textContent = !f.trVideo.value ? "Send the channel to TR-10 receivers. Controllers find it over NMOS; for others the SDP is under Addresses."
-      : mbit ? `This picture needs about ${mbit} Mbit/s on the network.` : "The bit rate is known once the channel has a signal.";
+      : mbit ? `This picture needs about ${mbit} Mbit/s on ${second ? "each of the two networks" : "the network"}.` : "The bit rate is known once the channel has a signal.";
   };
   f.trVideo.onchange = f.trFormat.onchange = f.trBPP.onchange = f.trMbit.oninput = need;
   need();
@@ -518,11 +525,11 @@ $("#tr10-key-new").onclick = () => {
 function tr10Values(f, c) {
   const v = {};
   if (state.settings.tr10.enabled) v.tr10 = {video: f.trVideo.value, format: f.trFormat.value, bpp: Number(f.trBPP.value), mbit: decimal(f.trMbit.value) || 0, audio: f.trAudio.checked,
-    keyID: f.trKey.value, videoGroup: group(f.trvHost, f.trvPort), audioGroup: group(f.traHost, f.traPort),
+    keyID: f.trKey.value, videoGroup: group(f.trvHost, f.trvPort), audioGroup: group(f.traHost, f.traPort), videoGroup2: group(f.trvHost2, f.trvPort2), audioGroup2: group(f.traHost2, f.traPort2),
     // What a controller switched off stays off, unless it is chosen anew here.
     videoOff: !!c.tr10.videoOff && f.trVideo.value === c.tr10.video, audioOff: !!c.tr10.audioOff && f.trAudio.checked && c.tr10.audio};
   // A new description starts afresh; an unchanged one keeps what a controller set.
-  const lines = s => s.replaceAll("\r", "").trim(), take = (box, old) => lines(box.value) === lines(old.sdp) ? old : {sdp: box.value.trim(), group: "", source: "", sender: "", off: false};
+  const lines = s => s.replaceAll("\r", "").trim(), take = (box, old) => lines(box.value) === lines(old.sdp) ? old : {sdp: box.value.trim(), group: "", source: "", group2: "", source2: "", sender: "", off: false};
   if (f.inType.value === "tr10") v.tr10In = {video: take(f.trVideoSDP, c.tr10In.video), audio: take(f.trAudioSDP, c.tr10In.audio), encrypted: f.trEncrypted.checked};
   return v;
 }
@@ -553,6 +560,10 @@ $("#open-settings").onclick = () => {
   $("#tr10-settings-state").textContent = machine.tr10 ? machine.tr10JXS ? "" : "The helper on this server was built without JPEG XS: only uncompressed, H.264 and H.265 pictures and sound are possible."
     : `TR-10 cannot run on this server: ${machine.tr10Problem || "not installed"}.`;
   $("#tr10-settings-state").hidden = machine.tr10 && machine.tr10JXS;
+  const second = settings.tr10.secondIP ?? "";
+  f.tr10Second.replaceChildren(option("", "None"), ...machine.ports.map(p => option(p.ip, `${p.name} (${p.ip})`)));
+  if (second && !machine.ports.some(p => p.ip === second)) f.tr10Second.append(option(second, `${second} (not connected)`));
+  f.tr10Second.value = second;
   f.tr10Browse.value = settings.tr10.browse;
   f.tr10Registry.value = settings.tr10.registry;
   f.tr10Port.value = settings.tr10.port || "";
@@ -575,7 +586,7 @@ $("#open-settings").onclick = () => {
       await api("PUT", "/settings", {inputIP: f.inputIP.value, encoder: f.encoder.value, publicHost: f.publicHost.value,
         multicastIP: f.multicastIP.value, multicastTTL: Number(f.multicastTTL.value), aes67: f.aes67.checked, ptpClock: f.ptpClock.value,
         ndiDiscovery: f.ndiDiscovery.value, omtDiscovery: f.omtDiscovery.value,
-        tr10: {enabled: f.tr10.checked, port: Number(f.tr10Port.value) || 0, registry: f.tr10Registry.value, browse: f.tr10Browse.value, ptpDomain: f.tr10PTP.value.trim(), keys: [...$("#tr10-keys").children].map(r => r.value())}});
+        tr10: {enabled: f.tr10.checked, port: Number(f.tr10Port.value) || 0, registry: f.tr10Registry.value, browse: f.tr10Browse.value, ptpDomain: f.tr10PTP.value.trim(), secondIP: f.tr10Second.value, keys: [...$("#tr10-keys").children].map(r => r.value())}});
       d.close();
       refresh();
     });

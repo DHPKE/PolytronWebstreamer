@@ -207,6 +207,8 @@
     <label class="switch"><input type="checkbox" name="tr10"> Send and receive over TR-10, with NMOS</label>
     <div id="tr10-settings" class="stack">
       <p class="hint">For professional AV-over-IP devices that follow VSF TR-10 or SMPTE ST 2110. Uses the network port for multicast above. One 1080p60 picture needs about 510 Mbit/s as JPEG XS (13 as H.264): use a wired network whose switches handle multicast (IGMP snooping).</p>
+      <label>Second network port <select name="tr10Second"></select></label>
+      <p class="hint" id="tr10-second-hint">With a second port, in another network, every TR-10 stream is sent and received twice at the same time (SMPTE ST 2022-7). When a cable or a switch fails, the picture goes on without a gap. Each network carries the full bit rate. NMOS and the PTP clock use the first port only.</p>
       <p class="hint">NMOS lets controllers on the network find, switch and connect the TR-10 streams of this server. It has no password: everyone who reaches its port can do that.</p>
       <div class="addr">
         <label>NMOS registry is found by <select name="tr10Browse"><option value="">DNS, then mDNS</option><option value="dns">DNS only</option><option value="mdns">mDNS only</option></select></label>
@@ -287,10 +289,20 @@
         <label>Multicast address <input name="trvHost" placeholder="Automatic" autocomplete="off" spellcheck="false"></label>
         <label>Port <input name="trvPort" inputmode="numeric" placeholder="5004" autocomplete="off"></label>
       </div>
+      <div class="addr tr10-second">
+        <span class="label">and over the second port to</span>
+        <label>Multicast address <input name="trvHost2" placeholder="Automatic" autocomplete="off" spellcheck="false"></label>
+        <label>Port <input name="trvPort2" inputmode="numeric" placeholder="5004" autocomplete="off"></label>
+      </div>
       <div class="addr">
         <label class="switch"><input type="checkbox" name="trAudio"> Sound (PCM)</label>
         <label>Multicast address <input name="traHost" placeholder="Automatic" autocomplete="off" spellcheck="false"></label>
         <label>Port <input name="traPort" inputmode="numeric" placeholder="5004" autocomplete="off"></label>
+      </div>
+      <div class="addr tr10-second">
+        <span class="label">and over the second port to</span>
+        <label>Multicast address <input name="traHost2" placeholder="Automatic" autocomplete="off" spellcheck="false"></label>
+        <label>Port <input name="traPort2" inputmode="numeric" placeholder="5004" autocomplete="off"></label>
       </div>
       <label id="tr10-key">Encryption <select name="trKey"></select></label>
       <p class="hint" id="tr10-need"></p>

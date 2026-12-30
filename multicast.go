@@ -13,6 +13,7 @@ import (
 	"hash/crc32"
 	"net"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -92,7 +93,8 @@ func inputAddr(c Channel) (ip net.IP, key string) {
 // A switched-on output without a group gets a group of its own: receivers then
 // only get the channels they join.
 // checkChannels runs the checks that involve more than one field or channel.
-func checkChannels(list []Channel) error {
+// second: there is a second network port for TR-10.
+func checkChannels(list []Channel, second bool) error {
 	for _, c := range list {
 		if err := ndiLoop(c); err != nil {
 			return err
@@ -106,13 +108,13 @@ func checkChannels(list []Channel) error {
 			return fmt.Errorf("%s: %v", list[i].Name, err)
 		}
 	}
-	if err := checkMulticast(list); err != nil {
+	if err := checkMulticast(list, second); err != nil {
 		return err
 	}
 	return tr10Loop(list)
 }
 
-func checkMulticast(channels []Channel) error {
+func checkMulticast(channels []Channel, second bool) error {
 	inputs := map[string]string{} // "address:port": the channel that receives from it
 	inputIPs := map[string]bool{} // groups the server receives from
 	used := map[string]string{}   // "address:port": the channel that sends to it
@@ -131,7 +133,8 @@ func checkMulticast(channels []Channel) error {
 	}
 	claim := func(c Channel, g string) error {
 		// NMOS controllers may choose odd ports for TR-10 streams.
-		ip, port, err := splitGroup(g, g == c.TR10.VideoGroup || g == c.TR10.AudioGroup)
+		o := c.TR10
+		ip, port, err := splitGroup(g, slices.Contains([]string{o.VideoGroup, o.AudioGroup, o.VideoGroup2, o.AudioGroup2}, g))
 		if err != nil {
 			return fmt.Errorf("%s: %v", c.Name, err)
 		}
@@ -140,7 +143,9 @@ func checkMulticast(channels []Channel) error {
 			if in, ok := inputs[key]; ok {
 				return fmt.Errorf("%s sends to %s, which %s receives from: the server would receive its own output. Choose another port or address", c.Name, key, in)
 			}
-			if other, ok := used[key]; ok {
+			if other, ok := used[key]; ok && other == c.Name {
+				return fmt.Errorf("%s sends to %s twice. Give each output, and each path of a redundant stream, its own address or port", c.Name, key)
+			} else if ok {
 				return fmt.Errorf("%s is used by both %s and %s. Give each its own port (they need two apart) or address", key, other, c.Name)
 			}
 		}
@@ -151,7 +156,7 @@ func checkMulticast(channels []Channel) error {
 		return nil
 	}
 	for _, c := range channels {
-		for _, g := range []string{c.Multicast.Group, c.Multicast.AudioGroup, c.TR10.VideoGroup, c.TR10.AudioGroup} {
+		for _, g := range []string{c.Multicast.Group, c.Multicast.AudioGroup, c.TR10.VideoGroup, c.TR10.AudioGroup, c.TR10.VideoGroup2, c.TR10.AudioGroup2} {
 			if g != "" {
 				if err := claim(c, g); err != nil {
 					return err
@@ -186,6 +191,14 @@ func checkMulticast(channels []Channel) error {
 		if o.Audio && o.AudioGroup == "" {
 			o.AudioGroup = next(firstTR10AudioGroup)
 			claim(channels[i], o.AudioGroup)
+		}
+		if second && o.Video != "" && o.VideoGroup2 == "" {
+			o.VideoGroup2 = next(secondTR10VideoGroup)
+			claim(channels[i], o.VideoGroup2)
+		}
+		if second && o.Audio && o.AudioGroup2 == "" {
+			o.AudioGroup2 = next(secondTR10AudioGroup)
+			claim(channels[i], o.AudioGroup2)
 		}
 	}
 	return nil

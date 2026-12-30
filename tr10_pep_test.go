@@ -481,7 +481,7 @@ func TestEncryptedFromTheStart(t *testing.T) {
 	n.refresh()
 	for _, x := range []string{"sender/cam/video", "receiver/in/audio"} {
 		e := n.ends[nmosID(n.cfg.NodeID, x)]
-		if e == nil || e.active.Params["ext_privacy_key_id"] != testKeyID || e.staged.Params["ext_privacy_key_id"] != testKeyID {
+		if e == nil || e.active.Params[0]["ext_privacy_key_id"] != testKeyID || e.staged.Params[0]["ext_privacy_key_id"] != testKeyID {
 			t.Errorf("%s: %+v", x, e)
 		}
 	}

@@ -97,7 +97,18 @@ static bool media_at(int64_t tai, int64_t *media) {
 // ---- packets ----
 
 typedef struct {
-    int fd, report_fd;
+    int fd, report_fd; // -1: closed, see mend
+    path_t path;
+    bool broken;
+    int64_t tried;
+    atomic_llong errors;
+    atomic_bool works;
+    long long told; // errors at the last report, see tell_paths
+} way_t;
+
+typedef struct {
+    way_t way[2];
+    int ways, dscp;
     uint32_t ssrc;
     uint16_t seq;
     uint32_t high; // the upper half of the raw format's long sequence number
@@ -109,14 +120,84 @@ typedef struct {
     size_t block_len;
 } stream_t;
 
-static bool open_stream(stream_t *s, const struct sockaddr_in *to, int dscp) {
+static bool open_way(way_t *w, int dscp, bool quiet) {
+    w->fd = open_sender(&tx.net, &w->path, 0, dscp, quiet);
+    w->report_fd = w->fd < 0 && quiet ? -1 : open_sender(&tx.net, &w->path, 1, dscp, quiet);
+    return w->fd >= 0 && w->report_fd >= 0;
+}
+
+static bool open_stream(stream_t *s, const path_t *path, int paths, int dscp) {
     uint32_t r[2];
     if (getrandom(r, sizeof r, 0) != sizeof r) return false;
     s->ssrc = r[0];
     s->seq = (uint16_t)r[1];
-    s->fd = open_sender(&tx.net, to, 0, dscp);
-    s->report_fd = open_sender(&tx.net, to, 1, dscp);
-    return s->fd >= 0 && s->report_fd >= 0;
+    s->ways = paths;
+    s->dscp = dscp;
+    bool any = false;
+    for (int k = 0; k < paths; k++) {
+        way_t *w = &s->way[k];
+        w->path = path[k];
+        bool ok = open_way(w, dscp, tx.net.two);
+        int why = errno;
+        w->broken = !ok;
+        w->tried = mono();
+        atomic_store(&w->works, ok);
+        any |= ok;
+        errno = why;
+    }
+    return any;
+}
+
+// With two ports, opens a path that fails again, once a second. The thread that
+// sends does it, so nobody else has the descriptors.
+static void mend(stream_t *s) {
+    if (!tx.net.two) return;
+    int64_t t = mono();
+    for (int k = 0; k < s->ways; k++) {
+        way_t *w = &s->way[k];
+        if (!w->broken || t - w->tried < SEC) continue;
+        w->tried = t;
+        if (w->fd >= 0) close(w->fd);
+        if (w->report_fd >= 0) close(w->report_fd);
+        w->broken = !open_way(w, s->dscp, true);
+        if (w->broken) atomic_store(&w->works, false);
+    }
+}
+
+static void failed(way_t *w, int packets) {
+    if (errno != EAGAIN && errno != ENOBUFS) { // more than a full buffer
+        w->broken = true;
+        atomic_store(&w->works, false);
+    }
+    atomic_fetch_add(&w->errors, packets);
+    atomic_fetch_add(&tx.errors, packets);
+}
+
+// Sends the same packets on every path. With two, no path may hold up the
+// other: what does not fit into its buffer is left out there.
+static void transmit(stream_t *s, struct mmsghdr *m, int n) {
+    if (!tx.net.two) {
+        for (int sent = 0; sent < n;) {
+            int r = sendmmsg(s->way[0].fd, m + sent, (unsigned)(n - sent), 0);
+            if (r > 0) { sent += r; continue; }
+            if (errno == EINTR) continue;
+            atomic_fetch_add(&tx.errors, 1); // a cable pulled: the clock goes on
+            sent++;
+        }
+        return;
+    }
+    for (int k = 0; k < s->ways; k++) {
+        way_t *w = &s->way[k];
+        if (w->broken) continue;
+        for (int sent = 0; sent < n;) {
+            int r = sendmmsg(w->fd, m + sent, (unsigned)(n - sent), MSG_DONTWAIT);
+            if (r > 0) { sent += r; continue; }
+            if (errno == EINTR) continue;
+            failed(w, n - sent);
+            break;
+        }
+        if (!w->broken) atomic_store(&w->works, true);
+    }
 }
 
 static void rtp_head(uint8_t *h, int pt, uint32_t ssrc) {
@@ -128,7 +209,14 @@ static void rtp_head(uint8_t *h, int pt, uint32_t ssrc) {
 static void send_report(stream_t *s, int64_t tai, uint32_t rtp) {
     uint8_t b[512];
     size_t n = build_report(b, s->ssrc, tai, rtp, s->packets, s->octets, s->block, s->block_len, tx.cname);
-    if (send(s->report_fd, b, n, 0) < 0) atomic_fetch_add(&tx.errors, 1);
+    mend(s);
+    for (int k = 0; k < s->ways; k++) {
+        way_t *w = &s->way[k];
+        if (w->broken) continue;
+        if (send(w->report_fd, b, n, tx.net.two ? MSG_DONTWAIT : 0) >= 0) continue;
+        if (tx.net.two) failed(w, 1);
+        else atomic_fetch_add(&tx.errors, 1);
+    }
 }
 
 // How a picture is cut into packets. The size of a picture never changes, so
@@ -241,13 +329,7 @@ static void send_picture(stream_t *s, packet_t *p, int count, const uint8_t *dat
             }
             s->octets += (uint32_t)(q->head_len - 12 + q->len);
         }
-        for (int sent = 0; sent < n;) {
-            int r = sendmmsg(s->fd, m + sent, (unsigned)(n - sent), 0);
-            if (r > 0) { sent += r; continue; }
-            if (errno == EINTR) continue;
-            atomic_fetch_add(&tx.errors, 1); // a cable pulled: the clock goes on
-            sent++;
-        }
+        transmit(s, m, n);
         s->packets += (uint32_t)n;
         // When sending took longer than usual, this thread was interrupted and
         // the packets left late: that time must not empty the bucket, or the
@@ -744,7 +826,9 @@ static void *send_audio(void *arg) {
         put32(packet + 4, rtp);
         size_t n_out = size;
         if (tx.a.pep && !(n_out = pep_seal(tx.a.pep, true, packet, size, NULL, 0, 0, sealed))) { complain("the stream cannot be encrypted"); _exit(1); }
-        if (send(s->fd, tx.a.pep ? sealed : packet, n_out, 0) < 0) atomic_fetch_add(&tx.errors, 1);
+        struct iovec io = {tx.a.pep ? sealed : packet, n_out};
+        struct mmsghdr m = {.msg_hdr = {.msg_iov = &io, .msg_iovlen = 1}};
+        transmit(s, &m, 1);
         s->packets++;
         s->octets += (uint32_t)(size - 12);
         atomic_fetch_add(&tx.audio_packets, 1);
@@ -779,6 +863,21 @@ static void read_commands(void) {
 }
 
 static bool stalled;
+static stream_t vs, as;
+
+static void tell_paths(const char *kind, stream_t *s) {
+    if (s->ways < 2) return;
+    bool works[2];
+    for (int k = 0; k < 2; k++) { // a path that drops packets is no protection, even when some get through
+        way_t *w = &s->way[k];
+        long long errors = atomic_load(&w->errors);
+        works[k] = atomic_load(&w->works) && errors == w->told;
+        w->told = errors;
+    }
+    emit("{\"event\":\"sent_paths\",\"kind\":\"%s\",\"path_errors\":[%lld,%lld],\"works\":[%s,%s],\"protected\":%s}", kind,
+         atomic_load(&s->way[0].errors), atomic_load(&s->way[1].errors), works[0] ? "true" : "false", works[1] ? "true" : "false",
+         works[0] && works[1] ? "true" : "false");
+}
 
 static void watch(void) {
     static double told;
@@ -807,11 +906,13 @@ static void watch(void) {
          "\"video_packets\":%lld,\"audio_packets\":%lld,\"silent\":%lld,\"errors\":%lld}",
          atomic_load(&tx.frames), atomic_load(&tx.repeated), atomic_load(&tx.dropped), atomic_load(&tx.late),
          atomic_load(&tx.video_packets), atomic_load(&tx.audio_packets), atomic_load(&tx.silent), atomic_load(&tx.errors));
+    tell_paths("video", &vs);
+    tell_paths("audio", &as);
 }
 
 int run_send(const net_t *n, video_t *v, audio_t *a, char **ffmpeg, char **encoder) {
-    static stream_t vs, as;
     uint32_t r[3];
+    bool any = false; // a stream has a path that works
     tx.net = *n;
     if ((tx.has_video = v != NULL)) tx.v = *v;
     tx.coded = v && is_coded(v);
@@ -827,7 +928,9 @@ int run_send(const net_t *n, video_t *v, audio_t *a, char **ffmpeg, char **encod
     snprintf(tx.cname, sizeof tx.cname, "%08x%08x%08x", r[0], r[1], r[2]);
 
     if (v) {
-        if (!open_video() || !open_stream(&vs, &v->to, n->dscp_video)) return 1;
+        if (!open_video()) return 1;
+        any = open_stream(&vs, v->path, v->paths, n->dscp_video);
+        if (!any && !n->two) return 1;
         if (tx.coded && !open_coded(encoder)) return 1;
     }
     if (v && !tx.coded) {
@@ -840,10 +943,14 @@ int run_send(const net_t *n, video_t *v, audio_t *a, char **ffmpeg, char **encod
              (long long)(muldiv(bytes * 8, v->rn, (int64_t)v->rd * 1000) + 1), vid.count);
     }
     if (a) {
-        if (!(snd.ring = calloc(RING, (size_t)a->channels * 4)) || !open_stream(&as, &a->to, n->dscp_audio)) return 1;
+        if (!(snd.ring = calloc(RING, (size_t)a->channels * 4))) return 1;
+        bool ok = open_stream(&as, a->path, a->paths, n->dscp_audio);
+        if (!ok && !n->two) return 1;
+        any |= ok;
         as.block_len = audio_block(as.block, a);
         as.block_len += pep_block(as.block + as.block_len, a->pep);
     }
+    if (!any) { complain("neither of the two network ports can send"); return 1; }
     signal(SIGPIPE, SIG_IGN); // a write to an encoder that ended then just fails
     int fds[2];
     if (!start_ffmpeg(ffmpeg, false, fds)) return 1;

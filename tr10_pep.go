@@ -664,6 +664,15 @@ func takePrivacy(to, from obj) bool {
 	return differ
 }
 
+// takeAllPrivacy does it for every path: all have the same (TR-10-13 section 13).
+func takeAllPrivacy(to, from []obj) bool {
+	differ := false
+	for i := range to {
+		differ = takePrivacy(to[i], from[i]) || differ
+	}
+	return differ
+}
+
 // logKeys says at the start whether keys and helper fit together.
 func logKeys(cfg Config) {
 	if len(cfg.TR10.Keys) > 0 && tr10Ready && !tr10PEP {

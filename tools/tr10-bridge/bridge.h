@@ -18,6 +18,15 @@
 
 typedef struct pep pep_t;
 
+// Where a stream goes to or comes from. With two paths (SMPTE ST 2022-7) the
+// same packets take both, each over a network port of its own.
+typedef struct {
+    struct sockaddr_in to;
+    struct in_addr source; // of a received stream, 0 = any
+    struct in_addr ifaddr;
+    int pt; // of a received stream
+} path_t;
+
 typedef struct {
     char codec[8];   // jxs, raw, h264, h265
     char input[12];  // what FFmpeg delivers: yuv420p, yuv422p, yuv422p10le, gbrp; for a receiver of H.264 and H.265 unused
@@ -27,22 +36,22 @@ typedef struct {
     int kbit;        // H.264 and H.265: the most the encoder delivers
     char sampling[17], colorimetry[21], tcs[17], range[13];
     int depth, pt;
-    struct sockaddr_in to;
-    struct in_addr source; // of a received stream, 0 = any
+    path_t path[2];
+    int paths;
     pep_t *pep;      // NULL: not encrypted
 } video_t;
 
 typedef struct {
     int bits, channels, ptime_us, pt;
     char order[64]; // SMPTE2110.(ST)
-    struct sockaddr_in to;
-    struct in_addr source;
+    path_t path[2];
+    int paths;
     pep_t *pep;
 } audio_t;
 
 typedef struct {
-    struct in_addr ifaddr;
     int ttl, dscp_video, dscp_audio;
+    bool two; // there is a second port: what cannot be sent now is tried again, also for a stream with one path
 } net_t;
 
 // ---- the internal clock (nanoseconds, TAI) ----
@@ -56,8 +65,9 @@ int64_t mono(void);
 int64_t muldiv(int64_t a, int64_t b, int64_t c); // floor(a*b/c) without overflow
 
 // ---- sockets ----
-int open_sender(const net_t *n, const struct sockaddr_in *to, int port_offset, int dscp);
-int open_receiver(const net_t *n, const struct sockaddr_in *group, struct in_addr source, int port_offset);
+// quiet: without a message, because the other path may work.
+int open_sender(const net_t *n, const path_t *p, int port_offset, int dscp, bool quiet);
+int open_receiver(const path_t *p, int port_offset, bool quiet);
 
 // ---- RTP and RTCP ----
 void put16(uint8_t *p, uint32_t v);
@@ -74,6 +84,30 @@ size_t build_report(uint8_t *b, uint32_t ssrc, int64_t tai, uint32_t rtp, uint32
 // Reads the sender report at the start of a compound packet.
 bool parse_report(const uint8_t *b, size_t n, uint32_t *ssrc, int64_t *tai, uint32_t *rtp);
 const char *protection(const uint8_t *report, size_t n, bool privacy);
+
+// ---- two paths (merge.c) ----
+#define MERGE_WAIT (12 * SEC / 1000) // class A allows 10 ms between the paths; linkOffset in nmos.go counts it in
+typedef struct merge merge_t;
+typedef struct {
+    void *ctx;
+    void (*give)(void *ctx, uint8_t *packet, int len); // in order, each once
+    void (*lost)(void *ctx, int count);                // missing on both paths
+    void (*restart)(void *ctx, uint32_t ssrc);         // what follows has nothing to do with what was before
+} merge_out_t;
+// Read by another thread, which may set those from pairs on back to 0.
+typedef struct {
+    atomic_llong received[2], lost[2], heard[2]; // per path; heard: the moment
+    atomic_llong pairs, apart; // packets that came over both, and the time between the two, added up
+    atomic_llong late;         // of the pairs: the second copy came too late to help
+    atomic_llong foreign;      // of another sender
+} merge_stats_t;
+merge_t *merge_open(int slots, const int pt[2], merge_out_t out); // slots: a power of 2, at most 16384
+void merge_close(merge_t *m);
+void merge_in(merge_t *m, int path, const uint8_t *b, int len, int64_t now);
+void merge_tick(merge_t *m, int64_t now); // gives up gaps that are too old, call it when both paths were read
+bool merge_waits(const merge_t *m);
+bool merge_stream(const merge_t *m, uint32_t *ssrc); // the sender it follows
+merge_stats_t *merge_stats(merge_t *m);
 
 // ---- encryption (pep.c) ----
 #define PEP_HEADER 20 // the most it adds to a packet
@@ -157,6 +191,6 @@ void complain(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
 int run_send(const net_t *n, video_t *v, audio_t *a, char **ffmpeg, char **encoder);
 // params: parameter sets from the description, with start codes.
-int run_receive(const net_t *n, video_t *v, audio_t *a, const uint8_t *params, size_t params_len, int argc, char **ffmpeg);
-int run_probe(const net_t *n, video_t *v, audio_t *a);
+int run_receive(video_t *v, audio_t *a, const uint8_t *params, size_t params_len, int argc, char **ffmpeg);
+int run_probe(video_t *v, audio_t *a);
 #endif

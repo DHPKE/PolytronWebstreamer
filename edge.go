@@ -1273,7 +1273,7 @@ func (m *Manager) relaySpec(key, src string, c Channel, r *running, secret strin
 				r.mu.Lock()
 				r.live = true
 				r.mu.Unlock()
-			})
+			}, nil)
 		},
 		onExit: func(detail string) {
 			if strings.Contains(detail, "not compatible with flv") {

@@ -8,6 +8,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"iter"
 	"net"
 	"regexp"
 	"slices"
@@ -55,6 +56,37 @@ type StreamInfo struct {
 
 	Payload                   int
 	SessionID, SessionVersion uint64
+
+	// The same packets once more over another network (SMPTE ST 2022-7), so
+	// that nothing is missing when one of them fails. No group: there is none.
+	Path2 StreamPath
+}
+
+// StreamPath is the way a stream takes through the second network.
+type StreamPath struct {
+	Group, Source      string
+	Port, TTL, Payload int
+}
+
+// onPath gives the description of the stream on one path (0 or 1).
+func (s StreamInfo) onPath(i int) StreamInfo {
+	if p := s.Path2; i == 1 {
+		s.Group, s.Source, s.Port, s.TTL, s.Payload = p.Group, p.Source, p.Port, p.TTL, p.Payload
+	}
+	s.Path2 = StreamPath{}
+	return s
+}
+
+// without leaves out the paths that are switched off. Without path 1 the
+// stream has no Group, only Path2.
+func (s StreamInfo) without(off [2]bool) StreamInfo {
+	if off[1] {
+		s.Path2 = StreamPath{}
+	}
+	if off[0] {
+		s.Group = ""
+	}
+	return s
 }
 
 const (
@@ -68,6 +100,24 @@ const (
 func buildSDP(s StreamInfo) string {
 	var b strings.Builder
 	line := func(format string, a ...any) { fmt.Fprintf(&b, format+"\r\n", a...) }
+	line("v=0")
+	line("o=- %d %d IN IP4 %s", s.SessionID, s.SessionVersion, s.Origin)
+	line("s=%s", sdpText(s.Name))
+	line("t=0 0")
+	if s.Path2.Group == "" {
+		mediaSDP(&b, s)
+		return b.String()
+	}
+	line("a=group:DUP primary secondary") // ST 2110-10 section 8.5, RFC 7104
+	mediaSDP(&b, s.onPath(0))
+	line("a=mid:primary")
+	mediaSDP(&b, s.onPath(1))
+	line("a=mid:secondary")
+	return b.String()
+}
+
+func mediaSDP(b *strings.Builder, s StreamInfo) {
+	line := func(format string, a ...any) { fmt.Fprintf(b, format+"\r\n", a...) }
 	pt := s.Payload
 	if pt == 0 {
 		pt = videoPayload
@@ -75,10 +125,6 @@ func buildSDP(s StreamInfo) string {
 			pt = audioPayload
 		}
 	}
-	line("v=0")
-	line("o=- %d %d IN IP4 %s", s.SessionID, s.SessionVersion, s.Origin)
-	line("s=%s", sdpText(s.Name))
-	line("t=0 0")
 	line("m=%s %d RTP/AVP %d", s.Kind, s.Port, pt)
 	line("c=IN IP4 %s/%d", s.Group, s.TTL)
 	if s.Kind == "video" && s.Codec != "raw" {
@@ -157,7 +203,6 @@ func buildSDP(s StreamInfo) string {
 	if s.Encrypted {
 		b.WriteString(s.Privacy.sdp())
 	}
-	return b.String()
 }
 
 // pixelClock is width x height x frame rate, for a stream that no cable feeds.
@@ -222,8 +267,8 @@ var (
 	tokenPattern    = regexp.MustCompile(`^[A-Za-z0-9:.,_+/=\-]*$`)
 )
 
-// parseSDP reads the streams of a description that may come from anywhere. Of
-// streams that are sent twice for safety (a=group:DUP) only the first is taken.
+// parseSDP reads the streams of a description that may come from anywhere. A
+// stream that is sent twice for safety (a=group:DUP) is one with two paths.
 // Every value it returns has been checked and can go on a command line.
 func parseSDP(text string) ([]StreamInfo, error) {
 	if len(text) > maxSDP {
@@ -261,16 +306,13 @@ func parseSDP(text string) ([]StreamInfo, error) {
 		}
 		return ""
 	}
-	second := map[string]bool{} // names of the second legs
-	for _, l := range session.lines {
-		if v, ok := strings.CutPrefix(l, "a=group:DUP "); ok {
-			for i, mid := range strings.Fields(v) {
-				if i > 0 {
-					second[mid] = true
-				}
+	copies := duplicates(session.lines, func(yield func(string) bool) {
+		for _, m := range media {
+			if !yield(find(m.lines, "a=mid:")) {
+				return
 			}
 		}
-	}
+	})
 	name := sdpText(find(session.lines, "s="))
 	if len(name) > 200 {
 		name = strings.ToValidUTF8(name[:200], "")
@@ -286,10 +328,8 @@ func parseSDP(text string) ([]StreamInfo, error) {
 	}
 	var list []StreamInfo
 	var firstErr error
-	for _, m := range media {
-		if mid := find(m.lines, "a=mid:"); mid != "" && second[mid] {
-			continue
-		}
+	at := map[int]int{} // the stream a media section became, for its copy
+	for i, m := range media {
 		get := func(prefix string) string {
 			if v := find(m.lines, prefix); v != "" {
 				return v
@@ -311,12 +351,66 @@ func parseSDP(text string) ([]StreamInfo, error) {
 			s.HDCP = s.HDCP || name == "a=hkep"
 		}
 		s.Encrypted, s.Privacy = parsePrivacy(m.lines, session.lines)
+		if first, ok := copies[i]; ok {
+			if k, ok := at[first]; ok {
+				list[k].join(s)
+				continue // also when it does not fit: then only the first is received
+			}
+		}
+		at[i] = len(list)
 		list = append(list, s)
 	}
 	if len(list) == 0 {
 		return nil, firstErr
 	}
 	return list, nil
+}
+
+// duplicates finds the sections that carry a copy of an earlier one. The first
+// in the text is path 1 (IS-05). Without a name for every section no group
+// counts (RFC 5888 section 6). Of more than two copies the first two are used.
+func duplicates(session []string, names iter.Seq[string]) map[int]int {
+	place, count := map[string]int{}, 0
+	for mid := range names {
+		if mid == "" {
+			return nil
+		}
+		place[mid] = count
+		count++
+	}
+	copies := map[int]int{}
+	for _, l := range session {
+		v, ok := strings.CutPrefix(l, "a=group:DUP ")
+		if !ok {
+			continue
+		}
+		var group []int
+		for _, mid := range strings.Fields(v) {
+			if i, ok := place[mid]; ok && !slices.Contains(group, i) {
+				group = append(group, i)
+			}
+		}
+		slices.Sort(group)
+		for _, i := range group[min(1, len(group)):] {
+			copies[i] = group[0]
+		}
+	}
+	return copies
+}
+
+// join adds a copy as the second path when it can be one: the same stream,
+// from another place or to another one.
+func (s *StreamInfo) join(c StreamInfo) {
+	s.HDCP = s.HDCP || c.HDCP
+	same := c
+	same.Group, same.Source, same.Port, same.TTL, same.Payload = s.Group, s.Source, s.Port, s.TTL, s.Payload
+	// Each network port may name itself as the clock.
+	same.RefClk, same.MediaClk, same.HDCP = s.RefClk, s.MediaClk, s.HDCP
+	same.Origin, same.BitrateKbit = s.Origin, s.BitrateKbit
+	if s.Path2.Group != "" || same != *s || c.Group == s.Group && (c.Source == s.Source || c.Source == "" || s.Source == "") {
+		return
+	}
+	s.Path2 = StreamPath{c.Group, c.Source, c.Port, c.TTL, c.Payload}
 }
 
 func parseMedia(m string, get func(string) string) (StreamInfo, error) {

@@ -38,7 +38,7 @@ func TestTR10Channels(t *testing.T) {
 		{ID: "a", Name: "A", URL: "udp://239.255.40.1:5004", TR10: TR10Output{Video: "jxs", Audio: true}},
 		{ID: "b", Name: "B", URL: "udp://239.1.1.1:1234", TR10: TR10Output{Video: "raw", Format: "1280x720@30"}},
 	}
-	if err := checkChannels(list); err != nil {
+	if err := checkChannels(list, false); err != nil {
 		t.Fatal(err)
 	}
 	if list[0].TR10.VideoGroup != "239.255.40.2:5004" || list[0].TR10.AudioGroup != "239.255.50.1:5004" || list[1].TR10.VideoGroup != "239.255.40.3:5004" {
@@ -52,7 +52,7 @@ func TestTR10Channels(t *testing.T) {
 	// Another channel may receive it, the channel itself may not.
 	in := TR10Input{Video: TR10Receive{SDP: buildSDP(*v)}, Audio: TR10Receive{SDP: buildSDP(*a)}}
 	c := Channel{ID: "c", Name: "C", URL: tr10Scheme, TR10In: in}
-	if err := checkChannels(append(slices.Clone(list), c)); err != nil {
+	if err := checkChannels(append(slices.Clone(list), c), false); err != nil {
 		t.Error(err)
 	}
 	c.TR10 = list[0].TR10
@@ -72,7 +72,7 @@ func TestTR10Channels(t *testing.T) {
 		t.Error(args)
 	}
 	for _, bad := range []TR10Output{{Video: "h263"}, {Video: "h264", Mbit: 500}, {BPP: 20}, {Format: "big"}, {VideoGroup: "10.0.0.1:5004"}} {
-		if checkChannels([]Channel{{Name: "X", TR10: bad}}) == nil {
+		if checkChannels([]Channel{{Name: "X", TR10: bad}}, false) == nil {
 			t.Errorf("%+v was accepted", bad)
 		}
 	}
