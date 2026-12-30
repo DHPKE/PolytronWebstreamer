@@ -267,6 +267,143 @@ static void test_merge(void) {
     }
 }
 
+// ---- error correction ----
+
+enum { PACKETS = 700, PICTURE = 70 }; // two whole matrices and a part of one
+static struct { uint8_t b[1500]; int len; bool back; } sent[PACKETS];
+static int came_back;
+
+static void repaired(void *ctx, const uint8_t *b, int len) {
+    (void)ctx;
+    int i = (uint16_t)(get16(b + 2) - 65400);
+    CHECK(i < PACKETS && len == sent[i].len && memcmp(b, sent[i].b, (size_t)len) == 0);
+    if (i < PACKETS) sent[i].back = true;
+    came_back++;
+}
+
+static void count_only(void *ctx, const uint8_t *b, int len) { (void)ctx; (void)b; came_back += len >= 12 && len <= 1600; }
+
+static bool lose_none(int i) { (void)i; return false; }
+static bool lose_one(int i) { return i % 32 == 9; }
+static bool lose_pair(int i) { return i % PICTURE % 32 == 5 || i % PICTURE % 32 == 6; } // in a row
+static bool lose_three(int i) { return i >= 110 && i < 113; } // in one matrix
+static bool lose_end(int i) { return i % PICTURE == PICTURE - 1; } // the packet with the marker
+static bool lose_start(int i) { return i && i % PICTURE == 0; }
+
+static void correction(const char *name, bool each, bool (*lose)(int), int lost, int back) {
+    fec_tx_t *t = fec_tx_open(each);
+    fec_rx_t *r = fec_rx_open(2048, 96);
+    int expected = -1;
+    came_back = 0;
+    for (int i = 0; i < PACKETS; i++) {
+        uint8_t *b = sent[i].b;
+        int at = i % PICTURE;
+        sent[i].len = at == PICTURE - 1 ? 13 + rand() % 1000 : at % 7 ? 1444 : 12 + rand() % 1400;
+        sent[i].back = false;
+        for (int k = 12; k < sent[i].len; k++) b[k] = (uint8_t)rand();
+        b[0] = at % 5 ? 0x80 : 0x90; // some have a header extension
+        b[1] = (uint8_t)(96 | (at == PICTURE - 1 ? 0x80 : 0));
+        put16(b + 2, (uint32_t)(65400 + i) & 0xffff); // it runs over in the middle
+        put32(b + 4, (uint32_t)(i / PICTURE * 1800));
+        put32(b + 8, 77);
+        struct iovec io[2] = {{b, 12}, {b + 12, (size_t)sent[i].len - 12}};
+        int room = fec_tx_room(t), next = fec_tx_after(t);
+        CHECK(room > 0 && (each || (room <= 36 - at % 32 && (next < 0 || at + room <= next))));
+        fec_tx_add(t, io, 2);
+        if (lose(i)) lost--;
+        else fec_rx_packet(r, b, sent[i].len);
+        bool last = at == PICTURE - 1;
+        if (last) fec_tx_end(t);
+        for (int after; (after = fec_tx_after(t)) >= 0 && (last || after <= at + 1);) {
+            if (!each && !last) CHECK(after == at + 1 && (after % 32 == 4 || after % 32 == 20)); // on the dot
+            struct iovec p = fec_tx_take(t);
+            const uint8_t *q = p.iov_base;
+            int offset = (int)(get16(q + 24) >> 6), n = (int)(get16(q + 26) >> 6);
+            CHECK(p.iov_len <= 1444 + 16 && q[0] == 0x80 && !get16(q + 22) && offset == (each ? 1 : 2) && n == (each ? 1 : after >= 100 ? 3 : 16));
+            if (expected >= 0) CHECK((int)get16(q + 2) == expected);
+            expected = (int)(get16(q + 2) + 1) & 0xffff;
+            CHECK(get32(q + 4) == (uint32_t)(i / PICTURE * 1800) && get32(q + 8) == 77);
+            fec_rx_parity(r, q, (int)p.iov_len, i);
+        }
+        fec_rx_repair(r, i, repaired, NULL);
+    }
+    if (lost || came_back != back) {
+        printf("FAILED correction, %s: %d came back, not %d (%d)\n", name, came_back, back, lost);
+        failed = 1;
+    }
+    for (int i = 0; i < PACKETS && lost + came_back == back && back && lose != lose_three; i++) CHECK(sent[i].back == lose(i));
+    free(t);
+    fec_rx_close(r);
+}
+
+static void test_fec(void) {
+    uint8_t held[48];
+    for (int each = 0; each < 2; each++) {
+        correction("nothing lost", each, lose_none, 0, 0);
+        correction("one in 32", each, lose_one, 22, 22);
+        correction("two in a row", each, lose_pair, 50, 50);
+        correction("three in a row", each, lose_three, 3, each ? 3 : 1); // of the matrix only the one in the middle
+        correction("the end of a picture", each, lose_end, 10, 10);
+        correction("its start", each, lose_start, 9, 9);
+    }
+    { // a matrix with one packet: the second column has none, and both are sent
+        fec_tx_t *t = fec_tx_open(false);
+        uint8_t b[20] = {0x80, 96, 1, 0};
+        struct iovec io = {b, sizeof b}, p;
+        put32(b + 4, 1234);
+        put32(b + 8, 77);
+        fec_tx_add(t, &io, 1);
+        fec_tx_end(t);
+        p = fec_tx_take(t);
+        CHECK(p.iov_len == 28 + 8 && get16((uint8_t *)p.iov_base + 14) == 256 && get16((uint8_t *)p.iov_base + 26) == 1 << 6);
+        p = fec_tx_take(t);
+        CHECK(p.iov_len == 28 && get16((uint8_t *)p.iov_base + 14) == 257 && !get16((uint8_t *)p.iov_base + 26) && get32((uint8_t *)p.iov_base + 4) == 1234 && get32((uint8_t *)p.iov_base + 8) == 77);
+        CHECK(fec_tx_after(t) == -1);
+        free(t);
+    }
+    { // neither another sender nor what was before the start counts
+        fec_tx_t *t = fec_tx_open(true);
+        fec_rx_t *r = fec_rx_open(512, 96);
+        came_back = 0;
+        for (int i = 0; i < 40; i++) {
+            uint8_t b[20] = {0x80, 96};
+            struct iovec io = {b, sizeof b}, p;
+            put16(b + 2, (uint32_t)i);
+            put32(b + 8, i % 4 == 3 ? 78 : 77);
+            fec_tx_add(t, &io, 1);
+            p = fec_tx_take(t);
+            if (i % 4 != 3 && i >= 10 && i != 21) fec_rx_packet(r, b, sizeof b);
+            if (i == 10) fec_rx_parity(r, held, 48, 0); // of packet 9, too late
+            if (i == 9) memcpy(held, p.iov_base, p.iov_len);
+            fec_rx_parity(r, p.iov_base, (int)p.iov_len, 0);
+            fec_rx_repair(r, 0, count_only, NULL);
+        }
+        CHECK(came_back == 1);
+        free(t);
+        fec_rx_close(r);
+    }
+    { // whatever comes, nothing may break
+        fec_rx_t *r = fec_rx_open(512, 96);
+        for (int i = 0; i < 1000000; i++) {
+            uint8_t b[1600] = {0x80, 96};
+            int len = i % 8 && rand() % 4 ? rand() % 100 : rand() % 1601;
+            put16(b + 2, (uint32_t)(i + rand() % 40));
+            b[8] = rand() % 100000 == 0;
+            if (i % 8) fec_rx_packet(r, b, len);
+            else {
+                put16(b + 14, (uint32_t)(i - rand() % 40));
+                put16(b + 20, (uint32_t)(rand() % 4 ? rand() % 1600 : rand()));
+                put16(b + 24, (uint32_t)(rand() % 4 ? 1 + rand() % 3 : rand()) << 6);
+                put16(b + 26, (uint32_t)(rand() % 4 ? 1 + rand() % 20 : rand()) << 6);
+                fec_rx_parity(r, b, len, i * 100000LL);
+                fec_rx_repair(r, i * 100000LL, count_only, NULL);
+            }
+        }
+        CHECK(came_back > 1000);
+        fec_rx_close(r);
+    }
+}
+
 int main(void) {
     uint8_t b[512], m[128];
     // TR-10-3 section 12
@@ -329,6 +466,7 @@ int main(void) {
 
     if (pep_available()) test_pep();
     test_merge();
+    test_fec();
 
     { // the colour formats FFmpeg delivers
         video_t c = {.input = "yuv422p", .w = 4, .h = 2};

@@ -351,12 +351,20 @@ func (e *endpoint) show(c connection, a activation) obj {
 
 const multicastRegex = `^2(2[4-9]|3[0-9])\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$`
 
+// lastPort is the highest a stream can go to: the ports behind it are for the reports and the error correction.
+func (n *NMOS) lastPort(id string) int {
+	if n.senders[id].Info.FEC {
+		return 65533
+	}
+	return 65534
+}
+
 // limits are the IS-05 constraints: what the parameters can be set to.
 func (n *NMOS) limits(id string, e *endpoint) (list []obj) {
 	for _, ip := range n.cfg.ips() {
 		if e.kind == "sender" {
 			l := obj{"source_ip": obj{"enum": []string{ip}}, "destination_ip": obj{"pattern": multicastRegex},
-				"source_port": obj{"enum": []int{tr10SourcePort}}, "destination_port": obj{"minimum": 1024, "maximum": 65534}, "rtp_enabled": obj{}}
+				"source_port": obj{"enum": []int{tr10SourcePort}}, "destination_port": obj{"minimum": 1024, "maximum": n.lastPort(id)}, "rtp_enabled": obj{}}
 			if i := n.senders[id].Info; i.Encrypted {
 				maps.Copy(l, pepLimits(i.Privacy, nil))
 			}
@@ -411,7 +419,7 @@ func (n *NMOS) checkParam(id string, e *endpoint, path int, name string, v any) 
 	case "sender source_port":
 		ok = auto || num == tr10SourcePort
 	case "sender destination_port", "receiver destination_port":
-		ok = auto || whole && num >= 1024 && num <= 65534
+		ok = auto || whole && num >= 1024 && int(num) <= n.lastPort(id)
 	case "sender rtp_enabled", "receiver rtp_enabled":
 		_, ok = v.(bool)
 	case "receiver source_ip":

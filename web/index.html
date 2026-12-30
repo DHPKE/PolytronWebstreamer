@@ -324,6 +324,8 @@
         <label>Port <input name="traPort2" inputmode="numeric" placeholder="5004" autocomplete="off"></label>
       </div>
       <label id="tr10-key">Encryption <select name="trKey"></select></label>
+      <label class="switch"><input type="checkbox" name="trFEC"> Error correction</label>
+      <p class="hint">Receivers that know VSF TR-10-6 repair single lost packets, others leave it out. It uses the port two above each stream. Uncompressed video and large JPEG XS pictures need 6 % more bandwidth, everything else twice as much.</p>
       <p class="hint" id="tr10-need"></p>
     </div>
     <h3>Send to another server</h3>

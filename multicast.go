@@ -138,7 +138,13 @@ func checkMulticast(channels []Channel, second bool) error {
 		if err != nil {
 			return fmt.Errorf("%s: %v", c.Name, err)
 		}
-		for _, p := range []int{port, port + 1} {
+		ports := []int{port, port + 1}
+		if o.FEC && slices.Contains([]string{o.VideoGroup, o.AudioGroup, o.VideoGroup2, o.AudioGroup2}, g) {
+			if ports = append(ports, port+2); port > 65533 {
+				return fmt.Errorf("%s: with error correction the port can be at most 65533", c.Name)
+			}
+		}
+		for _, p := range ports {
 			key := net.JoinHostPort(ip.String(), strconv.Itoa(p))
 			if in, ok := inputs[key]; ok {
 				return fmt.Errorf("%s sends to %s, which %s receives from: the server would receive its own output. Choose another port or address", c.Name, key, in)
@@ -146,10 +152,10 @@ func checkMulticast(channels []Channel, second bool) error {
 			if other, ok := used[key]; ok && other == c.Name {
 				return fmt.Errorf("%s sends to %s twice. Give each output, and each path of a redundant stream, its own address or port", c.Name, key)
 			} else if ok {
-				return fmt.Errorf("%s is used by both %s and %s. Give each its own port (they need two apart) or address", key, other, c.Name)
+				return fmt.Errorf("%s is used by both %s and %s. Give each its own port (two apart, four with error correction) or address", key, other, c.Name)
 			}
 		}
-		for _, p := range []int{port, port + 1} {
+		for _, p := range ports {
 			used[net.JoinHostPort(ip.String(), strconv.Itoa(p))] = c.Name
 		}
 		usedIPs[ip.String()] = true

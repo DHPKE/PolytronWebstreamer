@@ -144,8 +144,9 @@ int open_sender(const net_t *n, const path_t *p, int port_offset, int dscp, bool
     if (fd < 0) return -1;
     int tos = dscp << 2, buf = 4 << 20;
     unsigned char ttl = (unsigned char)n->ttl;
-    // All streams leave from the same port, which NMOS names to controllers.
-    struct sockaddr_in from = {.sin_family = AF_INET, .sin_addr = p->ifaddr, .sin_port = htons((uint16_t)(SOURCE_PORT + port_offset))}, dst = p->to;
+    // All streams leave from the same port, which NMOS names to controllers;
+    // the error correction uses that of its stream (ST 2022-5 section 7.2).
+    struct sockaddr_in from = {.sin_family = AF_INET, .sin_addr = p->ifaddr, .sin_port = htons((uint16_t)(SOURCE_PORT + port_offset % 2))}, dst = p->to;
     int on = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
     dst.sin_port = htons((uint16_t)(ntohs(p->to.sin_port) + port_offset));

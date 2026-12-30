@@ -488,6 +488,7 @@ function tr10Form(form, f, c) {
   f.trBPP.value = o.bpp === 4 ? 0 : o.bpp;
   f.trMbit.value = o.mbit || "";
   f.trAudio.checked = o.audio;
+  f.trFEC.checked = !!o.fec;
   [f.trvHost.value, f.trvPort.value] = splitGroup(o.videoGroup);
   [f.traHost.value, f.traPort.value] = splitGroup(o.audioGroup);
   const second = !!settings.tr10.secondIP;
@@ -503,11 +504,12 @@ function tr10Form(form, f, c) {
     const m = /^(\d+)x(\d+)@(\d+)(?:\/(\d+))?$/.exec(f.trFormat.value);
     const pixels = m ? m[1] * m[2] * m[3] / (m[4] ?? 1) : input ? (input.height <= 720 ? 1280 * 720 : input.height > 1440 ? 3840 * 2160 : 1920 * 1080) * input.fps : 0;
     const bits = {jxs: Number(f.trBPP.value) || 4, h264: 0.1, h265: 0.065}[kind] ?? 20;
-    const mbit = Math.ceil((coded && decimal(f.trMbit.value) || pixels * bits / 1e6) * 1.03);
+    let mbit = Math.ceil((coded && decimal(f.trMbit.value) || pixels * bits / 1e6) * 1.03);
+    if (f.trFEC.checked) mbit = Math.ceil(mbit * (coded || mbit < 374 ? 2 : 17 / 16)); // see tr10PortKbit
     $("#tr10-need").textContent = !f.trVideo.value ? "Send the channel to TR-10 receivers. Controllers find it over NMOS; for others the SDP is under Addresses."
       : mbit ? `This picture needs about ${mbit} Mbit/s on ${second ? "each of the two networks" : "the network"}.` : "The bit rate is known once the channel has a signal.";
   };
-  f.trVideo.onchange = f.trFormat.onchange = f.trBPP.onchange = f.trMbit.oninput = need;
+  f.trVideo.onchange = f.trFormat.onchange = f.trBPP.onchange = f.trFEC.onchange = f.trMbit.oninput = need;
   need();
   // Input
   const keys = settings.tr10.keys ?? [];
@@ -552,7 +554,7 @@ $("#tr10-key-new").onclick = () => {
 function tr10Values(f, c) {
   const v = {};
   if (state.settings.tr10.enabled) v.tr10 = {video: f.trVideo.value, format: f.trFormat.value, bpp: Number(f.trBPP.value), mbit: decimal(f.trMbit.value) || 0, audio: f.trAudio.checked,
-    keyID: f.trKey.value, videoGroup: group(f.trvHost, f.trvPort), audioGroup: group(f.traHost, f.traPort), videoGroup2: group(f.trvHost2, f.trvPort2), audioGroup2: group(f.traHost2, f.traPort2),
+    keyID: f.trKey.value, fec: f.trFEC.checked, videoGroup: group(f.trvHost, f.trvPort), audioGroup: group(f.traHost, f.traPort), videoGroup2: group(f.trvHost2, f.trvPort2), audioGroup2: group(f.traHost2, f.traPort2),
     // What a controller switched off stays off, unless it is chosen anew here.
     videoOff: !!c.tr10.videoOff && f.trVideo.value === c.tr10.video, audioOff: !!c.tr10.audioOff && f.trAudio.checked && c.tr10.audio};
   // A new description starts afresh; an unchanged one keeps what a controller set.

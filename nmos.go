@@ -362,8 +362,8 @@ func (n *NMOS) linkOffset(r NMOSReceiver) int {
 		return 0
 	}
 	wait := 0
-	if n.cfg.IP2 != "" {
-		wait = 12_000 // for the copy on the other path (MERGE_WAIT in bridge.h)
+	if n.cfg.IP2 != "" || r.Info.FEC {
+		wait = 12_000 // for the copy on the other path or the error correction (MERGE_WAIT in bridge.h)
 	}
 	if r.Kind == "audio" {
 		return 10_000 + wait
@@ -581,8 +581,8 @@ func codestreamKbit(i StreamInfo) int {
 		return (max(i.BitrateKbit-100, 0)*100 + 103) / 104 // see tr10WireKbit
 	}
 	perSecond := float64(i.RateN) / float64(max(i.RateD, 1))
-	packet := 1432.0 + 44
-	return int(float64(i.BitrateKbit)*1432/packet - 60*8*perSecond/1000)
+	room, size := jxsPacket(i.Encrypted, i.FEC)
+	return int(float64(i.BitrateKbit)*float64(room)/float64(size) - 60*8*perSecond/1000)
 }
 
 func sampleDepth(i StreamInfo) int {

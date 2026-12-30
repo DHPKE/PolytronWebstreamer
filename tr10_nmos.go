@@ -256,7 +256,7 @@ func (b tr10Backend) Formats(id string) []StreamInfo {
 			for _, r := range tr10Rates {
 				f := tr10Format{size[0], size[1], r[0], r[1]}
 				o := c.TR10
-				if o.Video = kind; seen[kind+f.String()] || speed > 0 && tr10Kbit(o, f)/1000 > speed*95/100 {
+				if o.Video = kind; seen[kind+f.String()] || speed > 0 && tr10PortKbit(o, f)/1000 > speed*95/100 {
 					continue
 				}
 				x := c

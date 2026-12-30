@@ -8,7 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-// Payload of a packet: with RTP and UDP headers at most 1,460 bytes (ST 2110-10).
+// Payload of a packet: with RTP and UDP headers at most 1,460 bytes (ST 2110-10). See also run_send.
 size_t coded_room = 1440;
 
 bool is_coded(const video_t *v) { return v->codec[0] == 'h'; }

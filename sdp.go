@@ -51,6 +51,7 @@ type StreamInfo struct {
 	RefClk, MediaClk string // what follows "ts-refclk:" and "mediaclk:"
 	TR10             bool   // the sender follows TR-10: it sends reports with an info block
 	HDCP             bool   // the stream is protected (a=hkep)
+	FEC              bool   // error correction two ports higher (TR-10-6 profile A)
 	Encrypted        bool   // a=privacy, see tr10_pep.go
 	Privacy          Privacy
 
@@ -140,6 +141,7 @@ func mediaSDP(b *strings.Builder, s StreamInfo) {
 	if s.Kind == "audio" {
 		line("a=rtpmap:%d %s/%d/%d", pt, s.Codec, s.Rate, s.Channels)
 		add("channel-order", "SMPTE2110.("+channelOrder(s.Channels)+")")
+		add("FECPROFILE", fecProfile(s))
 		if s.TR10 {
 			f = append(f, "IPMX")
 			add("measuredsamplerate", strconv.Itoa(s.Rate))
@@ -192,6 +194,7 @@ func mediaSDP(b *strings.Builder, s StreamInfo) {
 			f = append(f, "PM=2110GPM")
 		}
 		f = append(f, "SSN="+ssn, "TP=2110TPW")
+		add("FECPROFILE", fecProfile(s))
 		if s.TR10 {
 			f = append(f, "IPMX", fmt.Sprintf("measuredpixclk=%d", pixelClock(s)),
 				fmt.Sprintf("vtotal=%d", s.Height), fmt.Sprintf("htotal=%d", s.Width))
@@ -203,6 +206,13 @@ func mediaSDP(b *strings.Builder, s StreamInfo) {
 	if s.Encrypted {
 		b.WriteString(s.Privacy.sdp())
 	}
+}
+
+func fecProfile(s StreamInfo) string {
+	if s.FEC {
+		return "profile-a"
+	}
+	return ""
 }
 
 // pixelClock is width x height x frame rate, for a stream that no cable feeds.
@@ -406,11 +416,11 @@ func (s *StreamInfo) join(c StreamInfo) {
 	same.Group, same.Source, same.Port, same.TTL, same.Payload = s.Group, s.Source, s.Port, s.TTL, s.Payload
 	// Each network port may name itself as the clock.
 	same.RefClk, same.MediaClk, same.HDCP = s.RefClk, s.MediaClk, s.HDCP
-	same.Origin, same.BitrateKbit = s.Origin, s.BitrateKbit
+	same.Origin, same.BitrateKbit, same.FEC = s.Origin, s.BitrateKbit, s.FEC
 	if s.Path2.Group != "" || same != *s || c.Group == s.Group && (c.Source == s.Source || c.Source == "" || s.Source == "") {
 		return
 	}
-	s.Path2 = StreamPath{c.Group, c.Source, c.Port, c.TTL, c.Payload}
+	s.Path2, s.FEC = StreamPath{c.Group, c.Source, c.Port, c.TTL, c.Payload}, s.FEC || c.FEC
 }
 
 func parseMedia(m string, get func(string) string) (StreamInfo, error) {
@@ -475,6 +485,7 @@ func parseMedia(m string, get func(string) string) (StreamInfo, error) {
 		}
 	}
 	_, s.TR10 = par["ipmx"]
+	s.FEC = strings.EqualFold(par["fecprofile"], "profile-a") && s.Port <= 65533 // another profile: received without it
 	if s.RefClk = get("a=ts-refclk:"); !refClkPattern.MatchString(s.RefClk) {
 		s.RefClk = "" // ordinary RTP senders have none
 	}

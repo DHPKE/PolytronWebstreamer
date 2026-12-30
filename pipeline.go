@@ -544,14 +544,21 @@ func (m *Manager) ingestSpec(key string, cfg Config, c Channel, r *running) proc
 			return ffmpegCommand(ctx, src, p.audioIndex >= 0, args)
 		},
 		onStdout: func(rd io.Reader) string {
+			repaired := int64(0)
 			return watchProgress(rd, stallTime, func() {
 				r.mu.Lock()
 				r.live = true
 				r.mu.Unlock()
 			}, func(line string) {
 				var e tr10Event
-				if json.Unmarshal([]byte(line), &e) == nil && e.Event == "received_paths" {
+				if json.Unmarshal([]byte(line), &e) != nil {
+					return
+				}
+				if e.Event == "received_paths" {
 					r.received.note(c.ID+" TR-10 input", e, [2]bool{true, true})
+				} else if e.Repaired > repaired { // the picture does not show it, so say that the network loses packets
+					calmLog.print(c.ID+" TR-10 input", fmt.Sprintf("the network loses packets, the error correction repaired %d so far", e.Repaired))
+					repaired = e.Repaired
 				}
 			})
 		},
@@ -961,7 +968,8 @@ func (m *Manager) newStatus() map[string]Status {
 		}
 		if r.tr10 != nil {
 			s.TR10 = outputState(r.tr10, live)
-			s.TR10Kbit = m.tr10.kbit(id)
+			out := m.tr10.output(channel[id])
+			s.TR10Kbit = withFEC(m.tr10.kbit(id), out)
 			o := channel[id].TR10
 			s.Sent = r.sent.view(linked).oneWay(o.VideoPathOff, o.AudioPathOff)
 		}

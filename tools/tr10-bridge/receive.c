@@ -37,10 +37,13 @@ struct stream {
     const char *codec;
     void (*take)(const uint8_t *payload, int len, uint32_t rtp, bool marker);
     void (*lost)(void);
-    // Two paths, see receive_both.
+    // Two paths or error correction, see receive_merged.
     path_t path[2];
+    int paths;
     merge_t *merge;
-    int fds[2][2]; // packets and reports of each path
+    bool fec;
+    fec_rx_t *fix[2]; // of each path
+    int fds[2][3];    // packets, reports and error correction of each path
     struct { bool known; uint32_t ssrc, rtp; int64_t tai; } coming; // the report of a sender whose packets are not here yet
 };
 
@@ -65,7 +68,7 @@ static struct {
     audio_t a;
     bool has_video, has_audio, raw, rgb, coded; // coded: H.264 or H.265
     stream_t vs, as;
-    atomic_llong received, lost, broken, skipped, frames, samples;
+    atomic_llong received, lost, repaired, broken, skipped, frames, samples;
     atomic_llong min_offset, max_offset;
     _Atomic double last_video, last_audio;
     int vfd, afd;
@@ -221,7 +224,7 @@ static void *receive_packets(void *arg) {
     return NULL;
 }
 
-// ---- two paths ----
+// ---- two paths, error correction ----
 
 static void merged(void *ctx, uint8_t *packet, int len) {
     atomic_fetch_add(&rx.received, 1);
@@ -261,7 +264,7 @@ static void merge_report(stream_t *s, const uint8_t *b, size_t n) {
 }
 
 static void close_path(stream_t *s, int p) {
-    for (int k = 0; k < 2; k++) {
+    for (int k = 0; k < 3; k++) {
         if (s->fds[p][k] >= 0) close(s->fds[p][k]);
         s->fds[p][k] = -1;
     }
@@ -270,17 +273,33 @@ static void close_path(stream_t *s, int p) {
 static bool open_path(stream_t *s, int p) {
     close_path(s, p);
     for (int k = 0; k < 2; k++) s->fds[p][k] = open_receiver(&s->path[p], k, true);
-    if (s->fds[p][0] >= 0 && s->fds[p][1] >= 0) return true;
+    if (s->fds[p][0] >= 0 && s->fds[p][1] >= 0) {
+        if (s->fec) s->fds[p][2] = open_receiver(&s->path[p], 2, true); // it helps, but the stream does not need it
+        return true;
+    }
     int why = errno;
     close_path(s, p);
     errno = why;
     return false;
 }
 
+typedef struct {
+    stream_t *s;
+    int path;
+    int64_t at;
+} arrival_t;
+
+static void repaired(void *ctx, const uint8_t *packet, int len) {
+    const arrival_t *a = ctx;
+    merge_in(a->s->merge, a->path, packet, len, a->at);
+}
+
 // One thread reads both paths, because putting them together needs an order.
+// With error correction it reads a single one too, because repairing takes
+// time and gaps have to wait for it.
 // A path that cannot be opened, or on which nothing comes, is opened again
 // from time to time: its network port may have come back as another one.
-static void *receive_both(void *arg) {
+static void *receive_merged(void *arg) {
     enum { BATCH = 32 };
     stream_t *s = arg;
     static _Thread_local uint8_t data[BATCH][SLOT];
@@ -296,13 +315,19 @@ static void *receive_both(void *arg) {
         m[i].msg_hdr.msg_iovlen = 1;
     }
     for (;;) {
-        struct pollfd p[4];
-        for (int i = 0; i < 4; i++) p[i] = (struct pollfd){.fd = s->fds[i / 2][i % 2], .events = POLLIN};
-        poll(p, 4, merge_waits(s->merge) ? 2 : 200);
-        for (int i = 1; i < 4; i += 2) { // reports first: they belong to the packets behind them
+        struct pollfd p[6];
+        for (int i = 0; i < 6; i++) p[i] = (struct pollfd){.fd = s->fds[i / 3][i % 3], .events = POLLIN};
+        poll(p, 6, merge_waits(s->merge) ? 2 : 200);
+        for (int i = 1; i < 6; i += 3) { // reports first: they belong to the packets behind them
             if (!(p[i].revents & POLLIN)) continue;
             ssize_t n = recv(p[i].fd, data[0], SLOT, MSG_DONTWAIT);
             if (n > 0) merge_report(s, data[0], (size_t)n);
+        }
+        // Then the error correction: the packets sent before it are in their socket by now.
+        for (int k = 0; k < 2; k++) {
+            ssize_t n;
+            for (int turn = 0; turn < 32 && s->fds[k][2] >= 0 && (n = recv(s->fds[k][2], data[0], SLOT, MSG_DONTWAIT | MSG_TRUNC)) >= 0; turn++)
+                if (n <= SLOT) fec_rx_parity(s->fix[k], data[0], (int)n, mono());
         }
         bool more = true;
         for (int turn = 0; more && turn < 64; turn++) { // not for ever: reports wait too
@@ -314,14 +339,25 @@ static void *receive_both(void *arg) {
                 more |= n == BATCH;
                 atomic_store(s->video ? &rx.last_video : &rx.last_audio, now());
                 int64_t t = mono();
-                for (int i = 0; i < n; i++)
-                    if (!(m[i].msg_hdr.msg_flags & MSG_TRUNC)) merge_in(s->merge, k, data[i], (int)m[i].msg_len, t);
+                for (int i = 0; i < n; i++) {
+                    if (m[i].msg_hdr.msg_flags & MSG_TRUNC) continue;
+                    int len = (int)m[i].msg_len;
+                    uint32_t follows;
+                    merge_in(s->merge, k, data[i], len, t);
+                    if (s->fec && len >= 12 && merge_stream(s->merge, &follows) && get32(data[i] + 8) == follows) fec_rx_packet(s->fix[k], data[i], len);
+                }
             }
         }
         int64_t t = mono();
+        for (int k = 0; s->fec && !more && k < s->paths; k++)
+            atomic_fetch_add(&rx.repaired, fec_rx_repair(s->fix[k], t, repaired, &(arrival_t){s, k, t}));
         merge_tick(s->merge, t);
-        for (int k = 0; k < 2; k++) {
+        for (int k = 0; k < s->paths; k++) {
             bool open = s->fds[k][0] >= 0;
+            if (open && s->fec && s->fds[k][2] < 0 && t - tried[k] >= SEC) {
+                tried[k] = t;
+                s->fds[k][2] = open_receiver(&s->path[k], 2, true);
+            }
             if (t - tried[k] < (open ? 10 : 1) * SEC || (open && t - atomic_load(&stats->heard[k]) < 10 * SEC)) continue;
             tried[k] = t;
             open_path(s, k);
@@ -330,19 +366,24 @@ static void *receive_both(void *arg) {
     return NULL;
 }
 
-static bool open_both(stream_t *s, const path_t *path, int slots) {
+static bool open_merged(stream_t *s, const path_t *path, int paths, int slots) {
     pthread_t t;
     memcpy(s->path, path, sizeof s->path);
-    for (int k = 0; k < 2; k++) s->fds[k][0] = s->fds[k][1] = -1;
+    s->paths = paths;
     int pt[2] = {path[0].pt, path[1].pt};
     s->merge = merge_open(slots, pt, (merge_out_t){s, merged, merge_lost, merge_restart});
     if (!s->merge) return false;
-    bool first = open_path(s, 0);
-    if (!open_path(s, 1) && !first) {
-        complain("neither of the two network ports can receive: %s", strerror(errno));
+    memset(s->fds, -1, sizeof s->fds);
+    bool any = false;
+    for (int k = 0; k < paths; k++) {
+        if (s->fec && !(s->fix[k] = fec_rx_open(slots, pt[k]))) return false;
+        any |= open_path(s, k);
+    }
+    if (!any) {
+        complain(paths == 2 ? "neither of the two network ports can receive: %s" : "cannot receive: %s", strerror(errno));
         return false;
     }
-    return !pthread_create(&t, NULL, receive_both, s);
+    return !pthread_create(&t, NULL, receive_merged, s);
 }
 
 // Room for about 30 ms, from the highest rate a format can have.
@@ -355,7 +396,7 @@ static int video_slots(const video_t *v) {
 }
 
 static void tell_paths(const char *kind, stream_t *s) {
-    if (!s->merge) return;
+    if (s->paths < 2) return;
     merge_stats_t *q = merge_stats(s->merge);
     long long quiet[2], pairs = atomic_exchange(&q->pairs, 0), apart = atomic_exchange(&q->apart, 0), foreign = atomic_exchange(&q->foreign, 0),
               late = atomic_exchange(&q->late, 0);
@@ -805,7 +846,7 @@ static void *write_audio(void *arg) {
 static bool open_stream(stream_t *s, const path_t *path, int paths, int slots) {
     pthread_t t;
     pthread_mutex_init(&s->m, NULL);
-    if (paths == 2) return open_both(s, path, slots);
+    if (paths == 2 || s->fec) return open_merged(s, path, paths, slots);
     s->pt = path->pt;
     s->fd = open_receiver(path, 0, false);
     s->report_fd = open_receiver(path, 1, false);
@@ -829,13 +870,13 @@ static bool open_streams(video_t *v, audio_t *a) {
             if (!(rx.pic[i].data = malloc(rx.cap + 64))) return false;
         rx.vs = (stream_t){.video = true, .clock = VIDEO_CLOCK, .patience = 64,
                            .take = rx.coded ? take_coded : rx.raw ? take_raw : take_jxs, .lost = video_lost,
-                           .pep = v->pep, .codec = rx.v.codec};
+                           .fec = v->fec, .pep = v->pep, .codec = rx.v.codec};
     }
     if (a) {
         rx.has_audio = true;
         rx.a = *a;
         if (!(rx.sound = calloc(SOUNDS, sizeof *rx.sound))) return false;
-        rx.as = (stream_t){.clock = AUDIO_CLOCK, .patience = 8, .take = take_audio, .lost = audio_lost, .pep = a->pep, .codec = ""};
+        rx.as = (stream_t){.clock = AUDIO_CLOCK, .patience = 8, .take = take_audio, .lost = audio_lost, .fec = a->fec, .pep = a->pep, .codec = ""};
     }
     return (!v || open_stream(&rx.vs, v->path, v->paths, video_slots(v))) && (!a || open_stream(&rx.as, a->path, a->paths, 512));
 }
@@ -846,9 +887,9 @@ static void watch(void) {
     told = now();
     int64_t low = atomic_exchange(&rx.min_offset, INT64_MAX), high = atomic_exchange(&rx.max_offset, INT64_MIN);
     if (low > high) low = high = 0;
-    emit("{\"event\":\"stats\",\"received\":%lld,\"lost\":%lld,\"broken\":%lld,\"skipped\":%lld,\"frames\":%lld,\"samples\":%lld,"
+    emit("{\"event\":\"stats\",\"received\":%lld,\"lost\":%lld,\"repaired\":%lld,\"broken\":%lld,\"skipped\":%lld,\"frames\":%lld,\"samples\":%lld,"
          "\"min_offset_us\":%lld,\"max_offset_us\":%lld}",
-         atomic_load(&rx.received), atomic_load(&rx.lost), atomic_load(&rx.broken), atomic_load(&rx.skipped),
+         atomic_load(&rx.received), atomic_load(&rx.lost), atomic_load(&rx.repaired), atomic_load(&rx.broken), atomic_load(&rx.skipped),
          atomic_load(&rx.frames), atomic_load(&rx.samples), (long long)(low / 1000), (long long)(high / 1000));
     if (rx.has_video) tell_paths("video", &rx.vs);
     if (rx.has_audio) tell_paths("audio", &rx.as);

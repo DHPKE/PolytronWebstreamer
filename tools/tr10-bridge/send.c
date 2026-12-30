@@ -18,9 +18,10 @@
 // is silent, because silence takes so little room in MPEG-TS. Slots further back
 // take no memory until they are needed.
 enum { STALL = 15, FRAMES = 48, CODED = 6, TICKS = 16, BURST = 16 };
+#define COPY_LATER (SEC / 10000) // see send_picture
 // Payload of a full JPEG XS packet: a multiple of 8 (TR-08), and with the UDP,
 // RTP and payload headers at most 1,460 bytes (ST 2110-10).
-static size_t packet_room = 1432;
+static size_t packet_room = 1432, raw_room = 1460 - 8 - 12 - 2 - 12; // see also run_send
 
 static struct {
     net_t net;
@@ -97,7 +98,7 @@ static bool media_at(int64_t tai, int64_t *media) {
 // ---- packets ----
 
 typedef struct {
-    int fd, report_fd; // -1: closed, see mend
+    int fd, report_fd, fec_fd; // -1: closed, see mend
     path_t path;
     bool broken;
     int64_t tried;
@@ -118,12 +119,15 @@ typedef struct {
     double cost; // of a packet, in nanoseconds
     uint8_t block[160];
     size_t block_len;
+    fec_tx_t *fec; // NULL: without error correction
+    bool each;     // which sends every packet twice
 } stream_t;
 
-static bool open_way(way_t *w, int dscp, bool quiet) {
+static bool open_way(way_t *w, int dscp, bool fec, bool quiet) {
     w->fd = open_sender(&tx.net, &w->path, 0, dscp, quiet);
     w->report_fd = w->fd < 0 && quiet ? -1 : open_sender(&tx.net, &w->path, 1, dscp, quiet);
-    return w->fd >= 0 && w->report_fd >= 0;
+    w->fec_fd = !fec || w->report_fd < 0 ? -1 : open_sender(&tx.net, &w->path, 2, dscp, quiet);
+    return w->fd >= 0 && w->report_fd >= 0 && (w->fec_fd >= 0 || !fec);
 }
 
 static bool open_stream(stream_t *s, const path_t *path, int paths, int dscp) {
@@ -137,7 +141,7 @@ static bool open_stream(stream_t *s, const path_t *path, int paths, int dscp) {
     for (int k = 0; k < paths; k++) {
         way_t *w = &s->way[k];
         w->path = path[k];
-        bool ok = open_way(w, dscp, tx.net.two);
+        bool ok = open_way(w, dscp, s->fec, tx.net.two);
         int why = errno;
         w->broken = !ok;
         w->tried = mono();
@@ -159,7 +163,8 @@ static void mend(stream_t *s) {
         w->tried = t;
         if (w->fd >= 0) close(w->fd);
         if (w->report_fd >= 0) close(w->report_fd);
-        w->broken = !open_way(w, s->dscp, true);
+        if (w->fec_fd >= 0) close(w->fec_fd);
+        w->broken = !open_way(w, s->dscp, s->fec, true);
         if (w->broken) atomic_store(&w->works, false);
     }
 }
@@ -175,10 +180,11 @@ static void failed(way_t *w, int packets) {
 
 // Sends the same packets on every path. With two, no path may hold up the
 // other: what does not fit into its buffer is left out there.
-static void transmit(stream_t *s, struct mmsghdr *m, int n) {
+// fec: they are those of the error correction.
+static void transmit(stream_t *s, struct mmsghdr *m, int n, bool fec) {
     if (!tx.net.two) {
         for (int sent = 0; sent < n;) {
-            int r = sendmmsg(s->way[0].fd, m + sent, (unsigned)(n - sent), 0);
+            int r = sendmmsg(fec ? s->way[0].fec_fd : s->way[0].fd, m + sent, (unsigned)(n - sent), 0);
             if (r > 0) { sent += r; continue; }
             if (errno == EINTR) continue;
             atomic_fetch_add(&tx.errors, 1); // a cable pulled: the clock goes on
@@ -190,13 +196,22 @@ static void transmit(stream_t *s, struct mmsghdr *m, int n) {
         way_t *w = &s->way[k];
         if (w->broken) continue;
         for (int sent = 0; sent < n;) {
-            int r = sendmmsg(w->fd, m + sent, (unsigned)(n - sent), MSG_DONTWAIT);
+            int r = sendmmsg(fec ? w->fec_fd : w->fd, m + sent, (unsigned)(n - sent), MSG_DONTWAIT);
             if (r > 0) { sent += r; continue; }
             if (errno == EINTR) continue;
             failed(w, n - sent);
             break;
         }
         if (!w->broken) atomic_store(&w->works, true);
+    }
+}
+
+// Sends what is due of the error correction once 'sent' packets of the picture are out.
+static void correct(stream_t *s, int sent) {
+    for (int after; (after = fec_tx_after(s->fec)) >= 0 && after <= sent;) {
+        struct iovec io = fec_tx_take(s->fec);
+        struct mmsghdr m = {.msg_hdr = {.msg_iov = &io, .msg_iovlen = 1}};
+        transmit(s, &m, 1, true);
     }
 }
 
@@ -240,7 +255,7 @@ static packet_t *cut_jxs(size_t size, int *count) {
 // a packet holds parts of up to two of them.
 static packet_t *cut_raw(const video_t *v, int *count) {
     int group = strcmp(v->sampling, "RGB") == 0 ? 3 : 5, pixels = group == 3 ? 1 : 2;
-    int line = v->w / pixels * group, room = (1460 - 8 - 12 - 2 - 12 - (v->pep ? PEP_HEADER : 0)) / group * group;
+    int line = v->w / pixels * group, room = (int)raw_room / group * group;
     size_t size = (size_t)line * v->h, at = 0;
     packet_t *p = calloc(size / (size_t)(room < line ? room : line) + (size_t)v->h + 1, sizeof *p);
     if (!p) return NULL;
@@ -281,7 +296,10 @@ static void send_picture(stream_t *s, packet_t *p, int count, const uint8_t *dat
     struct iovec io[BURST][2];
     static uint8_t sealed[BURST][1500];
     memset(m, 0, sizeof m);
-    for (int i = 0; i < count;) {
+    // A copy has to follow 0.1 ms behind its packet and before the next one, so
+    // packets go one by one. Where that is too close they go in groups as usual.
+    int more = s->each && length / count >= SEC / 6000 ? 0 : 5, i = 0;
+    while (i < count) {
         int64_t t = clock_tai();
         if (last - t > SEC) last = t; // the clock jumped back
         if (t > last) {
@@ -294,8 +312,9 @@ static void send_picture(stream_t *s, packet_t *p, int count, const uint8_t *dat
         int n = (int)(due > count ? count : due) - i;
         if (n > (int)(depth - level)) n = (int)(depth - level);
         if (n > BURST) n = BURST;
+        if (s->fec && n > fec_tx_room(s->fec)) n = fec_tx_room(s->fec);
         if (n <= 0) {
-            int next = i + 5 < count ? i + 5 : count - 1;
+            int next = i + more < count ? i + more : count - 1;
             int64_t wake = start + muldiv(next, length, count);
             if (wake <= t) wake = t + (int64_t)(4 * drain);
             sleep_until(wake);
@@ -328,8 +347,9 @@ static void send_picture(stream_t *s, packet_t *p, int count, const uint8_t *dat
                 m[k].msg_hdr.msg_iovlen = 1;
             }
             s->octets += (uint32_t)(q->head_len - 12 + q->len);
+            if (s->fec) fec_tx_add(s->fec, io[k], m[k].msg_hdr.msg_iovlen);
         }
-        transmit(s, m, n);
+        transmit(s, m, n, false);
         s->packets += (uint32_t)n;
         // When sending took longer than usual, this thread was interrupted and
         // the packets left late: that time must not empty the bucket, or the
@@ -343,6 +363,18 @@ static void send_picture(stream_t *s, packet_t *p, int count, const uint8_t *dat
         int64_t lost = (int64_t)((took - 1.5 * s->cost) * n);
         if (lost > 0) last += lost;
         i += n;
+        if (s->fec) {
+            if (s->each) sleep_until(clock_tai() + COPY_LATER);
+            correct(s, i);
+        }
+    }
+    if (s->fec && i < count) fec_tx_drop(s->fec);
+    else if (s->fec) { // the rest goes out as if the picture went on, but before the next one
+        fec_tx_end(s->fec);
+        for (int after; (after = fec_tx_after(s->fec)) >= 0; correct(s, after)) {
+            int64_t t = start + muldiv(after, length, count), end = start + period * 97 / 100;
+            sleep_until(t < end ? t : end);
+        }
     }
     s->level = level;
     s->level_time = last;
@@ -828,10 +860,17 @@ static void *send_audio(void *arg) {
         if (tx.a.pep && !(n_out = pep_seal(tx.a.pep, true, packet, size, NULL, 0, 0, sealed))) { complain("the stream cannot be encrypted"); _exit(1); }
         struct iovec io = {tx.a.pep ? sealed : packet, n_out};
         struct mmsghdr m = {.msg_hdr = {.msg_iov = &io, .msg_iovlen = 1}};
-        transmit(s, &m, 1);
+        transmit(s, &m, 1, false);
         s->packets++;
         s->octets += (uint32_t)(size - 12);
         atomic_fetch_add(&tx.audio_packets, 1);
+        if (s->fec) { // half a packet later, but not at once
+            fec_tx_add(s->fec, &io, 1);
+            int64_t later = tx.a.ptime_us * 500LL;
+            sleep_until(clock_tai() + (later > COPY_LATER ? later : COPY_LATER));
+            correct(s, 1);
+            fec_tx_end(s->fec);
+        }
     }
     return NULL;
 }
@@ -916,9 +955,11 @@ int run_send(const net_t *n, video_t *v, audio_t *a, char **ffmpeg, char **encod
     tx.net = *n;
     if ((tx.has_video = v != NULL)) tx.v = *v;
     tx.coded = v && is_coded(v);
-    if (v && v->pep) {
-        packet_room = 1408;
-        coded_room -= PEP_HEADER;
+    if (v) { // what else goes into a packet
+        size_t more = (v->pep ? PEP_HEADER : 0) + (v->fec ? FEC_HEADER : 0);
+        packet_room = (packet_room - more) / 8 * 8;
+        raw_room -= more;
+        coded_room -= more;
     }
     if ((tx.has_audio = a != NULL)) tx.a = *a;
     atomic_store(&tx.video_on, true);
@@ -929,6 +970,8 @@ int run_send(const net_t *n, video_t *v, audio_t *a, char **ffmpeg, char **encod
 
     if (v) {
         if (!open_video()) return 1;
+        vs.each = v->fec && (tx.coded || (int64_t)vid.count * v->rn / v->rd < FEC_FAST);
+        if (v->fec && !(vs.fec = fec_tx_open(vs.each))) return 1;
         any = open_stream(&vs, v->path, v->paths, n->dscp_video);
         if (!any && !n->two) return 1;
         if (tx.coded && !open_coded(encoder)) return 1;
@@ -943,7 +986,7 @@ int run_send(const net_t *n, video_t *v, audio_t *a, char **ffmpeg, char **encod
              (long long)(muldiv(bytes * 8, v->rn, (int64_t)v->rd * 1000) + 1), vid.count);
     }
     if (a) {
-        if (!(snd.ring = calloc(RING, (size_t)a->channels * 4))) return 1;
+        if (!(snd.ring = calloc(RING, (size_t)a->channels * 4)) || (a->fec && !(as.fec = fec_tx_open(true)))) return 1;
         bool ok = open_stream(&as, a->path, a->paths, n->dscp_audio);
         if (!ok && !n->two) return 1;
         any |= ok;

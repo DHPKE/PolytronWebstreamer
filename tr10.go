@@ -67,6 +67,7 @@ type TR10Output struct {
 	Audio      bool    `json:"audio"`
 	AudioGroup string  `json:"audioGroup"`
 	KeyID      string  `json:"keyID,omitempty"` // of the key both streams are encrypted with, empty: not encrypted
+	FEC        bool    `json:"fec,omitempty"`   // both with error correction (TR-10-6), see fec.c
 	// A controller switched the stream off over NMOS.
 	VideoOff bool `json:"videoOff,omitempty"`
 	AudioOff bool `json:"audioOff,omitempty"`
@@ -184,7 +185,7 @@ func detectTR10(ctx context.Context) {
 		JXS     bool
 		PEP     bool
 	}
-	if err != nil || json.Unmarshal(jsonLine(out), &q) != nil || q.Version != 5 {
+	if err != nil || json.Unmarshal(jsonLine(out), &q) != nil || q.Version != 6 {
 		tr10Problem = "the tr10-bridge helper does not work or is of another version; build it again, see the README"
 		log.Printf("TR-10: %s", tr10Problem)
 		return
@@ -281,6 +282,34 @@ func tr10Kbit(o TR10Output, f tr10Format) int {
 		bits = o.bpp()
 	}
 	return int(float64(f.W*f.H) * bits * float64(f.N) / float64(f.D) * 1.04 / 1000)
+}
+
+// tr10PortKbit is what it needs with error correction: from 32 packets a
+// millisecond on one more for every 16, below that each twice (see fec.c).
+func tr10PortKbit(o TR10Output, f tr10Format) int { return withFEC(tr10Kbit(o, f), o) }
+
+func withFEC(kbit int, o TR10Output) int {
+	switch {
+	case !o.FEC:
+		return kbit
+	case !isCoded(o.Video) && kbit >= 32_000*1460*8/1000:
+		return kbit * 17 / 16
+	}
+	return kbit * 2
+}
+
+// jxsPacket is how much of a picture a full packet holds, and its size on the
+// network. The helper cuts the same way (run_send).
+func jxsPacket(encrypted, fec bool) (room, size int) {
+	room, size = 1432, 44 // with IP, UDP, RTP and payload header
+	if encrypted {        // PEP_HEADER in bridge.h is the most, usually it is less
+		room, size = room-20, size+8
+	}
+	if fec {
+		room -= 16
+	}
+	room = room / 8 * 8
+	return room, room + size
 }
 
 // checkTR10 checks what one channel sends and receives over TR-10.
@@ -541,7 +570,7 @@ func (t *tr10Senders) kbit(id string) int {
 }
 
 func tr10Of(o TR10Output, f tr10Format) string {
-	return fmt.Sprint(o.Video, f, o.bpp(), " ", o.Mbit, o.KeyID != "")
+	return fmt.Sprint(o.Video, f, o.bpp(), " ", o.Mbit, o.KeyID != "", o.FEC)
 }
 
 // tr10Expect works out what the helper will report for a picture.
@@ -582,10 +611,10 @@ func tr10Expect(o TR10Output, f tr10Format) tr10Facts {
 		}
 	}
 	bytes := int64(math.Ceil(float64(f.W*f.H)*o.bpp()/8)) + 60 // with the boxes
-	if o.KeyID != "" {                                         // with the counters, see PEP_HEADER in bridge.h
-		bytes += (bytes+1407)/1408*(44+8) + 12
-	} else {
-		bytes += (bytes + 1431) / 1432 * 44 // IP, UDP, RTP and payload header
+	room, size := jxsPacket(o.KeyID != "", o.FEC)
+	bytes += (bytes + int64(room) - 1) / int64(room) * int64(size-room)
+	if o.KeyID != "" {
+		bytes += 12 // the full counter in the first packet
 	}
 	return tr10Facts{ppih: 0x4a40, plev: level<<8 | sub, kbit: int(bytes*8*int64(f.N)/(int64(f.D)*1000)) + 1}
 }
@@ -627,7 +656,7 @@ var jxsSublevels = map[uint16]string{0x80: "Full", 0x10: "Sublev12bpp", 0x0c: "S
 func tr10Describe(cfg Config, c Channel, f tr10Format, x tr10Facts) (video, audio *StreamInfo) {
 	ip := tr10IP(cfg)
 	mac := tr10MAC(cfg)
-	base := StreamInfo{Name: c.Name, Origin: ip, Source: ip, TTL: multicastTTL(cfg), RefClk: tr10RefClock(mac), MediaClk: "direct=0", TR10: true}
+	base := StreamInfo{Name: c.Name, Origin: ip, Source: ip, TTL: multicastTTL(cfg), RefClk: tr10RefClock(mac), MediaClk: "direct=0", TR10: true, FEC: c.TR10.FEC}
 	if o := c.TR10; o.Video != "" {
 		s := base
 		g, port, _ := splitGroup(o.VideoGroup, true)
@@ -812,7 +841,7 @@ func (m *Manager) tr10Spec(key string, cfg Config, c Channel, r *running) procSp
 				if o.Video == "jxs" && !tr10JXS {
 					return "", nil, errors.New("the tr10-bridge helper was built without JPEG XS, see the README")
 				}
-				if need := tr10Kbit(o, format) / 1000; speed > 0 && need > speed*95/100 {
+				if need := tr10PortKbit(o, format) / 1000; speed > 0 && need > speed*95/100 {
 					return "", nil, fmt.Errorf("this picture needs about %d Mbit/s, the network port has %d", need, speed)
 				}
 				args = append(args, "--video", o.Video, "--size", fmt.Sprintf("%dx%d", format.W, format.H),
@@ -843,12 +872,18 @@ func (m *Manager) tr10Spec(key string, cfg Config, c Channel, r *running) procSp
 					args = append(append(args, "--sampling", "YCbCr-4:2:0", "--kbit", strconv.Itoa(kbit), "--encoder", strconv.Itoa(len(enc))), enc...)
 				}
 				args = append(args, "--in", pix)
+				if o.FEC {
+					args = append(args, "--video-fec")
+				}
 				ff = append(append(append(ff, before...), source...), "-map", mapV, "-vf", filter, "-f", "rawvideo", "pipe:3")
 			} else {
 				ff = append(ff, source...)
 			}
 			if sound {
 				args = append(args, "--audio", "L24", "--channels", "2")
+				if o.FEC {
+					args = append(args, "--audio-fec")
+				}
 				args = append(args, tr10SendTo(cfg, "audio", o.AudioGroup, o.AudioGroup2, o.AudioPathOff)...)
 				// Without sound in the channel the helper sends silence.
 				if r.hasAudio() {
@@ -934,11 +969,12 @@ type tr10Event struct {
 	Compatibility  string
 	Constraints    string
 
-	Late   int64
-	Errors int64
-	Lost   int64
-	Broken int64
-	Frames int64
+	Late     int64
+	Errors   int64
+	Lost     int64
+	Broken   int64
+	Repaired int64 // by the error correction
+	Frames   int64
 
 	tr10PathEvent // sent_paths, received_paths
 }
@@ -991,6 +1027,9 @@ func tr10StreamArgs(s StreamInfo) []string {
 	}
 	path(s.Group, s.Port, s.Payload, s.Source, "")
 	path(s.Path2.Group, s.Path2.Port, s.Path2.Payload, s.Path2.Source, "2")
+	if s.FEC {
+		args = append(args, "--"+s.Kind+"-fec")
+	}
 	if s.Kind == "audio" {
 		return append(args, "--channels", strconv.Itoa(s.Channels), "--ptime", strconv.Itoa(s.PtimeUS))
 	}

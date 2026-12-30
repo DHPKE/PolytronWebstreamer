@@ -9,6 +9,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 
 #define SEC 1000000000LL
 #define VIDEO_PT 96
@@ -38,6 +39,7 @@ typedef struct {
     int depth, pt;
     path_t path[2];
     int paths;
+    bool fec;        // with error correction, see fec.c
     pep_t *pep;      // NULL: not encrypted
 } video_t;
 
@@ -46,6 +48,7 @@ typedef struct {
     char order[64]; // SMPTE2110.(ST)
     path_t path[2];
     int paths;
+    bool fec;
     pep_t *pep;
 } audio_t;
 
@@ -65,6 +68,7 @@ int64_t mono(void);
 int64_t muldiv(int64_t a, int64_t b, int64_t c); // floor(a*b/c) without overflow
 
 // ---- sockets ----
+// port_offset: 0 for the packets, 1 for the reports, 2 for the error correction.
 // quiet: without a message, because the other path may work.
 int open_sender(const net_t *n, const path_t *p, int port_offset, int dscp, bool quiet);
 int open_receiver(const path_t *p, int port_offset, bool quiet);
@@ -108,6 +112,26 @@ void merge_tick(merge_t *m, int64_t now); // gives up gaps that are too old, cal
 bool merge_waits(const merge_t *m);
 bool merge_stream(const merge_t *m, uint32_t *ssrc); // the sender it follows
 merge_stats_t *merge_stats(merge_t *m);
+
+// ---- error correction (fec.c) ----
+#define FEC_HEADER 16 // the packets with the correction are longer by this
+#define FEC_PT 99
+#define FEC_FAST 32000 // packets a second, from there on the matrix is used
+typedef struct fec_tx fec_tx_t;
+typedef struct fec_rx fec_rx_t;
+fec_tx_t *fec_tx_open(bool each); // each: a copy of every packet, not the matrix
+void fec_tx_add(fec_tx_t *f, const struct iovec *io, size_t parts); // a packet as it goes out, the RTP header in the first part
+void fec_tx_end(fec_tx_t *f);         // the picture is complete
+int fec_tx_after(const fec_tx_t *f);  // the next one goes out after so many packets of the picture; -1: there is none
+int fec_tx_room(const fec_tx_t *f);   // so many more packets may go out before the next one is due
+struct iovec fec_tx_take(fec_tx_t *f); // valid until the next fec_tx_add
+void fec_tx_drop(fec_tx_t *f);
+fec_rx_t *fec_rx_open(int slots, int pt);
+void fec_rx_close(fec_rx_t *f);
+void fec_rx_packet(fec_rx_t *f, const uint8_t *b, int len);
+void fec_rx_parity(fec_rx_t *f, const uint8_t *b, int len, int64_t now);
+// Gives the packets that were missing and could be worked out, and returns their number.
+int fec_rx_repair(fec_rx_t *f, int64_t now, void (*give)(void *ctx, const uint8_t *packet, int len), void *ctx);
 
 // ---- encryption (pep.c) ----
 #define PEP_HEADER 20 // the most it adds to a packet
