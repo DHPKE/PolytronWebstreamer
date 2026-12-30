@@ -15,6 +15,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -444,6 +445,7 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 	}
 	s.cluster.edgeViewers(status)
 	edges, requests := s.cluster.masterView(cfg)
+	_, jxsReceiver := jxsUse(cfg.Channels)
 	reply(w, map[string]any{
 		"role":     "master",
 		"channels": cfg.Channels,
@@ -458,7 +460,7 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 		"https":     https,
 		"machine": map[string]any{"ports": networkPorts(), "encoders": s.manager.encoders,
 			"ndi": ndiVersion, "ndiProblem": ndiProblem, "omt": omtVersion, "omtProblem": omtProblem,
-			"tr10": tr10Ready, "tr10JXS": tr10JXS, "tr10PEP": tr10PEP, "tr10Problem": tr10Problem, "nmos": s.nmos.view(), "nmosRoot": s.certs.nmosTrust().view(), "nmosLogin": s.nmos.loginView(), "ptp": ptp.view()},
+			"tr10": tr10Ready, "tr10JXS": tr10JXS, "tr10JXSReceiver": jxsReceiver, "tr10PEP": tr10PEP, "tr10Problem": tr10Problem, "nmos": s.nmos.view(), "nmosRoot": s.certs.nmosTrust().view(), "nmosLogin": s.nmos.loginView(), "ptp": ptp.view()},
 		"outputs": map[string]int{"rtmp": portRTMP, "srt": portSRT, "rtsp": portRTSP},
 	})
 }
@@ -542,6 +544,7 @@ func (s *Server) addChannels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	err := s.store.update(func(c *Config) error {
+		was := slices.Clone(c.Channels)
 		for _, n := range q {
 			name, err := cleanName(n.Name)
 			if err != nil {
@@ -555,7 +558,7 @@ func (s *Server) addChannels(w http.ResponseWriter, r *http.Request) {
 				Enabled: true, Convert: "auto", Outputs: Outputs{HLS: true, WebRTC: true}, Pushes: []Push{}})
 		}
 		// A search over the server's own multicast groups finds its output; receiving that would loop.
-		return checkChannels(c.Channels, tr10Second(*c) != "")
+		return checkChange(c, was)
 	})
 	s.finish(w, err)
 }
@@ -574,6 +577,7 @@ var errNoChannel = errors.New("this channel no longer exists")
 func (s *Server) changeChannel(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	s.finish(w, s.store.update(func(c *Config) error {
+		was := slices.Clone(c.Channels)
 		for i := range c.Channels {
 			if c.Channels[i].ID != id {
 				continue
@@ -635,7 +639,7 @@ func (s *Server) changeChannel(w http.ResponseWriter, r *http.Request) {
 			if err := checkKeys(c); err != nil {
 				return err
 			}
-			return checkChannels(c.Channels, tr10Second(*c) != "")
+			return checkChange(c, was)
 		}
 		return errNoChannel
 	}))

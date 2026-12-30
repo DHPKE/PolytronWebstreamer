@@ -483,7 +483,11 @@ func (m *Manager) ingestSpec(key string, cfg Config, c Channel, r *running) proc
 			var receive []string // the helper's options for a TR-10 input
 			if c.URL == tr10Scheme {
 				var p Program
-				p, receive, err = tr10Receive(ctx, cfg, c)
+				if name := m.jxsSender(cfg); name != "" && c.TR10In.Video.jxs() {
+					err = errJXSSent(name)
+				} else {
+					p, receive, err = tr10Receive(ctx, cfg, c)
+				}
 				list = []Program{p}
 			} else {
 				list, err = probe(ctx, src, cfg.InputIP)

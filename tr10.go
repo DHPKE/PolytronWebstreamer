@@ -1124,6 +1124,66 @@ func tr10Sound(c Channel, p *Program) {
 	}
 }
 
+// ---- JPEG XS one way (decided by the owner, December 2026) ----
+
+// jxsUse names a channel that sends JPEG XS and one that receives it.
+func jxsUse(list []Channel) (sender, receiver string) {
+	for _, c := range list {
+		if !c.Enabled {
+			continue
+		}
+		if c.TR10.Video == "jxs" && !c.TR10.VideoOff {
+			sender = cmp.Or(sender, c.Name)
+		}
+		if c.URL == tr10Scheme && c.TR10In.Video.jxs() {
+			receiver = cmp.Or(receiver, c.Name)
+		}
+	}
+	return sender, receiver
+}
+
+func (r TR10Receive) jxs() bool {
+	s, err := r.stream("video")
+	return err == nil && !r.Off && s.Codec == "jxs"
+}
+
+func errJXSSent(name string) error {
+	return fmt.Errorf("%s sends JPEG XS, and this server can only send or receive it: receive another format, or stop sending JPEG XS first", name)
+}
+
+// jxsOneWay refuses a change that would make this server send and receive
+// JPEG XS. Settings from before this rule do not block other changes.
+func jxsOneWay(was, now []Channel) error {
+	oldSender, oldReceiver := jxsUse(was)
+	sender, receiver := jxsUse(now)
+	switch {
+	case sender == "" || receiver == "" || oldSender != "" && oldReceiver != "":
+		return nil
+	case oldReceiver != "":
+		return fmt.Errorf("%s receives JPEG XS, and this server can only send or receive it: send another format, or stop receiving JPEG XS first", receiver)
+	}
+	return errJXSSent(sender)
+}
+
+// jxsSender names a channel that sends JPEG XS now, also when a controller asked for it.
+func (m *Manager) jxsSender(cfg Config) string {
+	for _, c := range cfg.Channels {
+		c.TR10 = m.tr10.output(c)
+		if name, _ := jxsUse([]Channel{c}); name != "" {
+			return name
+		}
+	}
+	return ""
+}
+
+// checkChange checks the channels after a change.
+func checkChange(c *Config, was []Channel) error {
+	if err := jxsOneWay(was, c.Channels); err != nil {
+		return err
+	}
+	return checkChannels(c.Channels, tr10Second(*c) != "")
+}
+
 // tr10Loop refuses a channel that would receive what this server sends.
 func tr10Loop(list []Channel) error {
 	sent := map[string]string{}

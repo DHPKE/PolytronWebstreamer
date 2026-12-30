@@ -736,7 +736,7 @@ func (n *NMOS) settle(id string, e *endpoint) {
 // ---- IS-11 ----
 
 func receiverSets(r NMOSReceiver) []obj {
-	sets, _ := receiverCaps(r.Kind, r.Keys != nil)["constraint_sets"].([]obj)
+	sets, _ := receiverCaps(r)["constraint_sets"].([]obj)
 	return sets
 }
 

@@ -266,7 +266,7 @@ async function setOutput(id, key, box) {
 async function setTR10(id, box) {
   const t = tiles.get(id), c = state.channels.find(c => c.id === id), on = box.checked;
   const stream = !on ? {video: "", audio: false} : c.tr10.video || c.tr10.audio ? {} // a controller had switched it off
-    : {video: state.machine.tr10JXS ? "jxs" : "raw", audio: true};
+    : {video: !state.machine.tr10JXS ? "raw" : state.machine.tr10JXSReceiver ? "h264" : "jxs", audio: true};
   t.busy++;
   try {
     await api("PUT", `/channels/${encodeURIComponent(id)}`, {tr10: {...stream, videoOff: false, audioOff: false, videoPathOff: [false, false], audioPathOff: [false, false]}});
@@ -454,7 +454,9 @@ function tr10Form(form, f, c) {
   $("#channel-tr10").hidden = !settings.tr10.enabled;
   f.trFormat.replaceChildren(option("", "Like the channel"), ...tr10Sizes.flatMap(([s, name]) => tr10Rates.map(([r, rate]) => option(`${s}@${r}`, `${name} ${rate}`))));
   if (o.format && !f.trFormat.querySelector(`[value="${o.format}"]`)) f.trFormat.append(option(o.format, o.format));
-  f.trVideo.querySelector("[value=jxs]").disabled = !machine.tr10JXS;
+  const jxs = f.trVideo.querySelector("[value=jxs]"), receiver = machine.tr10JXSReceiver;
+  jxs.disabled = !machine.tr10JXS || !!receiver && o.video !== "jxs";
+  jxs.textContent = receiver ? `JPEG XS (${receiver} receives it)` : "JPEG XS";
   f.trVideo.value = o.video;
   f.trFormat.value = o.format;
   if (![...f.trBPP.options].some(x => Number(x.value) === o.bpp)) f.trBPP.append(option(o.bpp, `${o.bpp} bit per pixel`));

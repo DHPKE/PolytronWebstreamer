@@ -13,6 +13,7 @@ import (
 	"log"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -73,7 +74,7 @@ func (b tr10Backend) Senders() []NMOSSender {
 func (b tr10Backend) Receivers() []NMOSReceiver {
 	var list []NMOSReceiver
 	cfg := b.m.store.get()
-	two := tr10Second(cfg) != ""
+	two, sendsJXS := tr10Second(cfg) != "", b.m.jxsSender(cfg) != ""
 	for _, c := range cfg.Channels {
 		if !c.Enabled || c.URL != tr10Scheme {
 			continue
@@ -83,7 +84,7 @@ func (b tr10Backend) Receivers() []NMOSReceiver {
 			if kind == "audio" {
 				t = c.TR10In.Audio
 			}
-			r := NMOSReceiver{ID: b.receiver(c, kind), Label: c.Name, Kind: kind, Role: tr10Roles[kind],
+			r := NMOSReceiver{ID: b.receiver(c, kind), Label: c.Name, Kind: kind, Role: tr10Roles[kind], JXS: tr10JXS && !sendsJXS,
 				On: !t.Off && (t.SDP != "" || t.Group != "" || two && t.Group2 != ""), SDP: t.SDP, Sender: t.Sender}
 			if c.TR10In.Encrypted {
 				r.Keys = cfg.TR10.keyIDs()
@@ -116,6 +117,7 @@ func (b tr10Backend) Receivers() []NMOSReceiver {
 func (b tr10Backend) change(match func(c Channel) bool, input, on bool, fn func(c *Channel) error) error {
 	found, again := false, ""
 	err := b.m.store.update(func(cfg *Config) error {
+		was := slices.Clone(cfg.Channels)
 		for i := range cfg.Channels {
 			if match(cfg.Channels[i]) {
 				c := &cfg.Channels[i]
@@ -129,7 +131,7 @@ func (b tr10Backend) change(match func(c Channel) bool, input, on bool, fn func(
 				}
 			}
 		}
-		return checkChannels(cfg.Channels, tr10Second(*cfg) != "")
+		return checkChange(cfg, was)
 	})
 	if err == nil && !found {
 		err = errors.New("this stream does not exist any more")
@@ -243,10 +245,11 @@ func (b tr10Backend) Formats(id string) []StreamInfo {
 		return nil
 	}
 	speed := tr10Speed(cfg)
+	_, receiver := jxsUse(cfg.Channels)
 	list := []StreamInfo{*now}
 	seen := map[string]bool{now.Codec + tr10Format{now.Width, now.Height, now.RateN, now.RateD}.String(): true}
 	for _, kind := range []string{c.TR10.Video, "jxs", "raw", "h264", "h265"} {
-		if kind == "jxs" && !tr10JXS || kind == "h265" && kind != c.TR10.Video && !tr10Coders[b.m.pickEncoder(cfg.Encoder)+"|h265"] {
+		if kind == "jxs" && (!tr10JXS || receiver != "") || kind == "h265" && kind != c.TR10.Video && !tr10Coders[b.m.pickEncoder(cfg.Encoder)+"|h265"] {
 			continue
 		}
 		for _, size := range [][2]int{{1920, 1080}, {1280, 720}, {3840, 2160}} {

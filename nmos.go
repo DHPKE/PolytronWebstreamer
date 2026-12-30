@@ -47,6 +47,7 @@ type NMOSReceiver struct {
 	Label  string
 	Kind   string // video or audio
 	Role   string
+	JXS    bool // it can receive JPEG XS
 	On     bool
 	SDP    string
 	Sender string // NMOS ID
@@ -59,7 +60,15 @@ type NMOSReceiver struct {
 	Keys   []string    // IDs of the keys it can use, nil: it takes only streams that are not encrypted
 }
 
-func (r NMOSReceiver) refuses(s StreamInfo) error { return s.refused(r.Keys != nil, r.Keys) }
+func (r NMOSReceiver) refuses(s StreamInfo) error {
+	if err := s.refused(r.Keys != nil, r.Keys); err != nil {
+		return err
+	}
+	if s.Codec == "jxs" && !r.JXS {
+		return errors.New("JPEG XS cannot be received now: this server sends it, or does not have it")
+	}
+	return nil
+}
 
 // NMOSBackend carries out what controllers want.
 type NMOSBackend interface {
@@ -478,7 +487,7 @@ func (n *NMOS) publish() {
 	}
 	for _, id := range ids[1] {
 		r, e := n.receivers[id], n.ends[id]
-		caps := n.versioned(id, receiverCaps(r.Kind, r.Keys != nil))
+		caps := n.versioned(id, receiverCaps(r))
 		peer := e.active.Peer
 		if !e.active.Enable {
 			peer = nil
@@ -595,15 +604,15 @@ func enum(v ...any) obj         { return obj{"enum": v} }
 func rational(num, den int) obj { return obj{"numerator": num, "denominator": den} }
 
 // receiverCaps says what the helper can receive: only encrypted streams, or none.
-func receiverCaps(kind string, encrypted bool) obj {
-	caps := receiverFormats(kind)
+func receiverCaps(r NMOSReceiver) obj {
+	caps := receiverFormats(r.Kind, r.JXS)
 	for _, s := range caps["constraint_sets"].([]obj) {
-		s[capTransport+"hkep"], s[capTransport+"privacy"] = enum(false), enum(encrypted)
+		s[capTransport+"hkep"], s[capTransport+"privacy"] = enum(false), enum(r.Keys != nil)
 	}
 	return caps
 }
 
-func receiverFormats(kind string) obj {
+func receiverFormats(kind string, jxs bool) obj {
 	if kind == "audio" {
 		return obj{"media_types": []string{"audio/L24", "audio/L16"}, "constraint_sets": []obj{{
 			capFormat + "media_type": enum("audio/L24", "audio/L16"), capFormat + "channel_count": obj{"minimum": 1, "maximum": 64},
@@ -617,7 +626,7 @@ func receiverFormats(kind string) obj {
 	}
 	var sets []obj
 	var types []string
-	if tr10JXS {
+	if jxs {
 		types = append(types, "video/jxsv")
 		for _, s := range []obj{picture("video/jxsv", "YCbCr-4:2:2", 10), picture("video/jxsv", "RGB", 8)} {
 			s[capFormat+"profile"] = enum("High444.12", "Main444.12", "Main422.10", "Light422.10")

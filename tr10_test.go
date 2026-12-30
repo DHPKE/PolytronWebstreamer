@@ -290,3 +290,86 @@ func TestTR10Colorimetry(t *testing.T) {
 		t.Error("RGB:", a)
 	}
 }
+
+// A server sends JPEG XS or receives it, never both.
+func TestJXSOneWay(t *testing.T) {
+	_, m := testNMOS(t)
+	was := tr10JXS
+	tr10JXS = true
+	defer func() { tr10JXS = was }()
+	sdp := func(codec string) string {
+		cfg, f := m.store.get(), tr10Format{1920, 1080, 50, 1}
+		c := cfg.Channels[0]
+		c.TR10.Video, c.TR10.VideoGroup = codec, "239.1.2.3:5004"
+		v, _ := tr10Describe(cfg, c, f, tr10Expect(c.TR10, f))
+		return buildSDP(*v)
+	}
+	set := func(video string, off bool, in string) error {
+		return m.store.update(func(c *Config) error {
+			was := slices.Clone(c.Channels)
+			c.Channels[0].TR10.Video, c.Channels[0].TR10.VideoOff = video, off
+			c.Channels[1].TR10In.Video = TR10Receive{SDP: in}
+			return checkChange(c, was)
+		})
+	}
+	jxs, h264 := sdp("jxs"), sdp("h264")
+	if s, err := tr10Stream(jxs, "video"); err != nil || s.Codec != "jxs" {
+		t.Fatal(s, err)
+	}
+	for _, x := range []struct {
+		video string
+		off   bool
+		in    string
+		ok    bool
+	}{{"jxs", false, "", true}, {"jxs", false, h264, true}, {"jxs", false, jxs, false}, {"jxs", true, jxs, true}, {"jxs", false, jxs, false}, {"h264", false, jxs, true}, {"jxs", false, jxs, false}, {"raw", false, jxs, true}, {"jxs", false, "", true}} {
+		if err := set(x.video, x.off, x.in); (err == nil) != x.ok {
+			t.Errorf("%s off %v, receiving %d bytes: %v", x.video, x.off, len(x.in), err)
+		}
+	}
+	b := tr10Backend{m, "node"}
+	offers := func() bool {
+		return strings.Contains(string(must(json.Marshal(receiverCaps(b.Receivers()[0])))), "jxsv")
+	}
+	info := must(tr10Stream(jxs, "video"))
+	if offers() || b.Receivers()[0].refuses(info) == nil {
+		t.Error("JPEG XS is offered to receive while the server sends it")
+	}
+	set("h264", false, "")
+	if !offers() || b.Receivers()[0].refuses(info) != nil {
+		t.Error("JPEG XS cannot be received although nothing sends it")
+	}
+	// A controller had the sender changed to JPEG XS.
+	id := b.sender(m.store.get().Channels[0], "video")
+	m.tr10.mu.Lock()
+	s := m.tr10.get("cam")
+	s.kind, s.format, s.instead = "jxs", "1920x1080@50", tr10Choice(m.store.get().Channels[0].TR10)
+	m.tr10.mu.Unlock()
+	if m.jxsSender(m.store.get()) == "" || offers() {
+		t.Error("a sender changed by a controller does not count")
+	}
+	m.tr10.mu.Lock()
+	s.kind = ""
+	m.tr10.mu.Unlock()
+	kinds := func() (list []string) {
+		for _, f := range b.Formats(id) {
+			list = append(list, f.Codec)
+		}
+		return list
+	}
+	if !slices.Contains(kinds(), "jxs") {
+		t.Error("JPEG XS is not offered to send: ", kinds())
+	}
+	set("h264", false, jxs)
+	if slices.Contains(kinds(), "jxs") {
+		t.Error("JPEG XS is offered to send while the server receives it")
+	}
+	// Settings from before the rule block nothing.
+	m.store.update(func(c *Config) error { c.Channels[0].TR10.Video = "jxs"; return nil })
+	if err := m.store.update(func(c *Config) error {
+		was := slices.Clone(c.Channels)
+		c.Channels[0].Name = "New name"
+		return checkChange(c, was)
+	}); err != nil {
+		t.Error(err)
+	}
+}
