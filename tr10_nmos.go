@@ -52,22 +52,20 @@ func (b tr10Backend) Senders() []NMOSSender {
 		if !c.Enabled || !c.TR10.any() {
 			continue
 		}
-		v, a := b.m.tr10.describe(cfg, c)
+		streams := b.m.tr10.describe(cfg, c)
 		live := b.m.tr10.live(c.ID)
 		two := tr10Second(cfg) != ""
-		add := func(i *StreamInfo, kind string, off bool, paths [2]bool) {
-			if !two {
-				paths = [2]bool{}
+		for _, kind := range tr10Kinds {
+			i, set := streams[kind], c.TR10.of(kind)
+			if i == nil || i.Encrypted && cfg.TR10.secret(i.Privacy.KeyID) == "" {
+				continue // one without its key cannot be sent, and must not look like one that is not encrypted
 			}
-			if i != nil {
-				if i.Encrypted && cfg.TR10.secret(i.Privacy.KeyID) == "" {
-					return // it cannot be sent, and must not look like one that is not encrypted
-				}
-				list = append(list, NMOSSender{ID: b.sender(c, kind), Key: c.ID + "/" + kind, Label: c.Name, Role: tr10Roles[kind], Info: *i, Off: paths, On: !off, Input: live, Route: c.routeOut()})
+			s := NMOSSender{ID: b.sender(c, kind), Key: c.ID + "/" + kind, Label: c.Name, Role: tr10Roles[kind], Info: *i, On: !*set.off, Input: live, Route: c.routeOut()}
+			if two {
+				s.Off = *set.pathOff
 			}
+			list = append(list, s)
 		}
-		add(v, "video", c.TR10.VideoOff, c.TR10.VideoPathOff)
-		add(a, "audio", c.TR10.AudioOff, c.TR10.AudioPathOff)
 	}
 	return list
 }
@@ -80,11 +78,8 @@ func (b tr10Backend) Receivers() []NMOSReceiver {
 		if !c.Enabled || c.URL != tr10Scheme {
 			continue
 		}
-		for _, kind := range []string{"video", "audio"} {
-			t := c.TR10In.Video
-			if kind == "audio" {
-				t = c.TR10In.Audio
-			}
+		for _, kind := range tr10Kinds {
+			t := c.TR10In.of(kind)
 			r := NMOSReceiver{ID: b.receiver(c, kind), Key: c.ID + "/" + kind, Label: c.Name, Kind: kind, Role: tr10Roles[kind], JXS: tr10JXS && !sendsJXS,
 				On: !t.Off && (t.SDP != "" || t.Group != "" || two && t.Group2 != ""), SDP: t.SDP, Sender: t.Sender, Route: c.routeIn()}
 			if c.TR10In.Encrypted {
@@ -146,26 +141,32 @@ func (b tr10Backend) change(match func(c Channel) bool, input, on bool, fn func(
 	return err
 }
 
-func (b tr10Backend) SetSender(id string, places []NMOSPlace, on bool) error {
-	video := false
-	return b.change(func(c Channel) bool {
-		video = b.sender(c, "video") == id
-		return video || b.sender(c, "audio") == id
-	}, false, on, func(c *Channel) error {
-		o := &c.TR10
-		groups, off, paths := []*string{&o.AudioGroup, &o.AudioGroup2}, &o.AudioOff, &o.AudioPathOff
-		if video {
-			groups, off, paths = []*string{&o.VideoGroup, &o.VideoGroup2}, &o.VideoOff, &o.VideoPathOff
+// kindOf finds the kind of the stream an ID belongs to, empty: it is not one of this channel.
+func kindOf(c Channel, id string, name func(c Channel, kind string) string) string {
+	for _, kind := range tr10Kinds {
+		if name(c, kind) == id {
+			return kind
 		}
-		*off = !on
+	}
+	return ""
+}
+
+func (b tr10Backend) SetSender(id string, places []NMOSPlace, on bool) error {
+	kind := ""
+	return b.change(func(c Channel) bool {
+		kind = kindOf(c, id, b.sender)
+		return kind != ""
+	}, false, on, func(c *Channel) error {
+		set := c.TR10.of(kind)
+		*set.off = !on
 		for i, p := range places {
 			if p.Group != "" {
-				*groups[i] = fmt.Sprintf("%s:%d", p.Group, p.Port)
-			} else if host, _, ok := strings.Cut(*groups[i], ":"); ok {
-				*groups[i] = fmt.Sprintf("%s:%d", host, p.Port) // "auto" keeps the group it has
+				*set.groups[i] = fmt.Sprintf("%s:%d", p.Group, p.Port)
+			} else if host, _, ok := strings.Cut(*set.groups[i], ":"); ok {
+				*set.groups[i] = fmt.Sprintf("%s:%d", host, p.Port) // "auto" keeps the group it has
 			}
 			if len(places) > 1 {
-				paths[i] = on && p.Off
+				set.pathOff[i] = on && p.Off
 			}
 		}
 		return nil
@@ -173,16 +174,12 @@ func (b tr10Backend) SetSender(id string, places []NMOSPlace, on bool) error {
 }
 
 func (b tr10Backend) SetReceiver(id string, r TR10Receive) error {
-	video := false
+	kind := ""
 	return b.change(func(c Channel) bool {
-		video = b.receiver(c, "video") == id
-		return video || b.receiver(c, "audio") == id
+		kind = kindOf(c, id, b.receiver)
+		return kind != ""
 	}, true, !r.Off, func(c *Channel) error {
-		if video {
-			c.TR10In.Video = r
-		} else {
-			c.TR10In.Audio = r
-		}
+		*c.TR10In.of(kind) = r
 		return nil
 	})
 }
@@ -251,7 +248,7 @@ func (b tr10Backend) Formats(id string) []StreamInfo {
 	if !ok {
 		return nil
 	}
-	now, _ := b.m.tr10.describe(cfg, c)
+	now := b.m.tr10.describe(cfg, c)["video"]
 	if now == nil {
 		return nil
 	}
@@ -274,9 +271,8 @@ func (b tr10Backend) Formats(id string) []StreamInfo {
 				x.TR10 = o
 				facts := tr10Expect(o, f)
 				facts.colorimetry, facts.tcs = now.Colorimetry, now.TCS
-				v, _ := tr10Describe(cfg, x, f, facts)
 				seen[kind+f.String()] = true
-				list = append(list, *v)
+				list = append(list, *tr10Describe(cfg, x, f, facts)["video"])
 			}
 		}
 	}

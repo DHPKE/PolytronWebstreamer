@@ -26,11 +26,6 @@ import (
 	"sync"
 )
 
-const (
-	secondTR10VideoGroup = "239.255.41.1"
-	secondTR10AudioGroup = "239.255.51.1"
-)
-
 // tr10Second is the address of the second port, empty: there is none.
 func tr10Second(cfg Config) string {
 	if cfg.MulticastIP == "" {
@@ -89,12 +84,15 @@ func secondPortChanged(c *Config, was Config) error {
 	for i := range c.Channels {
 		ch := &c.Channels[i]
 		if !now { // hidden from now on, so it must not hold groups or switch anything off
-			o := &ch.TR10
-			o.VideoGroup2, o.AudioGroup2, o.VideoPathOff, o.AudioPathOff = "", "", [2]bool{}, [2]bool{}
+			for _, kind := range tr10Kinds {
+				s := ch.TR10.of(kind)
+				*s.groups[1], *s.pathOff = "", [2]bool{}
+			}
 			continue
 		}
 		// What a controller connected while there was one port.
-		for kind, t := range map[string]*TR10Receive{"video": &ch.TR10In.Video, "audio": &ch.TR10In.Audio} {
+		for _, kind := range tr10Kinds {
+			t := ch.TR10In.of(kind)
 			s, err := tr10Stream(t.SDP, kind)
 			if err == nil && s.Path2.Group != "" && t.Group2 == "" && t.Source == s.Source && t.Group == net.JoinHostPort(s.Group, strconv.Itoa(s.Port)) {
 				t.Group2, t.Source2 = net.JoinHostPort(s.Path2.Group, strconv.Itoa(s.Path2.Port)), s.Path2.Source
@@ -175,7 +173,9 @@ func tr10Ports(cfg Config) []string {
 }
 
 // tr10SendTo are the helper's options for where a stream goes.
-func tr10SendTo(cfg Config, kind, group, group2 string, off [2]bool) (args []string) {
+func tr10SendTo(cfg Config, kind string, o TR10Output) (args []string) {
+	s := o.of(kind)
+	group, group2, off := *s.groups[0], *s.groups[1], *s.pathOff
 	if tr10Second(cfg) == "" {
 		group2, off = "", [2]bool{}
 	}
@@ -281,7 +281,7 @@ func (w *pathWatch) view(linked [2]bool) *PathStatus {
 
 func (w *pathWatch) sum(linked [2]bool) *PathStatus {
 	s := &PathStatus{OK: linked, Protected: linked[0] && linked[1]}
-	for _, kind := range []string{"video", "audio"} {
+	for _, kind := range tr10Kinds {
 		e, ok := w.last[kind]
 		if !ok {
 			continue

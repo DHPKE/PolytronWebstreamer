@@ -660,11 +660,10 @@ func (s *Server) changeChannel(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			// What a controller set belongs to the description it brought.
-			if old := c.Channels[i].TR10In; n.TR10In.Video.SDP != old.Video.SDP {
-				n.TR10In.Video.Privacy, n.TR10In.Video.PathOff = Privacy{}, [2]bool{}
-			}
-			if old := c.Channels[i].TR10In; n.TR10In.Audio.SDP != old.Audio.SDP {
-				n.TR10In.Audio.Privacy, n.TR10In.Audio.PathOff = Privacy{}, [2]bool{}
+			for _, kind := range tr10Kinds {
+				if t := n.TR10In.of(kind); t.SDP != c.Channels[i].TR10In.of(kind).SDP {
+					t.Privacy, t.PathOff = Privacy{}, [2]bool{}
+				}
 			}
 			if err := n.TR10In.refuseNew(c.Channels[i].TR10In, c.TR10.keyIDs()); err != nil {
 				return err

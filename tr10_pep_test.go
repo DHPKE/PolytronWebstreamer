@@ -150,11 +150,11 @@ func TestEncryptedSender(t *testing.T) {
 	_, m := testPEP(t)
 	cfg := m.store.get()
 	c := cfg.Channels[0]
-	v, a := m.tr10.describe(cfg, c)
+	v, a := pair(m.tr10.describe(cfg, c))
 	if !v.Encrypted || !a.Encrypted || v.Privacy.IV == a.Privacy.IV || v.Privacy.KeyID != testKeyID {
 		t.Fatalf("%+v %+v", v, a)
 	}
-	args, err := m.tr10.sendKeys(cfg, c, "video", "audio")
+	args, err := m.tr10.sendKeys(cfg, c)
 	if err != nil || len(args) != 4 || args[0] != "--video-key" {
 		t.Fatal(args, err)
 	}
@@ -166,7 +166,7 @@ func TestEncryptedSender(t *testing.T) {
 	// The helper notes how far it has counted; starting it again must not undo that.
 	os.WriteFile(args[1], []byte("counted"), 0o600)
 	mark := m.tr10.sendMark(cfg, c)
-	again, _ := m.tr10.sendKeys(cfg, c, "video", "audio")
+	again, _ := m.tr10.sendKeys(cfg, c)
 	if b, _ := os.ReadFile(args[1]); string(b) != "counted" || again[1] != args[1] || m.tr10.sendMark(cfg, c) != mark {
 		t.Error("a new start changed the key file")
 	}
@@ -182,27 +182,27 @@ func TestEncryptedSender(t *testing.T) {
 		},
 	} {
 		change()
-		w, _ := m.tr10.describe(cfg, c)
-		now, err := m.tr10.sendKeys(cfg, c, "video")
+		w := m.tr10.describe(cfg, c)["video"]
+		now, err := m.tr10.sendKeys(cfg, c)
 		if seen[w.Privacy.KeyVersion] || err != nil || now[1] == args[1] || m.tr10.sendMark(cfg, c) == mark {
 			t.Error(i, w.Privacy, now, err)
 		}
 		seen[w.Privacy.KeyVersion], mark = true, m.tr10.sendMark(cfg, c)
 	}
-	if left, _ := filepath.Glob(filepath.Join(pepDir, "out-*")); len(left) != 1 { // the sound has not started again
+	if left, _ := filepath.Glob(filepath.Join(pepDir, "out-*")); len(left) != 2 { // one for each stream
 		t.Error("old key files stay:", left)
 	}
 	// Whatever is missing, nothing goes out in clear.
 	cfg.TR10.Keys = nil
-	if _, err := m.tr10.sendKeys(cfg, c, "video"); err == nil {
+	if _, err := m.tr10.sendKeys(cfg, c); err == nil {
 		t.Error("sending without the key")
 	}
 	tr10PEP = false
-	if _, err := m.tr10.sendKeys(cfg, c, "video"); err == nil {
+	if _, err := m.tr10.sendKeys(cfg, c); err == nil {
 		t.Error("sending with a helper that cannot encrypt")
 	}
 	c.TR10.KeyID = ""
-	if args, err := m.tr10.sendKeys(cfg, c, "video"); err != nil || args != nil {
+	if args, err := m.tr10.sendKeys(cfg, c); err != nil || args != nil {
 		t.Error(args, err)
 	}
 }
@@ -223,7 +223,7 @@ func TestEncryptionSurvivesRestart(t *testing.T) {
 			t.Fatal(err)
 		}
 		s := &tr10Senders{}
-		args, err := s.sendKeys(cfg, c, "video")
+		args, err := s.sendKeys(cfg, c)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -328,15 +328,15 @@ func TestEncryptionOldSettings(t *testing.T) {
 	m.tr10.now = m.store.get
 	old := m.store.get()
 	old.Channels[0].TR10.VideoOff = true
-	was, _ := m.tr10.describe(m.store.get(), m.store.get().Channels[0])
+	was := m.tr10.describe(m.store.get(), m.store.get().Channels[0])["video"]
 	version := was.Privacy.KeyVersion
 	m.tr10.sendMark(old, old.Channels[0])
-	if now, _ := m.tr10.describe(m.store.get(), m.store.get().Channels[0]); now.Privacy.KeyVersion != version {
+	if now := m.tr10.describe(m.store.get(), m.store.get().Channels[0])["video"]; now.Privacy.KeyVersion != version {
 		t.Error("an old state of the settings gave the stream a new key")
 	}
 	old = m.store.get()
 	m.store.update(func(c *Config) error { c.Channels[0].TR10.KeyID = ""; return nil })
-	if args, err := m.tr10.sendKeys(old, old.Channels[0], "video"); err == nil {
+	if args, err := m.tr10.sendKeys(old, old.Channels[0]); err == nil {
 		t.Error(args)
 	}
 	// Channels that are gone are forgotten, those that are there not.
@@ -499,9 +499,9 @@ func TestKeysStayHidden(t *testing.T) {
 		_, texts[e] = ask(t, n, "GET", nmosConnect+"/single/senders/"+nmosID(n.cfg.NodeID, "sender/cam/video")+"/"+e, "")
 	}
 	cfg := m.store.get()
-	v, _ := m.tr10.describe(cfg, cfg.Channels[0])
+	v := m.tr10.describe(cfg, cfg.Channels[0])["video"]
 	key, _ := v.Privacy.key(testSecret)
-	args, _ := m.tr10.sendKeys(cfg, cfg.Channels[0], "video", "audio")
+	args, _ := m.tr10.sendKeys(cfg, cfg.Channels[0])
 	texts["arguments"] = strings.Join(args, " ")
 	for name, text := range texts {
 		if strings.Contains(strings.ToLower(text), testSecret) || strings.Contains(text, key) {

@@ -51,7 +51,7 @@ func TestTR10Coded(t *testing.T) {
 		if err := checkTR10(&c); err != nil {
 			t.Error(err)
 		}
-		v, _ := tr10Describe(cfg, c, f, tr10Expect(c.TR10, f))
+		v := tr10Describe(cfg, c, f, tr10Expect(c.TR10, f))["video"]
 		if v.Depth != 8 || v.Sampling != "YCbCr-4:2:0" || v.Profile == "" || v.BitrateKbit != tr10Kbit(c.TR10, f) || codestreamKbit(*v) != tr10CodedKbit(c.TR10, f) {
 			t.Errorf("%+v", v)
 		}

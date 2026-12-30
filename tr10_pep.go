@@ -264,7 +264,8 @@ func checkKeys(cfg *Config) error {
 		if len(cfg.TR10.Keys) == 0 {
 			return fmt.Errorf("%s: receiving encrypted streams needs a key, add one in the settings under TR-10", c.Name)
 		}
-		for kind, x := range map[string]TR10Receive{"video": c.TR10In.Video, "audio": c.TR10In.Audio} {
+		for _, kind := range tr10Kinds {
+			x := c.TR10In.of(kind)
 			if s, err := x.stream(kind); err == nil && s.Encrypted && !x.Off && cfg.TR10.secret(s.Privacy.KeyID) == "" {
 				return fmt.Errorf("%s: it receives a stream with the key %s", c.Name, s.Privacy.KeyID)
 			}
@@ -446,9 +447,12 @@ func inputKeys(cfg Config, c Channel) string {
 	if !c.TR10In.Encrypted {
 		return ""
 	}
-	v, _ := c.TR10In.Video.stream("video")
-	a, _ := c.TR10In.Audio.stream("audio")
-	return cfg.keyMark(v.Privacy.KeyID, a.Privacy.KeyID)
+	var ids []string
+	for _, kind := range tr10Kinds {
+		s, _ := c.TR10In.of(kind).stream(kind)
+		ids = append(ids, s.Privacy.KeyID)
+	}
+	return cfg.keyMark(ids...)
 }
 
 // pepSender is the encryption of one stream this server sends.
@@ -472,7 +476,10 @@ func (t *tr10Senders) current(cfg Config, c Channel) (Config, Channel) {
 	cfg = t.now()
 	if i := slices.IndexFunc(cfg.Channels, func(o Channel) bool { return o.ID == c.ID }); i >= 0 {
 		o := cfg.Channels[i].TR10
-		c.TR10.KeyID, c.TR10.VideoOff, c.TR10.AudioOff = o.KeyID, o.VideoOff, o.AudioOff
+		c.TR10.KeyID = o.KeyID
+		for _, kind := range tr10Kinds {
+			*c.TR10.of(kind).off = *o.of(kind).off
+		}
 	}
 	return cfg, c
 }
@@ -492,7 +499,7 @@ func (t *tr10Senders) privacy(cfg Config, c Channel, kind string) (Privacy, *pep
 		pepKept.Streams[id] = p
 	}
 	was := *p
-	on := kind == "video" && !c.TR10.VideoOff || kind == "audio" && !c.TR10.AudioOff
+	on := !*c.TR10.of(kind).off
 	lost := false // nobody knows any more how far the helper has counted
 	if p.written {
 		_, err := os.Lstat(filepath.Join(pepDir, p.file))
@@ -526,17 +533,20 @@ func (t *tr10Senders) privacy(cfg Config, c Channel, kind string) (Privacy, *pep
 }
 
 // encrypt completes the descriptions of a channel's streams. t.mu is held.
-func (t *tr10Senders) encrypt(cfg Config, c Channel, list ...*StreamInfo) {
-	for _, i := range list {
-		if i != nil && c.TR10.KeyID != "" {
+func (t *tr10Senders) encrypt(cfg Config, c Channel, list map[string]*StreamInfo) {
+	if c.TR10.KeyID == "" {
+		return
+	}
+	for _, kind := range tr10Kinds {
+		if i := list[kind]; i != nil {
 			i.Encrypted = true
-			i.Privacy, _ = t.privacy(cfg, c, i.Kind)
+			i.Privacy, _ = t.privacy(cfg, c, kind)
 		}
 	}
 }
 
 // sendKeys gives the helper's options for the streams of a channel that are on.
-func (t *tr10Senders) sendKeys(cfg Config, c Channel, kinds ...string) ([]string, error) {
+func (t *tr10Senders) sendKeys(cfg Config, c Channel) ([]string, error) {
 	if c.TR10.KeyID == "" {
 		return nil, nil
 	}
@@ -545,12 +555,15 @@ func (t *tr10Senders) sendKeys(cfg Config, c Channel, kinds ...string) ([]string
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	asked := c.TR10.KeyID
-	if cfg, c = t.current(cfg, c); c.TR10.KeyID != asked {
+	asked := c.TR10
+	if cfg, c = t.current(cfg, c); c.TR10.KeyID != asked.KeyID {
 		return nil, errors.New("the key of this output has just been changed")
 	}
 	var args []string
-	for _, kind := range kinds {
+	for _, kind := range tr10Kinds {
+		if !asked.of(kind).on() {
+			continue
+		}
 		p, s := t.privacy(cfg, c, kind)
 		secret := cfg.TR10.secret(c.TR10.KeyID)
 		if secret == "" {
@@ -577,9 +590,12 @@ func (t *tr10Senders) sendMark(cfg Config, c Channel) string {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	v, _ := t.privacy(cfg, c, "video")
-	a, _ := t.privacy(cfg, c, "audio")
-	return v.KeyVersion + a.KeyVersion
+	mark := ""
+	for _, kind := range tr10Kinds {
+		p, _ := t.privacy(cfg, c, kind)
+		mark += p.KeyVersion
+	}
+	return mark
 }
 
 func randomBytes(n int) []byte {

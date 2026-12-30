@@ -9,6 +9,10 @@ import (
 	"testing"
 )
 
+func pair(list map[string]*StreamInfo) (video, audio *StreamInfo) {
+	return list["video"], list["audio"]
+}
+
 func TestTR10Format(t *testing.T) {
 	for _, x := range []struct {
 		set  string
@@ -45,7 +49,7 @@ func TestTR10Channels(t *testing.T) {
 		t.Errorf("groups: %+v %+v", list[0].TR10, list[1].TR10)
 	}
 	cfg := Config{MulticastIP: "192.0.2.1"}
-	v, a := tr10Describe(cfg, list[0], tr10Format{1920, 1080, 60, 1}, tr10Facts{ppih: 0x4a40, plev: 0x1008, kbit: 513000})
+	v, a := pair(tr10Describe(cfg, list[0], tr10Format{1920, 1080, 60, 1}, tr10Facts{ppih: 0x4a40, plev: 0x1008, kbit: 513000}))
 	if v.Profile != "High444.12" || v.Level != "2k-1" || v.Sublevel != "Sublev6bpp" || a.Codec != "L24" {
 		t.Errorf("%+v %+v", v, a)
 	}
@@ -82,30 +86,30 @@ func TestTR10Descriptions(t *testing.T) {
 	var m Manager
 	cfg := Config{MulticastIP: "192.0.2.1"}
 	c := Channel{ID: "a", Name: "A", TR10: TR10Output{Video: "jxs", VideoGroup: "239.255.40.1:5004", Audio: true, AudioGroup: "239.255.50.1:5005"}}
-	if v, a := m.tr10.describe(cfg, c); v != nil || a != nil {
+	if v, a := pair(m.tr10.describe(cfg, c)); v != nil || a != nil {
 		t.Error("nothing is known before the channel had an input")
 	}
 	m.tr10Source("a", Program{Height: 1080, FPS: 50})
-	v, a := m.tr10.describe(cfg, c)
+	v, a := pair(m.tr10.describe(cfg, c))
 	// What the helper reports for this picture (measured).
 	if v.BitrateKbit != 427505 || v.Level != "2k-1" || v.Sublevel != "Sublev4bpp" || a.Port != 5005 {
 		t.Errorf("%+v %+v", v, a)
 	}
-	if w, _ := m.tr10.describe(cfg, c); w.SessionVersion != v.SessionVersion || w.SessionVersion == 0 {
+	if w := m.tr10.describe(cfg, c)["video"]; w.SessionVersion != v.SessionVersion || w.SessionVersion == 0 {
 		t.Error("the version must stay when nothing changed")
 	}
 	c.TR10.Format = "1280x720@50"
-	if w, b := m.tr10.describe(cfg, c); w.SessionVersion == v.SessionVersion || w.Level != "1k-1" || b.SessionVersion != a.SessionVersion {
+	if w, b := pair(m.tr10.describe(cfg, c)); w.SessionVersion == v.SessionVersion || w.Level != "1k-1" || b.SessionVersion != a.SessionVersion {
 		t.Errorf("only the picture changed: %+v", w)
 	}
 	// The helper measures a little more than was worked out; for uncompressed pictures the text does not say it.
 	c.TR10.Video = "raw"
-	v, _ = m.tr10.describe(cfg, c)
+	v = m.tr10.describe(cfg, c)["video"]
 	text := buildSDP(*v)
 	s := m.tr10.get("a")
 	s.of = tr10Of(c.TR10, tr10FormatOf(c.TR10, *s.input))
 	s.facts = tr10Facts{kbit: v.BitrateKbit + 7}
-	if w, _ := m.tr10.describe(cfg, c); buildSDP(*w) != text || w.BitrateKbit != v.BitrateKbit+7 {
+	if w := m.tr10.describe(cfg, c)["video"]; buildSDP(*w) != text || w.BitrateKbit != v.BitrateKbit+7 {
 		t.Errorf("%+v", w)
 	}
 }
@@ -281,7 +285,7 @@ func TestTR10Colorimetry(t *testing.T) {
 	}
 	m := &Manager{}
 	m.tr10.get("a").input = &Program{Height: 1080, FPS: 50, Colour: "bt2020nc", Transfer: "HLG"}
-	v, _ := m.tr10.describe(Config{MulticastIP: "192.0.2.1"}, Channel{ID: "a", Name: "A", TR10: TR10Output{Video: "jxs", VideoGroup: "239.1.1.1:5004"}})
+	v := m.tr10.describe(Config{MulticastIP: "192.0.2.1"}, Channel{ID: "a", Name: "A", TR10: TR10Output{Video: "jxs", VideoGroup: "239.1.1.1:5004"}})["video"]
 	if s, err := tr10Stream(buildSDP(*v), "video"); err != nil || s.Colorimetry != "BT2100" || tr10Transfer(s) != "HLG" {
 		t.Errorf("%+v %v", s, err)
 	}
@@ -301,7 +305,7 @@ func TestJXSOneWay(t *testing.T) {
 		cfg, f := m.store.get(), tr10Format{1920, 1080, 50, 1}
 		c := cfg.Channels[0]
 		c.TR10.Video, c.TR10.VideoGroup = codec, "239.1.2.3:5004"
-		v, _ := tr10Describe(cfg, c, f, tr10Expect(c.TR10, f))
+		v := tr10Describe(cfg, c, f, tr10Expect(c.TR10, f))["video"]
 		return buildSDP(*v)
 	}
 	set := func(video string, off bool, in string) error {

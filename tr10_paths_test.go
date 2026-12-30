@@ -176,10 +176,11 @@ func TestTwoPorts(t *testing.T) {
 	if s, err := in.use(cfg, "video"); err != nil || s.Path2.Port != 6000 || s.Path2.Source != "" || s.Group != "" || s.Path2.Payload != 96 {
 		t.Error("only path 2:", s, err)
 	}
-	if args := tr10SendTo(cfg, "video", "239.1.1.1:5004", "239.1.1.2:5004", [2]bool{true, false}); !slices.Equal(args, []string{"--video-group2", "239.1.1.2:5004"}) {
+	out := TR10Output{VideoGroup: "239.1.1.1:5004", VideoGroup2: "239.1.1.2:5004", VideoPathOff: [2]bool{true, false}}
+	if args := tr10SendTo(cfg, "video", out); !slices.Equal(args, []string{"--video-group2", "239.1.1.2:5004"}) {
 		t.Error(args)
 	}
-	if args := tr10SendTo(Config{}, "video", "239.1.1.1:5004", "239.1.1.2:5004", [2]bool{true, false}); !slices.Equal(args, []string{"--video-group", "239.1.1.1:5004"}) {
+	if args := tr10SendTo(Config{}, "video", out); !slices.Equal(args, []string{"--video-group", "239.1.1.1:5004"}) {
 		t.Error(args)
 	}
 }
@@ -449,7 +450,7 @@ func TestPortsThatFail(t *testing.T) {
 	service := &nmosService{m: m}
 	look := func() (NMOSConfig, string) {
 		cfg := m.store.get()
-		v, _ := m.tr10.describe(cfg, cfg.Channels[0])
+		v := m.tr10.describe(cfg, cfg.Channels[0])["video"]
 		c, on := service.config()
 		if !on {
 			t.Error("the node stops")

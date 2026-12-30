@@ -133,13 +133,13 @@ func checkMulticast(channels []Channel, second bool) error {
 	}
 	claim := func(c Channel, g string) error {
 		// NMOS controllers may choose odd ports for TR-10 streams.
-		o := c.TR10
-		ip, port, err := splitGroup(g, slices.Contains([]string{o.VideoGroup, o.AudioGroup, o.VideoGroup2, o.AudioGroup2}, g))
+		tr10 := slices.Contains(c.TR10.groups(), g)
+		ip, port, err := splitGroup(g, tr10)
 		if err != nil {
 			return fmt.Errorf("%s: %v", c.Name, err)
 		}
 		ports := []int{port, port + 1}
-		if o.FEC && slices.Contains([]string{o.VideoGroup, o.AudioGroup, o.VideoGroup2, o.AudioGroup2}, g) {
+		if c.TR10.FEC && tr10 {
 			if ports = append(ports, port+2); port > 65533 {
 				return fmt.Errorf("%s: with error correction the port can be at most 65533", c.Name)
 			}
@@ -162,7 +162,7 @@ func checkMulticast(channels []Channel, second bool) error {
 		return nil
 	}
 	for _, c := range channels {
-		for _, g := range []string{c.Multicast.Group, c.Multicast.AudioGroup, c.TR10.VideoGroup, c.TR10.AudioGroup, c.TR10.VideoGroup2, c.TR10.AudioGroup2} {
+		for _, g := range append([]string{c.Multicast.Group, c.Multicast.AudioGroup}, c.TR10.groups()...) {
 			if g != "" {
 				if err := claim(c, g); err != nil {
 					return err
@@ -189,22 +189,14 @@ func checkMulticast(channels []Channel, second bool) error {
 			m.AudioGroup = next(firstAudioGroup)
 			claim(channels[i], m.AudioGroup)
 		}
-		o := &channels[i].TR10
-		if o.Video != "" && o.VideoGroup == "" {
-			o.VideoGroup = next(firstTR10VideoGroup)
-			claim(channels[i], o.VideoGroup)
-		}
-		if o.Audio && o.AudioGroup == "" {
-			o.AudioGroup = next(firstTR10AudioGroup)
-			claim(channels[i], o.AudioGroup)
-		}
-		if second && o.Video != "" && o.VideoGroup2 == "" {
-			o.VideoGroup2 = next(secondTR10VideoGroup)
-			claim(channels[i], o.VideoGroup2)
-		}
-		if second && o.Audio && o.AudioGroup2 == "" {
-			o.AudioGroup2 = next(secondTR10AudioGroup)
-			claim(channels[i], o.AudioGroup2)
+		for path := range 2 {
+			for _, kind := range tr10Kinds {
+				s := channels[i].TR10.of(kind)
+				if g := s.groups[path]; s.wanted && *g == "" && (path == 0 || second) {
+					*g = next(tr10FirstGroups[kind][path])
+					claim(channels[i], *g)
+				}
+			}
 		}
 	}
 	return nil

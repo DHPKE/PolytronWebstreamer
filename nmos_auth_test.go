@@ -223,6 +223,7 @@ func TestAccess(t *testing.T) {
 }
 
 func TestAccessIsLogged(t *testing.T) {
+	taiOffset() // says once that the machine does not know it
 	var b bytes.Buffer
 	log.SetOutput(&b)
 	defer log.SetOutput(os.Stderr)

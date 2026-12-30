@@ -90,7 +90,7 @@ func (h *tr10Health) ended(prefix, why string, now time.Time) {
 	why = keyPathPattern.ReplaceAllString(why, "in/***")
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for _, kind := range []string{"video", "audio"} {
+	for _, kind := range tr10Kinds {
 		s := h.get(prefix + kind)
 		s.trouble, s.began, s.failed = why, time.Time{}, s.failed || why != ""
 		if why != "" {
@@ -254,7 +254,8 @@ func (s StreamInfo) paths() [2]bool { return [2]bool{s.Group != "", s.Path2.Grou
 
 // watchInput prepares for the reports about the streams a channel receives.
 func (m *Manager) watchInput(cfg Config, c Channel) {
-	for kind, t := range map[string]TR10Receive{"video": c.TR10In.Video, "audio": c.TR10In.Audio} {
+	for _, kind := range tr10Kinds {
+		t := c.TR10In.of(kind)
 		if s, err := t.use(cfg, kind); err == nil && !t.Off {
 			m.tr10.health.begin(inputPlace(c.ID, kind), s.paths(), time.Now())
 		}
@@ -263,7 +264,8 @@ func (m *Manager) watchInput(cfg Config, c Channel) {
 
 func (m *Manager) watchOutput(cfg Config, c Channel) {
 	second := tr10Second(cfg) != ""
-	for kind, off := range map[string][2]bool{"video": c.TR10.VideoPathOff, "audio": c.TR10.AudioPathOff} {
+	for _, kind := range tr10Kinds {
+		off := *c.TR10.of(kind).pathOff
 		paths := [2]bool{true, false}
 		if second {
 			paths = [2]bool{!off[0], !off[1]}

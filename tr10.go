@@ -140,16 +140,14 @@ func (t TR10Receive) stream(kind string) (StreamInfo, error) {
 
 // refuseNew checks the descriptions that differ from the saved ones.
 func (t TR10Input) refuseNew(old TR10Input, keys []string) error {
-	for _, x := range []struct {
-		kind     string
-		now, was TR10Receive
-	}{{"video", t.Video, old.Video}, {"audio", t.Audio, old.Audio}} {
-		if x.now.SDP == x.was.SDP {
+	for _, kind := range tr10Kinds {
+		now := t.of(kind)
+		if now.SDP == old.of(kind).SDP {
 			continue
 		}
-		if s, err := x.now.stream(x.kind); err == nil {
+		if s, err := now.stream(kind); err == nil {
 			if err := s.refused(t.Encrypted, keys); err != nil {
-				return fmt.Errorf("%s SDP: %v", x.kind, err)
+				return fmt.Errorf("%s SDP: %v", kind, err)
 			}
 		}
 	}
@@ -159,9 +157,6 @@ func (t TR10Input) refuseNew(old TR10Input, keys []string) error {
 const (
 	tr10Scheme = "tr10://"
 	tr10Input  = "@TR10_INPUT@"
-
-	firstTR10VideoGroup = "239.255.40.1"
-	firstTR10AudioGroup = "239.255.50.1"
 )
 
 // Set once by detectTR10 before anything runs, then only read.
@@ -331,7 +326,8 @@ func checkTR10(c *Channel) error {
 		}
 		o.Format = f.String()
 	}
-	for kind, x := range map[string]TR10Receive{"video": c.TR10In.Video, "audio": c.TR10In.Audio} {
+	for _, kind := range tr10Kinds {
+		x := c.TR10In.of(kind)
 		if x.SDP == "" {
 			for _, g := range []string{x.Group, x.Group2} {
 				if _, _, err := splitGroup(g, true); g != "" && err != nil {
@@ -398,8 +394,8 @@ func tr10Groups(c Channel) []string {
 		return nil
 	}
 	var list []string
-	for kind, x := range map[string]TR10Receive{"video": c.TR10In.Video, "audio": c.TR10In.Audio} {
-		if s, err := x.stream(kind); err == nil {
+	for _, kind := range tr10Kinds {
+		if s, err := c.TR10In.of(kind).stream(kind); err == nil {
 			if s.Group != "" {
 				list = append(list, net.JoinHostPort(s.Group, strconv.Itoa(s.Port)))
 			}
@@ -478,9 +474,9 @@ type tr10Senders struct {
 }
 
 type tr10Sender struct {
-	input        *Program // the channel's last input: size and rate follow it
-	live         bool
-	video, audio *StreamInfo
+	input *Program // the channel's last input: size and rate follow it
+	live  bool
+	sent  map[string]*StreamInfo // by kind
 	// An NMOS controller wants another format until it takes that back or the
 	// server starts again (IS-11): the kind of picture and the format.
 	kind, format string
@@ -488,7 +484,6 @@ type tr10Sender struct {
 
 	of    string // the format these reported values belong to
 	facts tr10Facts
-	pep   map[string]*pepSender // video, audio
 }
 
 // tr10Facts is what only the encoder decides about a picture stream.
@@ -533,12 +528,12 @@ func (s *tr10Sender) output(c Channel) TR10Output {
 
 // describe brings the descriptions of a channel up to date. An SDP gets a new
 // version only when it changed.
-func (t *tr10Senders) describe(cfg Config, c Channel) (video, audio *StreamInfo) {
+func (t *tr10Senders) describe(cfg Config, c Channel) map[string]*StreamInfo {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	s := t.get(c.ID)
 	if s.input == nil {
-		return s.video, s.audio // nothing arrived since the server started
+		return s.sent // nothing arrived since the server started
 	}
 	c.TR10 = s.output(c)
 	f := tr10FormatOf(c.TR10, *s.input)
@@ -546,23 +541,19 @@ func (t *tr10Senders) describe(cfg Config, c Channel) (video, audio *StreamInfo)
 	if s.of != tr10Of(c.TR10, f) {
 		facts = tr10Expect(c.TR10, f)
 	}
-	keep := func(old, now *StreamInfo) *StreamInfo {
-		if now == nil {
-			return nil
-		}
-		if old != nil {
+	facts.colorimetry, facts.tcs = tr10Colorimetry(*s.input)
+	list := tr10Describe(cfg, c, f, facts)
+	t.encrypt(cfg, c, list)
+	for kind, now := range list {
+		if old := s.sent[kind]; old != nil {
 			if now.SessionVersion = old.SessionVersion; buildSDP(*now) == buildSDP(*old) {
-				return now // the measured rate may differ, it is not always in the text
+				continue // the measured rate may differ, it is not always in the text
 			}
 		}
 		now.SessionVersion = uint64(time.Now().UnixNano())
-		return now
 	}
-	facts.colorimetry, facts.tcs = tr10Colorimetry(*s.input)
-	v, a := tr10Describe(cfg, c, f, facts)
-	t.encrypt(cfg, c, v, a)
-	s.video, s.audio = keep(s.video, v), keep(s.audio, a)
-	return s.video, s.audio
+	s.sent = list
+	return list
 }
 
 func (t *tr10Senders) kbit(id string) int {
@@ -654,17 +645,23 @@ var jxsProfiles = map[uint16]string{0x4a40: "High444.12", 0x3a40: "Main444.12", 
 var jxsLevels = map[uint16]string{0x04: "1k-1", 0x10: "2k-1", 0x20: "4k-1", 0x24: "4k-2", 0x28: "4k-3", 0x30: "8k-1", 0x34: "8k-2", 0x38: "8k-3", 0x40: "10k-1"}
 var jxsSublevels = map[uint16]string{0x80: "Full", 0x10: "Sublev12bpp", 0x0c: "Sublev9bpp", 0x08: "Sublev6bpp", 0x06: "Sublev4bpp", 0x04: "Sublev3bpp", 0x03: "Sublev2bpp"}
 
-// tr10Describe makes the descriptions of a channel's streams.
-func tr10Describe(cfg Config, c Channel, f tr10Format, x tr10Facts) (video, audio *StreamInfo) {
+// tr10Describe makes the descriptions of a channel's streams, by kind.
+func tr10Describe(cfg Config, c Channel, f tr10Format, x tr10Facts) map[string]*StreamInfo {
 	ip := tr10IP(cfg)
 	mac := tr10MAC(cfg)
 	base := StreamInfo{Name: c.Name, Origin: ip, Source: ip, TTL: multicastTTL(cfg), RefClk: tr10RefClock(mac), MediaClk: "direct=0", TR10: true, FEC: c.TR10.FEC}
+	list := map[string]*StreamInfo{}
+	stream := func(kind, codec string, payload int) *StreamInfo {
+		s, groups := base, c.TR10.of(kind).groups
+		g, port, _ := splitGroup(*groups[0], true)
+		s.Kind, s.Codec, s.Group, s.Port, s.Payload = kind, codec, g.String(), port, payload
+		s.SessionID = uint64(sessionID(c.ID + "/tr10/" + kind))
+		s.secondWay(cfg, *groups[1])
+		list[kind] = &s
+		return &s
+	}
 	if o := c.TR10; o.Video != "" {
-		s := base
-		g, port, _ := splitGroup(o.VideoGroup, true)
-		s.Kind, s.Codec, s.Group, s.Port, s.Payload = "video", o.Video, g.String(), port, videoPayload
-		s.SessionID = uint64(sessionID(c.ID + "/tr10/video"))
-		s.secondWay(cfg, o.VideoGroup2)
+		s := stream("video", o.Video, videoPayload)
 		s.Width, s.Height, s.RateN, s.RateD = f.W, f.H, f.N, f.D
 		s.Sampling, s.Depth, s.Colorimetry, s.TCS, s.Range = "YCbCr-4:2:2", 10, cmp.Or(x.colorimetry, "BT709"), cmp.Or(x.tcs, "SDR"), "NARROW"
 		s.BitrateKbit = x.kbit
@@ -673,26 +670,20 @@ func tr10Describe(cfg Config, c Channel, f tr10Format, x tr10Facts) (video, audi
 		} else if isCoded(o.Video) {
 			s.Sampling, s.Depth = "YCbCr-4:2:0", 8
 			s.ProfileLevelID, s.ProfileID, s.Tier, s.LevelID, s.Compat, s.Constraints = x.profileLevelID, x.profileID, x.tier, x.levelID, x.compat, x.constraints
-			nameCoded(&s)
+			nameCoded(s)
 		}
-		video = &s
 	}
 	if c.TR10.Audio {
-		s := base
-		g, port, _ := splitGroup(c.TR10.AudioGroup, true)
-		s.Kind, s.Codec, s.Group, s.Port, s.Payload = "audio", "L24", g.String(), port, audioPayload
-		s.SessionID = uint64(sessionID(c.ID + "/tr10/audio"))
-		s.secondWay(cfg, c.TR10.AudioGroup2)
+		s := stream("audio", "L24", audioPayload)
 		s.Channels, s.Rate, s.PtimeUS = 2, 48000, 1000
-		audio = &s
 	}
-	return video, audio
+	return list
 }
 
 func (m *Manager) applyTR10(cfg Config, c Channel, r *running) {
 	c.TR10 = m.tr10.output(c)
 	key := ""
-	if o := c.TR10; cfg.TR10.Enabled && tr10Ready && (o.Video != "" && !o.VideoOff || o.Audio && !o.AudioOff) {
+	if o := c.TR10; cfg.TR10.Enabled && tr10Ready && (o.of("video").on() || o.of("audio").on()) {
 		// Only the settings of the second port count, not whether it works: a
 		// new start would interrupt the path that still does.
 		key = fmt.Sprintf("tr10|%v|%s|%+v|%s|%s|%d|%s|%s|%d|%+v|%s|%s", ptp.now(), cfg.Encoder, o, tr10IP(cfg), cfg.TR10.SecondIP, multicastTTL(cfg), c.Name,
@@ -824,7 +815,7 @@ func (m *Manager) tr10Spec(key string, cfg Config, c Channel, r *running) procSp
 			if clock := ptp.now(); clock.Device != "" {
 				args = append(args, "--phc", clock.Device)
 			}
-			picture, sound := o.Video != "" && !o.VideoOff, o.Audio && !o.AudioOff
+			picture, sound := o.of("video").on(), o.of("audio").on()
 			if sound && !r.hasAudio() && !picture {
 				return "", nil, errors.New("the channel has no sound")
 			}
@@ -848,7 +839,7 @@ func (m *Manager) tr10Spec(key string, cfg Config, c Channel, r *running) procSp
 				}
 				args = append(args, "--video", o.Video, "--size", fmt.Sprintf("%dx%d", format.W, format.H),
 					"--rate", fmt.Sprintf("%d/%d", format.N, format.D), "--bpp", fmt.Sprint(o.bpp()))
-				args = append(args, tr10SendTo(cfg, "video", o.VideoGroup, o.VideoGroup2, o.VideoPathOff)...)
+				args = append(args, tr10SendTo(cfg, "video", o)...)
 				colorimetry, tcs := tr10Colorimetry(*info)
 				args = append(args, "--colorimetry", colorimetry, "--tcs", tcs)
 				hw := m.pickEncoder(m.store.get().Encoder)
@@ -886,21 +877,14 @@ func (m *Manager) tr10Spec(key string, cfg Config, c Channel, r *running) procSp
 				if o.FEC {
 					args = append(args, "--audio-fec")
 				}
-				args = append(args, tr10SendTo(cfg, "audio", o.AudioGroup, o.AudioGroup2, o.AudioPathOff)...)
+				args = append(args, tr10SendTo(cfg, "audio", o)...)
 				// Without sound in the channel the helper sends silence.
 				if r.hasAudio() {
 					ff = append(ff, "-map", mapA, "-af", "aresample=async=1000:first_pts=0", "-ac", "2", "-ar", "48000",
 						"-c:a", "pcm_s32le", "-f", "s32le", "pipe:4")
 				}
 			}
-			var kinds []string
-			if picture {
-				kinds = append(kinds, "video")
-			}
-			if sound {
-				kinds = append(kinds, "audio")
-			}
-			keys, err := m.tr10.sendKeys(cfg, c, kinds...)
+			keys, err := m.tr10.sendKeys(cfg, c)
 			if err != nil {
 				return "", nil, err
 			}
@@ -1242,11 +1226,10 @@ func checkChange(c *Config, was []Channel) error {
 func tr10Loop(list []Channel) error {
 	sent := map[string]string{}
 	for _, c := range list {
-		if c.TR10.Video != "" {
-			sent[c.TR10.VideoGroup], sent[c.TR10.VideoGroup2] = c.Name, c.Name
-		}
-		if c.TR10.Audio {
-			sent[c.TR10.AudioGroup], sent[c.TR10.AudioGroup2] = c.Name, c.Name
+		for _, kind := range tr10Kinds {
+			if s := c.TR10.of(kind); s.wanted {
+				sent[*s.groups[0]], sent[*s.groups[1]] = c.Name, c.Name
+			}
 		}
 	}
 	for _, c := range list {
@@ -1283,22 +1266,23 @@ func (t *TR10Config) check() error {
 // tr10Descriptions gives the SDP texts of what a channel sends, to copy them
 // into a receiver without NMOS.
 func (s *Server) tr10Descriptions(w http.ResponseWriter, r *http.Request) {
-	video, audio := s.manager.tr10Sent(r.PathValue("id"))
-	text := func(i *StreamInfo) string {
-		if i == nil {
-			return ""
+	list := s.manager.tr10Sent(r.PathValue("id"))
+	texts := map[string]string{}
+	for _, kind := range tr10Kinds {
+		texts[kind] = ""
+		if i := list[kind]; i != nil {
+			texts[kind] = buildSDP(*i)
 		}
-		return buildSDP(*i)
 	}
-	reply(w, map[string]string{"video": text(video), "audio": text(audio)})
+	reply(w, texts)
 }
 
-func (m *Manager) tr10Sent(id string) (video, audio *StreamInfo) {
+func (m *Manager) tr10Sent(id string) map[string]*StreamInfo {
 	cfg := m.store.get()
 	for _, c := range cfg.Channels {
 		if c.ID == id && c.TR10.any() {
 			return m.tr10.describe(cfg, c)
 		}
 	}
-	return nil, nil
+	return nil
 }
