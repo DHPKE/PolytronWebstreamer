@@ -144,7 +144,7 @@ async function start(id, bug) {
       if (res.ok) info = await res.json();
     } catch {}
     if (mine !== turn) return;
-    if (login) return showLogin(screen, reload);
+    if (login) return showLogin(screen, id, reload);
     if (!info) {
       screen.replaceChildren(el("p", {textContent: "Waiting for the stream…"}));
       playing = null;

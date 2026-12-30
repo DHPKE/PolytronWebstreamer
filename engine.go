@@ -21,10 +21,11 @@ import (
 // Engine runs MediaMTX, which hands the streams to viewers. Nothing outside
 // this file knows which engine is used.
 type Engine struct {
-	store  *Store
-	certs  *Certs
-	dir    string
-	client http.Client // must have a timeout: the manager waits for its answers
+	store        *Store
+	certs        *Certs
+	dir          string
+	checksLogins func(edge string) bool // set by the cluster before anything runs
+	client       http.Client            // must have a timeout: the manager waits for its answers
 
 	hostsMu sync.Mutex
 	hosts   string // the public addresses the engine was given
@@ -191,9 +192,16 @@ func (e *Engine) authorize(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	if !mayUse(e.store.get(), q) {
+	cfg := e.store.get()
+	if edge, ok := strings.CutPrefix(q.User, "edge-"); !mayUse(cfg, q) || ok && q.Query == "" && !e.edgeMayHave(cfg, edge, q.Path) {
 		w.WriteHeader(http.StatusUnauthorized)
 	}
+}
+
+// edgeMayHave keeps a channel with login from edges that would let in anybody.
+func (e *Engine) edgeMayHave(cfg Config, edge, path string) bool {
+	_, id, _ := strings.Cut(path, "/")
+	return !cfg.needsLogin(id) || e.checksLogins(edge)
 }
 
 type authRequest struct{ User, Password, IP, Action, Path, Protocol, Query string }
@@ -443,7 +451,7 @@ func (e *Engine) dropForbidden(ctx context.Context) {
 				ok = !strings.HasPrefix(v.Path, "in/") || mayPublish(cfg, v.Path)
 			case "", "read":
 				edge, isEdge := strings.CutPrefix(v.User, "edge-") // kickFrom is for those
-				ok = isLoopback(v.RemoteAddr) && protocol == "rtsp" || isEdge && findEdge(cfg, edge) != nil && v.Query == "" ||
+				ok = isLoopback(v.RemoteAddr) && protocol == "rtsp" || isEdge && findEdge(cfg, edge) != nil && v.Query == "" && e.edgeMayHave(cfg, edge, v.Path) ||
 					mayWatch(cfg, v.Path, protocol, v.Query)
 			}
 			if !ok {

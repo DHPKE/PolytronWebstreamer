@@ -75,6 +75,8 @@ func TestDropForbidden(t *testing.T) {
 	}
 	var kicked []string
 	e := newEngine(st, nil, "")
+	fresh := true
+	e.checksLogins = func(edge string) bool { return fresh && edge == "e1" }
 	e.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
 		path := strings.TrimPrefix(r.URL.Path, "/v3")
 		if _, id, ok := strings.Cut(path, "/kick/"); ok {
@@ -94,6 +96,9 @@ func TestDropForbidden(t *testing.T) {
 	}
 	want("h2", "r2", "s2")
 	want("h2", "r2", "s2") // as long as they are there
+	fresh = false
+	want("edge", "h2", "r2", "s2") // it cannot know who was removed
+	fresh = true
 	st.update(func(c *Config) error {
 		c.Viewers = append(c.Viewers, Viewer{Name: "B", Key: strings.Repeat("b", 32)})
 		return nil
@@ -102,7 +107,68 @@ func TestDropForbidden(t *testing.T) {
 	st.update(func(c *Config) error { c.Viewers[0].Key = strings.Repeat("c", 32); return nil })
 	want("h1", "h2", "r2", "s2", "t1")
 	st.update(func(c *Config) error { c.Channels[1].Login = false; return nil })
+	fresh = false
 	want()
+}
+
+// What a removed edge or an old session of the owner knows ends with it.
+func TestWatchKeyIsRenewed(t *testing.T) {
+	st := loginStore(t)
+	hash, _ := hashPassword("old-password", "salt")
+	st.update(func(c *Config) error {
+		c.PasswordSalt, c.PasswordHash, c.Edges = "salt", hash, []Edge{{ID: "e1", Key: "k"}}
+		return nil
+	})
+	s := &Server{store: st, sessions: map[string]time.Time{}, cluster: newCluster(st, newEngine(st, nil, ""), nil, nil, "8080", "")}
+	keys := []string{st.get().ownKey()}
+	s.removeEdge(httptest.NewRecorder(), "e1")
+	keys = append(keys, st.get().ownKey())
+	s.changePassword(httptest.NewRecorder(), httptest.NewRequest("PUT", "/", strings.NewReader(`{"current":"old-password","new":"new-password"}`)))
+	keys = append(keys, st.get().ownKey())
+	if slices.Sort(keys); len(slices.Compact(keys)) != 3 {
+		t.Error("the key must change each time")
+	}
+	if !viewerKeyForm.MatchString(keys[0]) {
+		t.Error(keys[0])
+	}
+}
+
+func TestChecksLogins(t *testing.T) {
+	c := newCluster(nil, nil, nil, nil, "8080", "")
+	c.heard("new", "10.0.0.1", nil, true)
+	c.heard("old", "10.0.0.2", nil, false)
+	c.heard("lost", "10.0.0.3", nil, true)
+	c.edges["lost"].seen = time.Now().Add(-3 * time.Minute)
+	if !c.checksLogins("new") || c.checksLogins("old") || c.checksLogins("lost") || c.checksLogins("unknown") {
+		t.Error("only an edge that knows the present viewers gets the channels with login")
+	}
+}
+
+// One address cannot keep the others from signing in.
+func TestGate(t *testing.T) {
+	var g gate
+	hold, held := make(chan bool), make(chan bool, 10)
+	for range 3 {
+		go func() { g.check("10.0.0.1", func() bool { return <-hold }); held <- true }()
+	}
+	for waiting := 0; waiting < 3; time.Sleep(time.Millisecond) {
+		g.mu.Lock()
+		waiting = len(g.waiting)
+		g.mu.Unlock()
+	}
+	if _, err := g.check("10.0.0.1", func() bool { return true }); err == nil {
+		t.Error("too many from one address")
+	}
+	go func() { g.check("10.0.0.2", func() bool { return true }); held <- true }()
+	for range 3 {
+		hold <- true
+	}
+	for range 4 {
+		<-held
+	}
+	if len(g.waiting) != 0 {
+		t.Error(g.waiting)
+	}
 }
 
 func TestViewerAccounts(t *testing.T) {

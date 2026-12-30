@@ -81,10 +81,12 @@ The owner wants the server to run for years without reboots or maintenance, with
 - Owner, December 2026: per channel, off by default (`Channel.Login`); no automatic HTTPS certificates.
 - **One key per viewer, always as `?key=` in the address, in every format** (SRT: `streamid=read:live/<id>:::key=…`). MediaMTX hands the query to `authorize` and lists it with every session, HLS carries it into its sub-playlists. So `mayWatch` decides about new viewers and those already there, and nothing must be remembered: `dropForbidden` runs after every change and every 30 s and ends each session without a good key. Passwords in the RTSP or RTMP sense are not accepted, because the list does not show them.
 - Signing in (`/api/viewer/login`) only hands out the key, in an HttpOnly cookie for a year and in the answer (for a player inside another website, where browsers refuse the cookie). The key is stored as it is: the owner's page makes the addresses with it. A new password makes a new key.
-- `ownKey` lets the administration play such channels; it comes from `engineSecret`. Never make an address with it to give away: it cannot be renewed alone.
-- **Edges** get viewers and channels with login only when they say `logins` in the sync and come over TLS; `pick` leaves the others out for these channels. The nameless entry is the master's `ownKey`. `becomeMaster` forgets them.
+- `ownKey` (`Config.WatchKey`) lets the administration play such channels. It is made anew when an edge is removed or the password changes, because edges and old sessions know it; so never make an address with it to give away. A removed edge also knows the viewers' keys: the question before removing says so.
+- **Edges** get viewers and channels with login only when they say `logins` in the sync and come over TLS; `pick` leaves the others out for these channels. The nameless entry is the master's `ownKey`. `becomeMaster` forgets them. An edge that has not reported for 2 minutes loses these channels (`checksLogins`, decided on the master): with only the web port blocked it would go on with viewers who were removed meanwhile.
 - **An older version ignores `login`: a rollback opens these channels.**
-- `gate` limits guessing; owner and viewers have one each, so that nobody can lock the owner out.
+- `gate` limits guessing: one check at a time, at most three waiting per address. Owner and viewers have one each, so that nobody can lock the owner out.
+- A page that shows the sign-in asks again every 10 s: a screen must recover by itself when the switch is taken back.
+- Reviewed by three readers, each finding checked by another one: 5 fixed.
 - Tested in WSL (master, edge and an edge of an older version in namespaces): with and without key over HLS, WebRTC (WHEP), RTMP, SRT and RTSP on master and edge; 16 players at once, the eight with a renewed key ended within 4 s on both servers, the others went on; no key in any log. Pages in Chromium, WebKit and Firefox.
 
 ### Website (`site.go`, `web/site.*`, `web/frame.*`)

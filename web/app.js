@@ -312,8 +312,11 @@ function openLinks(id) {
   const c = state.channels.find(c => c.id === id), host = location.hostname, o = state.outputs;
   // A channel with login has other addresses for each viewer.
   const viewer = $("#links-viewer select"), names = [...viewer.options].map(v => v.value);
-  if (c.login && names.join("\n") !== state.viewers.map(v => v.name).join("\n"))
+  if (c.login && names.join("\n") !== state.viewers.map(v => v.name).join("\n")) {
+    const chosen = viewer.value;
     viewer.replaceChildren(...state.viewers.map(v => option(v.name, v.name)));
+    if (state.viewers.some(v => v.name === chosen)) viewer.value = chosen;
+  }
   viewer.onchange = () => openLinks(id);
   const key = c.login ? state.viewers.find(v => v.name === viewer.value)?.key : "";
   $("#links-viewer").hidden = !key;
@@ -948,7 +951,7 @@ function edgeRow(e) {
     });
   };
   remove.onclick = () => {
-    if (confirm(`Remove the edge "${name.value}"? Its viewers move to other servers.`))
+    if (confirm(`Remove the edge "${name.value}"? Its viewers move to other servers.` + (state.viewers.length ? " If somebody else gets that machine, also make new addresses for all viewers: it knows the present ones." : "")))
       run(form, remove, "", async () => { await api("DELETE", `/edges/${encodeURIComponent(e.id)}`); refresh(); });
   };
   // Shows an address the server found, unless a person is changing it.

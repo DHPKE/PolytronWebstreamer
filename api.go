@@ -18,7 +18,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -44,25 +43,39 @@ type Server struct {
 // gate checks one password at a time, which slows down guessing, and refuses
 // when many wait already.
 type gate struct {
+	turn    sync.Mutex
 	mu      sync.Mutex
-	waiting atomic.Int32
+	waiting []string // addresses
 }
 
-func (g *gate) check(right func() bool) (ok bool, err error) {
-	defer g.waiting.Add(-1)
-	if g.waiting.Add(1) > 20 {
+func (g *gate) check(ip string, right func() bool) (ok bool, err error) {
+	g.mu.Lock()
+	same := 0
+	for _, w := range g.waiting {
+		if w == ip {
+			same++
+		}
+	}
+	if same >= 3 || len(g.waiting) >= 60 { // one address alone cannot keep out the others
+		g.mu.Unlock()
 		return false, errors.New("too many attempts, try again in a minute")
 	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
+	g.waiting = append(g.waiting, ip)
+	g.mu.Unlock()
+	g.turn.Lock()
 	if ok = right(); !ok {
 		time.Sleep(500 * time.Millisecond)
 	}
+	g.turn.Unlock()
+	g.mu.Lock()
+	i := slices.Index(g.waiting, ip)
+	g.waiting = slices.Delete(g.waiting, i, i+1)
+	g.mu.Unlock()
 	return ok, nil
 }
 
-func (s *Server) checkPassword(password string) (bool, error) {
-	return s.ownerGate.check(func() bool { return s.store.get().checkPassword(password) })
+func (s *Server) checkPassword(r *http.Request, password string) (bool, error) {
+	return s.ownerGate.check(remoteIP(r), func() bool { return s.store.get().checkPassword(password) })
 }
 
 // tidy signs out expired sessions and removes uploaded pictures nobody saved.
@@ -357,7 +370,7 @@ func (s *Server) signIn(w http.ResponseWriter, r *http.Request) {
 	if !read(w, r, &q) {
 		return
 	}
-	ok, err := s.checkPassword(q.Password)
+	ok, err := s.checkPassword(r, q.Password)
 	if err != nil {
 		fail(w, http.StatusTooManyRequests, err)
 		return
@@ -382,7 +395,7 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, errors.New("use at least 8 characters for the new password"))
 		return
 	}
-	ok, err := s.checkPassword(q.Current)
+	ok, err := s.checkPassword(r, q.Current)
 	if err != nil {
 		fail(w, http.StatusTooManyRequests, err)
 		return
@@ -396,6 +409,7 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		err = s.store.update(func(c *Config) error {
 			c.PasswordSalt, c.PasswordHash = salt, hash
+			c.WatchKey = randomHex(16) // the sessions of before had the old one
 			return nil
 		})
 	}

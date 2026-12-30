@@ -73,6 +73,7 @@ type Config struct {
 	PasswordSalt string `json:"passwordSalt"`
 	PasswordHash string `json:"passwordHash"`
 	EngineSecret string `json:"engineSecret"`
+	WatchKey     string `json:"watchKey"`    // see ownKey
 	InputIP      string `json:"inputIP"`     // address of the network port that receives multicast
 	Encoder      string `json:"encoder"`     // auto, cpu, nvidia, intel, vaapi
 	PublicHost   string `json:"publicHost"`  // name or address internet viewers use, for WebRTC
@@ -120,7 +121,7 @@ func openStore(dir string) (*Store, error) {
 			}
 		}
 	case errors.Is(err, fs.ErrNotExist) && !exists(s.path+".bak"):
-		s.cfg = Config{EngineSecret: randomHex(24), Encoder: "auto"}
+		s.cfg = Config{EngineSecret: randomHex(24), WatchKey: randomHex(16), Encoder: "auto"}
 		return s, s.save()
 	default:
 		// A disk error must not keep the server off the air: use the copy.
@@ -150,6 +151,9 @@ func readConfig(path string) (Config, error) {
 	}
 	if err := json.Unmarshal(b, &cfg); err != nil {
 		return cfg, fmt.Errorf("%s is damaged: %w", path, err)
+	}
+	if cfg.WatchKey == "" {
+		cfg.WatchKey = randomHex(16) // from before the logins; saved with the next change
 	}
 	if cfg.EngineSecret == "" {
 		return cfg, fmt.Errorf("%s is damaged: it is incomplete", path)

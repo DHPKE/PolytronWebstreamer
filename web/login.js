@@ -6,8 +6,9 @@ let key = new URLSearchParams(location.search).get("key") ?? "";
 export const askChannel = id => fetch(`/api/watch/${encodeURIComponent(id)}${key && "?key=" + encodeURIComponent(key)}`,
   {signal: AbortSignal.timeout?.(10000)});
 
-// Shows the sign-in in the player's box and calls done once it worked.
-export function showLogin(box, done) {
+// Shows the sign-in in the player's box and calls done once it worked, or once
+// the channel needs none any more: nobody may be there to sign in.
+export function showLogin(box, id, done) {
   const form = document.createElement("form");
   form.className = "login";
   form.innerHTML = `<h2>Sign in to watch</h2>
@@ -34,6 +35,11 @@ export function showLogin(box, done) {
     button.disabled = false;
   };
   box.replaceChildren(form);
+  const watch = setInterval(async () => {
+    const res = form.isConnected && await askChannel(id).catch(() => null);
+    if (!form.isConnected) clearInterval(watch);
+    else if (res?.ok) done();
+  }, 10000);
 }
 
 export async function signOut() {

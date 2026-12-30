@@ -8,9 +8,7 @@ package main
 // that are there already.
 
 import (
-	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/hex"
 	"errors"
 	"net/http"
 	"net/url"
@@ -43,13 +41,13 @@ func (c *Config) findViewer(name string) int {
 }
 
 // ownKey lets the administration play the channels with login. Edges get it as
-// a viewer without a name, and use it as well.
+// a viewer without a name, and use it as well. It is made anew when an edge is
+// removed or the password changes.
 func (c Config) ownKey() string {
 	if i := c.findViewer(""); i >= 0 {
 		return c.Viewers[i].Key
 	}
-	sum := sha256.Sum256([]byte("watch " + c.EngineSecret))
-	return hex.EncodeToString(sum[:16])
+	return c.WatchKey
 }
 
 func (c Config) knowsKey(key string) bool {
@@ -123,7 +121,7 @@ func (s *Server) viewerSignIn(w http.ResponseWriter, r *http.Request) {
 	if i := cfg.findViewer(strings.TrimSpace(q.Name)); i >= 0 && cfg.Viewers[i].Name != "" {
 		v = cfg.Viewers[i]
 	}
-	ok, err := s.viewerGate.check(func() bool { return v.matches(q.Password) })
+	ok, err := s.viewerGate.check(remoteIP(r), func() bool { return v.matches(q.Password) })
 	switch {
 	case err != nil:
 		fail(w, http.StatusTooManyRequests, err)

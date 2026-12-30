@@ -11,7 +11,7 @@ async function start() {
   let text = "Waiting for the server…";
   try {
     const res = await askChannel(id);
-    if (res.status === 401) return showLogin(screen, start);
+    if (res.status === 401) return showLogin(screen, id, start);
     if (res.ok) {
       const channel = await res.json();
       document.title = channel.name;

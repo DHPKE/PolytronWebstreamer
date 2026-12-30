@@ -148,9 +148,13 @@ type foundMaster struct {
 }
 
 func newCluster(store *Store, engine *Engine, manager *Manager, certs *Certs, port, tlsPort string) *Cluster {
-	return &Cluster{store: store, engine: engine, manager: manager, certs: certs, port: port, tlsPort: tlsPort,
+	c := &Cluster{store: store, engine: engine, manager: manager, certs: certs, port: port, tlsPort: tlsPort,
 		client:  http.Client{Timeout: 8 * time.Second},
 		pending: map[string]*joinRequest{}, edges: map[string]*edgeInfo{}, found: map[string]foundMaster{}}
+	if engine != nil {
+		engine.checksLogins = c.checksLogins
+	}
+	return c
 }
 
 func (c *Cluster) run(ctx context.Context) {
@@ -444,6 +448,16 @@ func (c *Cluster) heard(id, ip string, viewers map[string]map[string]int, logins
 		since = i.ipSince
 	}
 	c.edges[id] = &edgeInfo{seen: now, ip: ip, ipSince: since, viewers: viewers, total: total, logins: logins}
+}
+
+// checksLogins tells whether an edge knows who may watch, and has asked for
+// that lately. One that cannot reach the master would let in viewers who were
+// removed meanwhile. A single lost report ends nothing.
+func (c *Cluster) checksLogins(id string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	i := c.edges[id]
+	return i != nil && i.logins && time.Since(i.seen) < 2*time.Minute
 }
 
 // newAddress is where viewers reach an edge that reports from ip since the
@@ -877,6 +891,7 @@ func (s *Server) removeEdge(w http.ResponseWriter, id string) {
 		for i := range c.Edges {
 			if c.Edges[i].ID == id {
 				c.Edges = append(c.Edges[:i], c.Edges[i+1:]...)
+				c.WatchKey = randomHex(16) // the edge knows the old one
 				return nil
 			}
 		}
