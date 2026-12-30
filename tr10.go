@@ -709,7 +709,7 @@ func (m *Manager) applyTR10(cfg Config, c Channel, r *running) {
 	if o := c.TR10; cfg.TR10.Enabled && tr10Ready && slices.ContainsFunc(o.kinds(), func(kind string) bool { return o.of(kind).on() }) {
 		// Only the settings of the second port count, not whether it works: a
 		// new start would interrupt the path that still does.
-		key = fmt.Sprintf("tr10|%v|%s|%+v|%s|%s|%d|%s|%s|%d|%+v|%s|%s", ptp.now(), cfg.Encoder, o, tr10IP(cfg), cfg.TR10.SecondIP, multicastTTL(cfg), c.Name,
+		key = fmt.Sprintf("tr10|%s|%s|%s|%+v|%s|%s|%d|%s|%s|%d|%+v|%s|%s", ptp.now().Device, ptp.now().refClock(), cfg.Encoder, o, tr10IP(cfg), cfg.TR10.SecondIP, multicastTTL(cfg), c.Name,
 			c.URL, c.Program, c.TR10In, cfg.InputIP, cfg.NDIDiscovery) + m.tr10.sendMark(cfg, c) + inputKeys(cfg, c, c.TR10.kinds())
 	}
 	if r.tr10 != nil && r.tr10.key != key {

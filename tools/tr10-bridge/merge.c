@@ -7,7 +7,6 @@
 #include <string.h>
 
 enum { SLOT = 1600 };
-#define RESTART (50 * SEC / 1000) // nothing fits for so long: the sender started anew
 #define COPY (100 * SEC / 1000)   // a packet that comes again later than this is another one with the same number
 
 typedef struct {

@@ -104,6 +104,7 @@ const char *protection(const uint8_t *report, size_t n, bool privacy);
 
 // ---- two paths (merge.c) ----
 #define MERGE_WAIT (12 * SEC / 1000) // class A allows 10 ms between the paths; linkOffset in nmos.go counts it in
+#define RESTART (50 * SEC / 1000) // nothing fits for so long: the sender started anew
 typedef struct merge merge_t;
 typedef struct {
     void *ctx;

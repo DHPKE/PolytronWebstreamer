@@ -36,6 +36,8 @@ struct stream {
     uint16_t next;
     int ahead; // packets waiting
     int strange; // packets in a row far outside the window
+    uint32_t from; // the sender of the packets
+    bool anew;     // what comes now is the first of another sender
     pep_t *pep; // NULL: not encrypted
     const char *codec;
     void (*take)(const uint8_t *payload, int len, uint32_t rtp, bool marker);
@@ -164,18 +166,30 @@ static void give(stream_t *s, uint8_t *b, int len) {
     if (s->pep && at <= end && !pep_unseal(s->pep, b, ext, b + at, (size_t)(end - at), pep_clear(s->codec, b + at, (size_t)(end - at)))) {
         atomic_fetch_add(&s->lost_packets, 1);
         s->lost();
+        s->anew = false;
         end = -1; // never as it came
     }
     if (at <= end) s->take(b + at, end - at, get32(b + 4), b[1] & 0x80);
 }
 
+static void start_again(stream_t *s) {
+    for (int i = 0; i < SLOTS; i++) s->slots[i].len = 0;
+    s->ahead = 0;
+    pep_gap(s->pep);
+    s->lost();
+}
+
 // Packets may overtake each other on the way. They wait in a ring until
 // their turn; a missing one is given up when too many are waiting behind it.
-static void sort_in(stream_t *s, const uint8_t *b, int len) {
+// quiet: nothing came for a while, so another sender takes over at once.
+static void sort_in(stream_t *s, const uint8_t *b, int len, bool quiet) {
     if (len < 12 || len > SLOT || b[0] >> 6 != 2 || (b[1] & 0x7f) != s->pt) return;
     uint16_t seq = (uint16_t)get16(b + 2);
-    if (!s->started) {
-        s->started = true;
+    uint32_t from = get32(b + 8);
+    if (!s->started || (quiet && from != s->from)) {
+        if (s->started) start_again(s);
+        s->started = s->anew = true;
+        s->from = from;
         s->next = seq;
     }
     int d = (int16_t)(seq - s->next);
@@ -185,12 +199,10 @@ static void sort_in(stream_t *s, const uint8_t *b, int len) {
             return;
         }
         if (d >= SLOTS || s->strange >= 20) {   // a long gap, or the sender started again
-            for (int i = 0; i < SLOTS; i++) s->slots[i].len = 0;
-            if (d >= SLOTS) atomic_fetch_add(&s->lost_packets, d);
-            s->ahead = 0;
+            start_again(s);
+            if (d >= SLOTS && from == s->from) atomic_fetch_add(&s->lost_packets, d);
+            s->from = from;
             s->next = seq;
-            pep_gap(s->pep);
-            s->lost();
         }
     }
     s->strange = 0;
@@ -233,9 +245,10 @@ static void *receive_packets(void *arg) {
             if (errno != EINTR) usleep(100000);
             continue;
         }
-        atomic_store(&s->last, now());
+        double t = now();
+        bool quiet = t - atomic_exchange(&s->last, t) >= (double)RESTART / SEC;
         for (int i = 0; i < n; i++)
-            if (!(m[i].msg_hdr.msg_flags & MSG_TRUNC)) sort_in(s, data[i], (int)m[i].msg_len);
+            if (!(m[i].msg_hdr.msg_flags & MSG_TRUNC)) sort_in(s, data[i], (int)m[i].msg_len, quiet && i == 0);
     }
     return NULL;
 }
@@ -245,6 +258,7 @@ static void *receive_packets(void *arg) {
 static void merged(void *ctx, uint8_t *packet, int len) {
     stream_t *s = ctx;
     atomic_fetch_add(&s->received, 1);
+    s->from = get32(packet + 8);
     give(s, packet, len);
 }
 
@@ -259,6 +273,7 @@ static void merge_restart(void *ctx, uint32_t ssrc) {
     stream_t *s = ctx;
     pep_gap(s->pep);
     s->lost();
+    s->anew = ssrc != s->from;
     if (s->coming.known && s->coming.ssrc == ssrc) map_time(s, ssrc, s->coming.tai, s->coming.rtp);
     s->coming.known = false;
 }
@@ -573,6 +588,8 @@ static void take_raw(const uint8_t *b, int len, uint32_t rtp, bool marker) {
 }
 
 static void take_coded(const uint8_t *b, int len, uint32_t rtp, bool marker) {
+    if (rx.vs.anew && !video_open) rx.cur_bad = false; // the losses were of the sender before
+    rx.vs.anew = false;
     if (video_open && rtp != video_rtp) { // a sender that does not mark the last packet
         end_picture(!rx.cur_bad && !rx.join.open);
         video_open = rx.cur_bad = false; // what was lost is taken for its end

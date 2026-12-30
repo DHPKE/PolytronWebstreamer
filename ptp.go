@@ -44,6 +44,7 @@ type ptpFollower struct {
 	heard   ptpState // the last answer; the state changes only when it lasts
 	port    string
 	used    bool // there was a clock with the present settings
+	missed  int  // answers without a clock, in a row
 }
 
 var ptp ptpFollower
@@ -102,9 +103,10 @@ func ptpDevice(port string) string {
 	return "/dev/" + filepath.Base(list[0])
 }
 
-// run keeps the state up to date. It changes only after two equal answers, and
-// a clock that is gone counts for half a minute more: every change starts the
-// streams anew, and the port's clock runs on well without its master.
+// run keeps the state up to date. It changes only after two equal answers (the
+// first clock counts at once, so that no stream starts without it), and a clock
+// that is gone counts for half a minute more: every change starts the streams
+// anew, and the port's clock runs on well without its master.
 func (f *ptpFollower) run(ctx context.Context, m *Manager, dataDir string) {
 	request, asked, followed := filepath.Join(dataDir, "ptp-port"), "?", ""
 	var last ptpState
@@ -145,19 +147,13 @@ func (f *ptpFollower) run(ctx context.Context, m *Manager, dataDir string) {
 				same = 0
 			}
 		}
+		changed, wait := f.hear(now, problem, same, patience, ended, want != "" && want != followed)
+		if want != "" {
+			followed = want
+		}
 		f.mu.Lock()
-		f.problem, f.heard = problem, now
-		if want != "" && want != followed {
-			f.used, followed = false, want // another port or domain, where there may never have been a clock
-		}
-		if f.port = cmp.Or(name, f.port); now.GM != "" {
-			f.used = true
-		} else if name != "" && device == "" || !cfg.TR10.Enabled {
+		if f.port = cmp.Or(name, f.port); name != "" && device == "" || !cfg.TR10.Enabled {
 			f.used = false // a port without a clock
-		}
-		changed := now != f.state && (now.GM != "" && same >= 2 || same >= patience || ended)
-		if changed {
-			f.state = now
 		}
 		f.mu.Unlock()
 		if changed {
@@ -172,9 +168,37 @@ func (f *ptpFollower) run(ctx context.Context, m *Manager, dataDir string) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(5 * time.Second):
+		case <-time.After(wait):
 		}
 	}
+}
+
+// hear takes the present answer, the same one for so many times (0: it does not
+// count for the streams, because the cable is pulled), and tells whether the
+// streams change and when to ask again. fresh: another port or domain, where
+// there may never have been a clock.
+func (f *ptpFollower) hear(now ptpState, problem string, same, patience int, ended, fresh bool) (changed bool, wait time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if fresh {
+		f.used = false
+	}
+	first := !f.used
+	if f.problem, wait = problem, 5*time.Second; now.GM != "" {
+		f.used = true
+	}
+	if f.missed++; now.GM != "" {
+		f.missed = 0
+	}
+	if f.missed == 1 && f.heard.GM != "" && !ended && !fresh {
+		wait = time.Second // one answer may come late or stand out: ask again before it is a fault
+	} else {
+		f.heard = now
+	}
+	if changed = now != f.state && (now.GM != "" && (same >= 2 || first) || same >= patience || ended); changed {
+		f.state = now
+	}
+	return changed, wait
 }
 
 // askPTP asks the running ptp4l.
@@ -200,27 +224,30 @@ func askPTP(ctx context.Context, device string, domain int) (ptpState, string) {
 	if err != nil {
 		return ptpState{}, missing
 	}
-	s := parsePMC(string(out))
-	if s.GM == "" {
-		return s, "no PTP clock on the network (domain " + strconv.Itoa(domain) + "), the streams follow this server's own clock"
+	s, found := parsePMC(string(out))
+	if s.GM == "" && found {
+		return s, "a PTP clock was found, waiting until the clock of the network port follows it closely"
+	} else if s.GM == "" {
+		return s, "no PTP clock in domain " + strconv.Itoa(domain) + " (your clock may use another one, often 0), the streams follow this server's own clock"
 	}
 	s.Device, s.Domain = device, domain
 	return s, ""
 }
 
 // parsePMC reads pmc's answers. Only a port in the state SLAVE whose offset is
-// below 0.1 ms counts as following.
-func parsePMC(text string) (s ptpState) {
+// below 0.1 ms counts as following. found: there is a clock in any case.
+func parsePMC(text string) (s ptpState, found bool) {
 	v := map[string]string{}
 	for _, l := range strings.Split(text, "\n") {
 		if f := strings.Fields(l); len(f) == 2 {
 			v[f[0]] = f[1]
 		}
 	}
+	found = v["portState"] == "SLAVE" || v["portState"] == "UNCALIBRATED"
 	offset, err := strconv.ParseInt(v["master_offset"], 10, 64)
 	id := strings.ToUpper(strings.ReplaceAll(v["gmIdentity"], ".", ""))
 	if v["portState"] != "SLAVE" || v["gmPresent"] != "true" || err != nil || offset > 100_000 || offset < -100_000 || len(id) != 16 {
-		return s
+		return s, found
 	}
 	var b []string
 	for i := 0; i < 16; i += 2 {
@@ -228,7 +255,7 @@ func parsePMC(text string) (s ptpState) {
 	}
 	s.GM, s.Traceable = strings.Join(b, "-"), v["timeTraceable"] == "1"
 	if !ptpPattern.MatchString(s.GM + ":0") {
-		return ptpState{}
+		return ptpState{}, found
 	}
-	return s
+	return s, true
 }
