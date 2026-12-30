@@ -815,7 +815,7 @@ static void *send_audio(void *arg) {
     size_t size = 12 + (size_t)(per * ch * bytes);
     rtp_head(packet, tx.a.pt, s->ssrc);
     unsigned generation = clock_generation();
-    int64_t next = 0, sent = 0;
+    int64_t next = 0, sent = 0, since = 0; // since: samples since the last correction
     bool placed = false;
     for (int64_t n = muldiv(clock_tai(), AUDIO_CLOCK, SEC * per) + 1; !atomic_load(&stopping); n++) {
         int64_t t = muldiv(n * per, SEC, AUDIO_CLOCK);
@@ -829,14 +829,19 @@ static void *send_audio(void *arg) {
         int64_t media;
         if (!media_at(t, &media) || !atomic_load(&tx.audio_on)) continue;
         int64_t want = muldiv(media, AUDIO_CLOCK, SEC), w = atomic_load(&snd.written);
-        if (!placed || want - next > AUDIO_CLOCK / 100 || next - want > AUDIO_CLOCK / 100) {
+        int64_t off = want - next;
+        since += per;
+        if (!placed || llabs(off) > AUDIO_CLOCK / 100) {
             next = want;
             placed = true;
-        } else if (want - next >= 2) {
-            next++; // leave one sample out
-        } else if (next - want >= 2) {
-            next--; // send one twice
+        } else if (llabs(off) >= 2 && since * llabs(off) >= AUDIO_CLOCK) {
+            // Leaves one sample out or sends one twice, spread over the time:
+            // many at once are heard as a change of pitch.
+            next += off > 0 ? 1 : -1;
+            since = 0;
         }
+        int from[2];
+        sound_map(ch, from);
         uint8_t *o = packet + 12;
         bool gap = false;
         for (int i = 0; i < per; i++, next++) {
@@ -844,7 +849,8 @@ static void *send_audio(void *arg) {
             if (!there) gap = true;
             const int32_t *in = snd.ring + (next < 0 ? 0 : next % RING) * ch;
             for (int c = 0; c < ch; c++, o += bytes) {
-                uint32_t x = there ? (uint32_t)in[c] : 0;
+                int k = tx.a.mapped ? from[c] : c;
+                uint32_t x = there && k >= 0 ? (uint32_t)in[k] : 0;
                 o[0] = (uint8_t)(x >> 24);
                 o[1] = (uint8_t)(x >> 16);
                 if (bytes == 3) o[2] = (uint8_t)(x >> 8);

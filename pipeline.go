@@ -190,6 +190,9 @@ func (m *Manager) applyAll() {
 	if m.ctx.Err() != nil {
 		return
 	}
+	if err := sounds.write(m.store); err != nil { // before a helper wants to read them
+		calmLog.print("TR-10", err.Error())
+	}
 	cfg := m.store.get()
 	wanted := map[string]bool{}
 	for _, c := range cfg.Channels {

@@ -558,6 +558,27 @@ int main(void) {
             CHECK(got == left);
         }
     }
+    { // the sound map, replaced while it is used
+        const char *file = "/tmp/tr10-test-map", *next = "/tmp/tr10-test-map.new";
+        int from[2];
+        sound_map(1, from);
+        CHECK(from[0] == 0 && from[1] == -1); // without one
+        static const struct { const char *text; int channels, left, right; } of[] = {
+            {"8 3\n", 8, 7, 2}, {"8 3\n", 4, -1, 2}, {"0 1\n", 2, -1, 0}, {"nothing", 2, -1, 0}, {"65 1\n", 2, -1, 0}, {"2", 2, -1, 0}, {"2 1\n", 2, 1, 0}};
+        unlink(file);
+        for (size_t i = 0; i < sizeof of / sizeof *of; i++) {
+            FILE *f = fopen(next, "w");
+            CHECK(f && fputs(of[i].text, f) >= 0 && fclose(f) == 0 && rename(next, file) == 0);
+            if (!i) CHECK(sound_map_open(file));
+            usleep(100000);
+            sound_map(of[i].channels, from);
+            CHECK(from[0] == of[i].left && from[1] == of[i].right);
+        }
+        unlink(file);
+        usleep(50000);
+        sound_map(2, from);
+        CHECK(from[0] == 1 && from[1] == 0); // what was valid stays
+    }
     printf(failed ? "FAILED\n" : "ok\n");
     return failed;
 }

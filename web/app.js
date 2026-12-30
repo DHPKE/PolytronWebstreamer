@@ -520,6 +520,17 @@ function tr10Form(form, f, c) {
   $("#tr10-in-encrypted").hidden = $("#tr10-in-encrypted-hint").hidden = !keys.length;
   f.trVideoSDP.value = c.tr10In.video.sdp;
   f.trAudioSDP.value = c.tr10In.audio.sdp;
+  const map = c.soundMap ?? {}, sound = () => {
+    const received = Number(/^a=rtpmap:\d+ L\d+\/\d+(?:\/(\d+))?/m.exec(f.trAudioSDP.value)?.[1] ?? (f.trAudioSDP.value.trim() ? 1 : 2));
+    soundChoice([f.trInLeft, f.trInRight], map.in, Array.from({length: received}, (_, i) => `Channel ${i + 1}`));
+    $("#tr10-in-sound").hidden = received <= 2 && !map.in && f.trInLeft.value === "0" && f.trInRight.value === "0";
+  };
+  f.trInLeft.value = f.trInRight.value = f.trOutLeft.value = f.trOutRight.value = "";
+  sound();
+  f.trAudioSDP.onchange = sound;
+  soundChoice([f.trOutLeft, f.trOutRight], map.out, ["Left", "Right"]);
+  $("#tr10-out-sound").hidden = !map.out; // only a controller swaps what is sent
+  for (const box of [f.trInLeft, f.trInRight, f.trOutLeft, f.trOutRight]) box.dataset.was = box.value;
   found.replaceChildren(option("", "Search first, or paste the SDP below"));
   let senders = [];
   search.onclick = () => run(form, search, "Searching…", async () => {
@@ -532,8 +543,22 @@ function tr10Form(form, f, c) {
     if (s) run(form, search, "Fetching…", async () => {
       const {sdp} = await api("GET", `/tr10/senders/${encodeURIComponent(s.id)}`);
       (s.kind === "audio" ? f.trAudioSDP : f.trVideoSDP).value = sdp;
+      sound();
     });
   };
+}
+
+// Fills the choices for the left and the right. 0 is the usual channel, -1 silence (see tr10_sound.go).
+function soundChoice(sides, set, names) {
+  sides.forEach((box, side) => {
+    const usual = Math.min(side, names.length - 1), value = box.value || String(set?.[side] ?? 0);
+    box.replaceChildren(...names.map((name, i) => option(i === usual ? 0 : i + 1, name)), option(-1, "Silence"));
+    box.value = Number(value) === usual + 1 ? "0" : value;
+    if (box.selectedIndex < 0) { // chosen for a stream with more channels
+      box.append(option(value, `Channel ${value} (not there now)`));
+      box.value = value;
+    }
+  });
 }
 
 // A key in the settings. The server never gives a secret back, so it can only be read while it is new.
@@ -559,6 +584,11 @@ function tr10Values(f, c) {
     videoOff: !!c.tr10.videoOff && f.trVideo.value === c.tr10.video, audioOff: !!c.tr10.audioOff && f.trAudio.checked && c.tr10.audio};
   // A new description starts afresh; an unchanged one keeps what a controller set.
   const lines = s => s.replaceAll("\r", "").trim(), take = (box, old) => lines(box.value) === lines(old.sdp) ? old : {sdp: box.value.trim(), group: "", source: "", group2: "", source2: "", sender: "", off: false};
+  // Only what was changed here: a controller may have switched the sound meanwhile.
+  v.soundMap = {};
+  for (const [way, ...sides] of [["in", f.trInLeft, f.trInRight], ["out", f.trOutLeft, f.trOutRight]]) {
+    if (sides.some(box => box.value !== box.dataset.was)) v.soundMap[way] = sides.map(box => Number(box.value));
+  }
   if (f.inType.value === "tr10") v.tr10In = {video: take(f.trVideoSDP, c.tr10In.video), audio: take(f.trAudioSDP, c.tr10In.audio), encrypted: f.trEncrypted.checked};
   return v;
 }

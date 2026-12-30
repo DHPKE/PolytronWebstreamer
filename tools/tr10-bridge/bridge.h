@@ -48,7 +48,7 @@ typedef struct {
     char order[64]; // SMPTE2110.(ST)
     path_t path[2];
     int paths;
-    bool fec;
+    bool fec, mapped; // mapped: two channels are chosen, see sound.c
     pep_t *pep;
 } audio_t;
 
@@ -199,6 +199,10 @@ size_t put_ts(uint8_t *out, bool h265, const uint8_t *data, size_t len, uint64_t
 // ---- pictures ----
 size_t input_size(const video_t *v);           // bytes of one picture on the pipe
 void to_422p10(const uint8_t *in, const video_t *v, uint16_t *y, uint16_t *cb, uint16_t *cr);
+
+// ---- which sound goes where (sound.c) ----
+bool sound_map_open(const char *path);
+void sound_map(int channels, int from[2]); // the channel for the left and the right now, -1: silence
 
 // ---- FFmpeg (process.c) ----
 extern atomic_bool stopping;

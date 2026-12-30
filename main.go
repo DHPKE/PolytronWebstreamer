@@ -75,6 +75,9 @@ func main() {
 	if err := setupKeyDir(*dataDir); err != nil {
 		log.Printf("TR-10: %v", err)
 	}
+	if err := sounds.setup(*dataDir); err != nil {
+		log.Printf("TR-10: %v", err)
+	}
 	logKeys(store.get())
 	manager.detectTR10Coders()
 	nmos := newNMOSService(manager, certs, loadLogin(*dataDir))

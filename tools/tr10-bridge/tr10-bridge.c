@@ -21,7 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define BRIDGE_VERSION 7
+#define BRIDGE_VERSION 8
 
 static int usage(const char *wrong) {
     if (wrong) complain("wrong or missing: %s", wrong);
@@ -31,7 +31,7 @@ static int usage(const char *wrong) {
             "         --video jxs|raw|h264|h265 --size WxH --rate N/D [--interlaced] [--bpp 4] [--in yuv420p|yuv422p|yuv422p10le|gbrp]\n"
             "         [--sampling YCbCr-4:2:2|RGB] [--colorimetry BT709] [--tcs SDR] [--range NARROW] --video-group ADDR:PORT [--video-source ADDR] [--video-pt 96]\n"
             "         --audio L24|L16 [--channels 2] [--ptime 1000] [--order 'SMPTE2110.(ST)'] --audio-group ADDR:PORT [--audio-source ADDR] [--audio-pt 97]\n"
-            "         [--kbit N --encoder COUNT ffmpeg ARGS...] [--params HEX] [--video-key FILE] [--audio-key FILE] [--video-fec] [--audio-fec] [-- ffmpeg ARGS...]\n"
+            "         [--kbit N --encoder COUNT ffmpeg ARGS...] [--params HEX] [--video-key FILE] [--audio-key FILE] [--video-fec] [--audio-fec] [--sound-map FILE] [-- ffmpeg ARGS...]\n"
             "         for a second path: --if2 ADDR, --video-group2, --video-source2, --video-pt2, --audio-group2, --audio-source2, --audio-pt2\n");
     return 2;
 }
@@ -141,6 +141,9 @@ int main(int argc, char **argv) {
         else if (strcmp(o, "--audio") == 0) { a.bits = !strcmp(x, "L24") ? 24 : !strcmp(x, "L16") ? 16 : 0; ok = a.bits; }
         else if (strcmp(o, "--channels") == 0) ok = (a.channels = atoi(x)) >= 1 && a.channels <= 64;
         else if (strcmp(o, "--ptime") == 0) ok = (a.ptime_us = atoi(x)) == 1000 || a.ptime_us == 125;
+        else if (strcmp(o, "--sound-map") == 0) {
+            if (!(ok = a.mapped = sound_map_open(x))) { complain("the sound map cannot be read"); return 1; }
+        }
         else if (strcmp(o, "--order") == 0) ok = TEXT(a.order, x);
         else if (strcmp(o, "--video-key") == 0 || strcmp(o, "--audio-key") == 0) {
             pep_t **to = o[2] == 'v' ? &v.pep : &a.pep;
@@ -164,6 +167,7 @@ int main(int argc, char **argv) {
     if (video && !is_coded(video) && !strcmp(v.sampling, "YCbCr-4:2:0")) return usage("--sampling");
     if (video && !strcmp(v.codec, "jxs") && !jxs_available()) { complain("built without JPEG XS"); return 1; }
     if (audio && (!a.paths || (int64_t)a.channels * a.bits / 8 * 48 * a.ptime_us / 1000 > 1440 - (a.pep ? PEP_HEADER : 0) - (a.fec && !strcmp(cmd, "send") ? FEC_HEADER : 0))) return usage("--audio-group, or too many channels");
+    if (a.mapped && !strcmp(cmd, "send") && a.channels != 2) return usage("--sound-map, which is for two channels");
     if (!clock_open(phc)) return 1;
     info_clock(refclk, NULL);
     if (strcmp(cmd, "send") == 0 && i < argc) return run_send(&n, video, audio, argv + i, encoder);

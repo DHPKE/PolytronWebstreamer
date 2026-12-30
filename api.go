@@ -642,6 +642,9 @@ func (s *Server) changeChannel(w http.ResponseWriter, r *http.Request) {
 			if n.Convert != "auto" && n.Convert != "always" && n.Convert != "never" {
 				return errors.New("unknown conversion setting")
 			}
+			if err := n.SoundMap.check(); err != nil {
+				return err
+			}
 			if n.Height < 0 || n.Height > 4320 || n.Program < 0 {
 				return errors.New("unknown quality setting")
 			}

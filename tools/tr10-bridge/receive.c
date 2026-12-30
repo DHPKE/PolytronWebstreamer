@@ -68,6 +68,7 @@ static struct {
     video_t v;
     audio_t a;
     bool has_video, has_audio, raw, rgb, coded; // coded: H.264 or H.265
+    int outs; // channels of the sound FFmpeg gets
     stream_t vs, as;
     atomic_llong broken, skipped, frames, samples, good; // good: pictures that could be used
     atomic_llong min_offset, max_offset;
@@ -795,7 +796,7 @@ static bool pad_sound(int64_t to) {
     while (atomic_load(&rx.samples) < to) {
         int64_t n = to - atomic_load(&rx.samples);
         if (n > 480) n = 480;
-        if (!write_full(rx.afd, zeros, (size_t)(n * rx.a.channels) * 4)) return false;
+        if (!write_full(rx.afd, zeros, (size_t)(n * rx.outs) * 4)) return false;
         atomic_fetch_add(&rx.samples, n);
     }
     return true;
@@ -864,10 +865,14 @@ static void *write_audio(void *arg) {
         } // within 2 ms the packet simply comes next
         fits = now();
         int k = 0;
-        for (int i = skip * ch; i < n * ch; i++) {
-            const uint8_t *p = s.data + i * bytes;
-            out[k++] = (int32_t)((uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (bytes == 3 ? (uint32_t)p[2] << 8 : 0));
-        }
+        int from[2];
+        sound_map(ch, from);
+        for (int i = skip; i < n; i++)
+            for (int c = 0; c < rx.outs; c++) {
+                int of = rx.a.mapped ? from[c] : c;
+                const uint8_t *p = s.data + (i * ch + (of < 0 ? 0 : of)) * bytes;
+                out[k++] = of < 0 ? 0 : (int32_t)((uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (bytes == 3 ? (uint32_t)p[2] << 8 : 0));
+            }
         if (k && !write_full(rx.afd, out, (size_t)k * 4)) break;
         atomic_fetch_add(&rx.samples, n - skip);
     }
@@ -910,6 +915,7 @@ static bool open_streams(video_t *v, audio_t *a) {
     if (a) {
         rx.has_audio = true;
         rx.a = *a;
+        rx.outs = a->mapped ? 2 : a->channels;
         if (!(rx.sound = calloc(SOUNDS, sizeof *rx.sound))) return false;
         rx.as = (stream_t){.clock = AUDIO_CLOCK, .patience = 8, .take = take_audio, .lost = audio_lost, .fec = a->fec, .pep = a->pep, .codec = ""};
     }
@@ -986,7 +992,7 @@ int run_receive(video_t *v, audio_t *a, const uint8_t *params, size_t params_len
     char size[32], rate[32], chans[16];
     snprintf(size, sizeof size, "%dx%d", rx.v.w, rx.v.h);
     snprintf(rate, sizeof rate, "%d/%d", rx.v.rn, rx.v.rd);
-    snprintf(chans, sizeof chans, "%d", rx.a.channels);
+    snprintf(chans, sizeof chans, "%d", rx.outs);
     // FFmpeg knows the formats, so it must not read ahead to study them.
     const char *vin[] = {"-probesize", "32", "-analyzeduration", "0", "-f", "rawvideo", "-pix_fmt", rx.v.input, "-video_size", size,
                          "-framerate", rate, "-thread_queue_size", "16", "-i", "pipe:5"};

@@ -135,9 +135,9 @@ func (n *NMOS) route(w http.ResponseWriter, r *http.Request, p []string) error {
 	}
 	list := func(items ...string) error { return n.get(w, r, items) }
 	if len(p) == 1 {
-		return list("node/", "connection/", "streamcompatibility/")
+		return list("node/", "connection/", "streamcompatibility/", "channelmapping/")
 	}
-	version := map[string]string{"node": "v1.3", "connection": "v1.1", "streamcompatibility": "v1.0"}[p[1]]
+	version := map[string]string{"node": "v1.3", "connection": "v1.1", "streamcompatibility": "v1.0", "channelmapping": "v1.0"}[p[1]]
 	switch {
 	case version == "":
 		return errNotFound
@@ -152,6 +152,8 @@ func (n *NMOS) route(w http.ResponseWriter, r *http.Request, p []string) error {
 		return n.nodeAPI(w, r, rest)
 	case "connection":
 		return n.connectionAPI(w, r, rest)
+	case "channelmapping":
+		return n.mappingAPI(w, r, rest)
 	}
 	return n.compatAPI(w, r, rest)
 }
@@ -570,27 +572,9 @@ func (n *NMOS) patch(id string, e *endpoint, body []byte) (int, obj, error) {
 	plan := activation{}
 	var wait time.Duration
 	if act != nil && act.Mode != nil {
-		plan.Mode, plan.Requested = act.Mode, act.Requested
-		switch *act.Mode {
-		case "activate_immediate":
-			plan.Requested = nil
-		case "activate_scheduled_absolute", "activate_scheduled_relative":
-			t, err := parseTAI(act.Requested)
-			if err != nil {
-				return 0, nil, err
-			}
-			now := taiNow()
-			at := time.Unix(0, 0).Add(t)
-			if *act.Mode == "activate_scheduled_relative" {
-				at = now.Add(t)
-			}
-			if wait = at.Sub(now); wait > 30*24*time.Hour {
-				return bad("this time is too far away")
-			}
-			wait = max(wait, 0)
-			plan.Time = ptr(taiText(at))
-		default:
-			return bad("unknown activation mode")
+		var err error
+		if plan, wait, err = planned(*act.Mode, act.Requested); err != nil {
+			return 0, nil, err
 		}
 	}
 	e.stop()

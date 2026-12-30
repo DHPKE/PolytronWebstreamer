@@ -63,7 +63,7 @@ func (b tr10Backend) Senders() []NMOSSender {
 				if i.Encrypted && cfg.TR10.secret(i.Privacy.KeyID) == "" {
 					return // it cannot be sent, and must not look like one that is not encrypted
 				}
-				list = append(list, NMOSSender{ID: b.sender(c, kind), Key: c.ID + "/" + kind, Label: c.Name, Role: tr10Roles[kind], Info: *i, Off: paths, On: !off, Input: live})
+				list = append(list, NMOSSender{ID: b.sender(c, kind), Key: c.ID + "/" + kind, Label: c.Name, Role: tr10Roles[kind], Info: *i, Off: paths, On: !off, Input: live, Route: c.routeOut()})
 			}
 		}
 		add(v, "video", c.TR10.VideoOff, c.TR10.VideoPathOff)
@@ -86,7 +86,7 @@ func (b tr10Backend) Receivers() []NMOSReceiver {
 				t = c.TR10In.Audio
 			}
 			r := NMOSReceiver{ID: b.receiver(c, kind), Key: c.ID + "/" + kind, Label: c.Name, Kind: kind, Role: tr10Roles[kind], JXS: tr10JXS && !sendsJXS,
-				On: !t.Off && (t.SDP != "" || t.Group != "" || two && t.Group2 != ""), SDP: t.SDP, Sender: t.Sender}
+				On: !t.Off && (t.SDP != "" || t.Group != "" || two && t.Group2 != ""), SDP: t.SDP, Sender: t.Sender, Route: c.routeIn()}
 			if c.TR10In.Encrypted {
 				r.Keys = cfg.TR10.keyIDs()
 			}

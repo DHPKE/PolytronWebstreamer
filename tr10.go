@@ -185,7 +185,7 @@ func detectTR10(ctx context.Context) {
 		JXS     bool
 		PEP     bool
 	}
-	if err != nil || json.Unmarshal(jsonLine(out), &q) != nil || q.Version != 7 {
+	if err != nil || json.Unmarshal(jsonLine(out), &q) != nil || q.Version != 8 {
 		tr10Problem = "the tr10-bridge helper does not work or is of another version; build it again, see the README"
 		log.Printf("TR-10: %s", tr10Problem)
 		return
@@ -882,7 +882,7 @@ func (m *Manager) tr10Spec(key string, cfg Config, c Channel, r *running) procSp
 				ff = append(ff, source...)
 			}
 			if sound {
-				args = append(args, "--audio", "L24", "--channels", "2")
+				args = append(args, "--audio", "L24", "--channels", "2", "--sound-map", sounds.path(c.ID, "out"))
 				if o.FEC {
 					args = append(args, "--audio-fec")
 				}
@@ -1108,6 +1108,7 @@ func tr10ReceiveArgs(cfg Config, c Channel, sound bool) (v StreamInfo, args []st
 			return v, nil, err
 		}
 		args = append(append(args, tr10StreamArgs(a)...), key...)
+		args = append(args, "--sound-map", sounds.path(c.ID, "in"))
 	}
 	return v, args, nil
 }

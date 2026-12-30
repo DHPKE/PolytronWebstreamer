@@ -61,6 +61,8 @@ type Channel struct {
 	// TR-10 streams, only on a master, see tr10.go.
 	TR10   TR10Output `json:"tr10"`
 	TR10In TR10Input  `json:"tr10In"`
+	// Which channel of the sound goes where, see tr10_sound.go.
+	SoundMap SoundMap `json:"soundMap,omitzero"`
 }
 
 func (c Channel) clone() Channel {

@@ -38,7 +38,8 @@ type NMOSSender struct {
 	Info  StreamInfo
 	Off   [2]bool // paths that are switched off; only with two network ports
 	On    bool
-	Input bool // the channel has a signal
+	Input bool   // the channel has a signal
+	Route [2]int // sound: the channel for the left and the right, 0: silence
 }
 
 // NMOSReceiver is an input that waits for a stream or receives one.
@@ -59,6 +60,7 @@ type NMOSReceiver struct {
 	Off    [2]bool     // paths that are switched off; only with two network ports
 	Info   *StreamInfo // what the SDP says
 	Keys   []string    // IDs of the keys it can use, nil: it takes only streams that are not encrypted
+	Route  [2]int      // like that of a sender
 }
 
 func (r NMOSReceiver) refuses(s StreamInfo) error {
@@ -78,6 +80,9 @@ type NMOSBackend interface {
 	// SetSender switches a stream and moves it: to one place for each network port.
 	SetSender(id string, to []NMOSPlace, on bool) error
 	SetReceiver(id string, r TR10Receive) error
+	// SetSound routes the sound of senders and receivers: for the left (0) and
+	// the right (1) the channel, counted from 1, or 0 for silence.
+	SetSound(to map[string]map[int]int) error
 	// Adapt changes the format of a sender until the next start; an empty kind goes back to the settings.
 	Adapt(id, kind, format string) error
 	Formats(id string) []StreamInfo // what Adapt could give, the present one first
@@ -192,6 +197,9 @@ type NMOS struct {
 	links     [2]bool // a cable is in the network ports
 	linksAt   time.Time
 
+	sound nmosSound
+	renew map[string]bool // resources that need a new version although nothing in them changed
+
 	reg  registration
 	dns  *mdns
 	look *lookout
@@ -215,7 +223,8 @@ func newNMOS(cfg NMOSConfig, b NMOSBackend, c *control) *NMOS {
 	c.serial = cfg.NodeID
 	c.mu.Unlock()
 	n := &NMOS{cfg: cfg, backend: b, control: c, web: &nmosClient, changed: make(chan struct{}, 1),
-		ends: map[string]*endpoint{}, resources: map[string]*resource{}, caps: map[string][2]string{}}
+		ends: map[string]*endpoint{}, resources: map[string]*resource{}, caps: map[string][2]string{},
+		sound: nmosSound{plans: map[string]*soundPlan{}}, renew: map[string]bool{}}
 	n.refresh()
 	return n
 }
@@ -279,6 +288,7 @@ func (n *NMOS) refresh() {
 			delete(n.ends, id)
 		}
 	}
+	n.followSound()
 	n.monitor()
 	n.publish()
 	n.reg.wake()
@@ -479,10 +489,11 @@ func (n *NMOS) publish() {
 		text, _ := json.Marshal(body)
 		old := n.resources[id]
 		e := n.ends[id]
-		if old == nil || old.content != string(text) || e != nil && e.touched {
+		if old == nil || old.content != string(text) || e != nil && e.touched || n.renew[id] {
 			old = &resource{kind: kind, id: id, content: string(text), version: n.stamp()}
 			n.resources[id] = old
 		}
+		delete(n.renew, id)
 		if e != nil {
 			e.touched = false
 		}
@@ -530,6 +541,7 @@ func (n *NMOS) publish() {
 		"tags": tags(obj{"urn:x-nmos:tag:asset:function/v1.0": []string{"Gateway"}}), "senders": ids[0], "receivers": ids[1],
 		"controls": []obj{{"type": "urn:x-nmos:control:sr-ctrl/v1.1", "href": n.base() + nmosConnect + "/", "authorization": n.asks()},
 			{"type": "urn:x-nmos:control:stream-compat/v1.0", "href": n.base() + nmosCompat + "/", "authorization": n.asks()},
+			{"type": "urn:x-nmos:control:cm-ctrl/v1.0", "href": n.base() + nmosMapping + "/", "authorization": n.asks()},
 			{"type": "urn:x-nmos:control:ncp/v1.0", "href": "ws" + strings.TrimPrefix(n.base(), "http") + nmosControl, "authorization": n.asks()}}})
 
 	group := func(label, role string) obj {
@@ -545,6 +557,9 @@ func (n *NMOS) publish() {
 		} else {
 			source["grain_rate"] = obj{"numerator": i.RateN, "denominator": i.RateD}
 		}
+		add("source", source)
+	}
+	for _, source := range n.programmes() {
 		add("source", source)
 	}
 	for _, id := range ids[0] {
@@ -979,6 +994,9 @@ func (n *NMOS) Run(ctx context.Context) error {
 		if e.timer != nil {
 			e.timer.Stop()
 		}
+	}
+	for _, p := range n.sound.plans {
+		p.timer.Stop()
 	}
 	n.mu.Unlock()
 	if n.secured() {

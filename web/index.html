@@ -278,6 +278,7 @@
       <div class="row"><label class="grow">Senders on the network <select id="tr10-found"><option value="">Search first, or paste the SDP below</option></select></label><button type="button" id="tr10-search">Search</button></div>
       <label>Description of the picture (SDP) <textarea name="trVideoSDP" rows="4" spellcheck="false" class="mono"></textarea></label>
       <label>Description of the sound (SDP), empty: no sound <textarea name="trAudioSDP" rows="3" spellcheck="false" class="mono"></textarea></label>
+      <div class="row" id="tr10-in-sound"><label class="grow">Left sound <select name="trInLeft"></select></label><label class="grow">Right sound <select name="trInRight"></select></label></div>
       <label class="switch" id="tr10-in-encrypted"><input type="checkbox" name="trEncrypted"> Receive encrypted streams</label>
       <p class="hint" id="tr10-in-encrypted-hint">This channel then takes only encrypted streams, decrypted with the keys in the settings. Its other outputs, the website included, show the content without that protection.</p>
     </div>
@@ -323,6 +324,7 @@
         <label>Multicast address <input name="traHost2" placeholder="Automatic" autocomplete="off" spellcheck="false"></label>
         <label>Port <input name="traPort2" inputmode="numeric" placeholder="5004" autocomplete="off"></label>
       </div>
+      <div class="row" id="tr10-out-sound"><label class="grow">Left sound <select name="trOutLeft"></select></label><label class="grow">Right sound <select name="trOutRight"></select></label></div>
       <label id="tr10-key">Encryption <select name="trKey"></select></label>
       <label class="switch"><input type="checkbox" name="trFEC"> Error correction</label>
       <p class="hint">Receivers that know VSF TR-10-6 repair single lost packets, others leave it out. It uses the port two above each stream. Uncompressed video and large JPEG XS pictures need 6 % more bandwidth, everything else twice as much.</p>
