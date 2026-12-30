@@ -274,16 +274,18 @@ func (b tr10Backend) Formats(id string) []StreamInfo {
 // nmosService runs NMOS while TR-10 is on, and starts it again when a setting
 // it depends on changes.
 type nmosService struct {
-	m    *Manager
-	wake chan struct{}
+	m     *Manager
+	certs *Certs
+	login *nmosLogin
+	wake  chan struct{}
 
 	mu      sync.Mutex
 	nmos    *NMOS
 	problem string
 }
 
-func newNMOSService(m *Manager) *nmosService {
-	s := &nmosService{m: m, wake: make(chan struct{}, 1)}
+func newNMOSService(m *Manager, certs *Certs, login *nmosLogin) *nmosService {
+	s := &nmosService{m: m, certs: certs, login: login, wake: make(chan struct{}, 1)}
 	m.tr10Notify = func() {
 		s.mu.Lock()
 		n := s.nmos
@@ -297,6 +299,13 @@ func newNMOSService(m *Manager) *nmosService {
 		}
 	}
 	return s
+}
+
+// look makes the service take over certificates that changed.
+func (s *nmosService) look() {
+	if s != nil {
+		s.m.tr10Notify()
+	}
 }
 
 func (s *nmosService) current() (*NMOS, string) {
@@ -337,8 +346,16 @@ func (s *nmosService) config() (NMOSConfig, bool) {
 		port2, mac2 = portKnown(second)
 		port2, mac2 = cmp.Or(port2, cfg.TR10.SecondPort, "second"), cmp.Or(mac2, "00-00-00-00-00-00")
 	}
+	trust, issuer, login := "", "", 0
+	if cfg.TR10.Security != "" {
+		trust = s.certs.nmosTrust().pin
+	}
+	if cfg.TR10.Security == "auth" {
+		issuer, login = cfg.TR10.Issuer, s.login.count()
+	}
 	return NMOSConfig{NodeID: cfg.TR10.NodeID, Label: hostName(), IP: ip, Port: port, Registry: cfg.TR10.Registry, Browse: cfg.TR10.Browse,
-		MAC: mac, PortName: name, Clock: ptp.now(), IP2: second, MAC2: mac2, PortName2: port2}, name != ""
+		MAC: mac, PortName: name, Clock: ptp.now(), IP2: second, MAC2: mac2, PortName2: port2,
+		Security: cfg.TR10.Security, Host: cfg.TR10.Host, Trust: trust, Issuer: issuer, Login: login}, name != ""
 }
 
 func (s *nmosService) run(ctx context.Context) {
@@ -348,8 +365,21 @@ func (s *nmosService) run(ctx context.Context) {
 			s.pause(ctx, 10*time.Second)
 			continue
 		}
+		if want.Security != "" {
+			if _, err := s.certs.nmosCertificate(want.Host); err != nil {
+				s.mu.Lock()
+				s.problem = err.Error()
+				s.mu.Unlock()
+				calmLog.print("NMOS", err.Error())
+				s.pause(ctx, 10*time.Second)
+				continue
+			}
+		}
 		run, stop := context.WithCancel(ctx)
 		n := newNMOS(want, tr10Backend{s.m, want.NodeID})
+		if n.secured() {
+			n.secure(s.certs, s.login)
+		}
 		s.mu.Lock()
 		s.nmos, s.problem = n, ""
 		s.mu.Unlock()
@@ -406,7 +436,16 @@ func (s *nmosService) view() map[string]string {
 	if n == nil {
 		return map[string]string{"problem": problem}
 	}
-	return map[string]string{"state": n.State(), "url": n.base() + "/x-nmos/"}
+	if n.secured() {
+		if _, err := s.certs.nmosCertificate(n.cfg.Host); err != nil { // it expired or was removed
+			return map[string]string{"problem": err.Error()}
+		}
+	}
+	v := map[string]string{"state": n.State(), "url": n.base() + "/x-nmos/"}
+	if n.auth != nil {
+		v["signIn"] = n.auth.state()
+	}
+	return v
 }
 
 // foundTR10 lists the senders other devices offer.
@@ -437,14 +476,15 @@ func (s *Server) foundTR10(w http.ResponseWriter, r *http.Request) {
 
 // foundTR10SDP fetches the description of one of them.
 func (s *Server) foundTR10SDP(w http.ResponseWriter, r *http.Request) {
+	n, _ := s.nmos.current()
 	s.nmos.mu.Lock()
 	url := s.foundSenders[r.PathValue("id")]
 	s.nmos.mu.Unlock()
-	if url == "" {
+	if url == "" || n == nil {
 		fail(w, http.StatusNotFound, errors.New("this sender is not in the list any more, search again"))
 		return
 	}
-	sdp, err := nmosManifest(r.Context(), url)
+	sdp, err := n.manifest(r.Context(), url)
 	if err != nil {
 		fail(w, http.StatusBadGateway, err)
 		return

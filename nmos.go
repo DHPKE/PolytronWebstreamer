@@ -12,6 +12,7 @@ package main
 import (
 	"context"
 	"crypto/sha1"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -89,6 +90,9 @@ type NMOSConfig struct {
 	Clock             ptpState
 	// The second network port, for redundant streams. NMOS itself stays on the first.
 	IP2, MAC2, PortName2 string
+	// For HTTPS, see nmos_tls.go. Trust changes with the root certificate.
+	Security, Host, Trust, Issuer string
+	Login                         int // changes with what a person entered for the sign-in
 }
 
 // ips are the addresses of the network ports, one for each path of a stream.
@@ -176,10 +180,17 @@ type NMOS struct {
 	reg  registration
 	dns  *mdns
 	look *lookout
+
+	web   *http.Client
+	certs *Certs // only with HTTPS
+	names localNames
+	// Only with a sign-in, see nmos_auth.go and nmos_oauth.go.
+	auth   *nmosAuth
+	ticket *nmosTicket
 }
 
 func newNMOS(cfg NMOSConfig, b NMOSBackend) *NMOS {
-	n := &NMOS{cfg: cfg, backend: b, changed: make(chan struct{}, 1),
+	n := &NMOS{cfg: cfg, backend: b, web: &nmosClient, changed: make(chan struct{}, 1),
 		ends: map[string]*endpoint{}, resources: map[string]*resource{}, caps: map[string][2]string{}}
 	n.refresh()
 	return n
@@ -216,7 +227,7 @@ func nmosID(node, name string) string {
 
 func (n *NMOS) deviceID() string { return nmosID(n.cfg.NodeID, "device") }
 func (n *NMOS) base() string {
-	return "http://" + net.JoinHostPort(n.cfg.IP, strconv.Itoa(n.cfg.Port))
+	return n.proto() + "://" + net.JoinHostPort(n.host(), strconv.Itoa(n.cfg.Port))
 }
 
 // refresh takes over what the backend has now. Resources that changed get a
@@ -407,7 +418,7 @@ func (n *NMOS) publish() {
 	}
 	add("node", obj{"id": c.NodeID, "label": c.Label, "description": "Polytron Webstreamer", "tags": tags(nil),
 		"href": n.base() + "/", "hostname": hostLabel(c.Label), "caps": obj{}, "services": []obj{},
-		"api":        obj{"versions": []string{"v1.3"}, "endpoints": []obj{{"host": c.IP, "port": c.Port, "protocol": "http", "authorization": false}}},
+		"api":        obj{"versions": []string{"v1.3"}, "endpoints": []obj{{"host": n.host(), "port": c.Port, "protocol": n.proto(), "authorization": n.asks()}}},
 		"clocks":     []obj{nmosClock(c.Clock)},
 		"interfaces": interfaces})
 
@@ -426,8 +437,8 @@ func (n *NMOS) publish() {
 	}
 	add("device", obj{"id": device, "label": c.Label, "description": "Polytron Webstreamer", "type": "urn:x-nmos:device:generic", "node_id": c.NodeID,
 		"tags": tags(obj{"urn:x-nmos:tag:asset:function/v1.0": []string{"Gateway"}}), "senders": ids[0], "receivers": ids[1],
-		"controls": []obj{{"type": "urn:x-nmos:control:sr-ctrl/v1.1", "href": n.base() + nmosConnect + "/", "authorization": false},
-			{"type": "urn:x-nmos:control:stream-compat/v1.0", "href": n.base() + nmosCompat + "/", "authorization": false}}})
+		"controls": []obj{{"type": "urn:x-nmos:control:sr-ctrl/v1.1", "href": n.base() + nmosConnect + "/", "authorization": n.asks()},
+			{"type": "urn:x-nmos:control:stream-compat/v1.0", "href": n.base() + nmosCompat + "/", "authorization": n.asks()}}})
 
 	group := func(label, role string) obj {
 		return obj{"urn:x-nmos:tag:grouphint/v1.0": []string{strings.ReplaceAll(label, ":", " ") + ":" + role}}
@@ -821,6 +832,9 @@ func hostLabel(s string) string {
 
 // Run serves the interface and keeps the registration until ctx ends.
 func (n *NMOS) Run(ctx context.Context) error {
+	if n.secured() && n.certs == nil {
+		return errors.New("NMOS over HTTPS has no certificates")
+	}
 	l, err := net.Listen("tcp", net.JoinHostPort(n.cfg.IP, strconv.Itoa(n.cfg.Port)))
 	if err != nil {
 		return err
@@ -829,6 +843,9 @@ func (n *NMOS) Run(ctx context.Context) error {
 		WriteTimeout: 60 * time.Second, IdleTimeout: 2 * time.Minute, ErrorLog: log.New(calmLog, "", 0)}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	if n.auth != nil {
+		go n.auth.run(ctx)
+	}
 	done := make(chan struct{})
 	go func() { n.discover(ctx); close(done) }()
 	go func() {
@@ -844,7 +861,12 @@ func (n *NMOS) Run(ctx context.Context) error {
 		}
 	}()
 	go func() { <-ctx.Done(); <-done; srv.Close() }() // the registry may still ask while we leave
-	err = srv.Serve(l)
+	if n.secured() {
+		srv.TLSConfig, srv.TLSNextProto = n.serverTLS(), map[string]func(*http.Server, *tls.Conn, http.Handler){} // HTTP/1.1 only
+		err = srv.ServeTLS(l, "", "")
+	} else {
+		err = srv.Serve(l)
+	}
 	cancel()
 	<-done
 	n.mu.Lock()
@@ -854,6 +876,9 @@ func (n *NMOS) Run(ctx context.Context) error {
 		}
 	}
 	n.mu.Unlock()
+	if n.secured() {
+		n.web.CloseIdleConnections()
+	}
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}

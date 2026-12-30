@@ -39,8 +39,9 @@ type Certs struct {
 	selfPin  string
 	crt, key string // files of self
 
-	mu   sync.RWMutex
-	site *tls.Certificate // uploaded for browsers
+	mu    sync.RWMutex
+	site  *tls.Certificate // uploaded for browsers
+	trust nmosTrust        // for NMOS over HTTPS
 }
 
 func (c *Certs) selfFiles() (string, string) { return c.crt, c.key }
@@ -92,6 +93,7 @@ func loadCerts(dataDir string) (*Certs, error) {
 	if site, err := tls.LoadX509KeyPair(crt, key); err == nil {
 		c.site = &site
 	}
+	c.loadTrust()
 	return c, nil
 }
 

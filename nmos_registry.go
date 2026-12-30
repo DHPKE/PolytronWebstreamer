@@ -6,6 +6,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -61,7 +62,16 @@ func (n *NMOS) State() string {
 var nmosClient = http.Client{Timeout: 4 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
 // call sends a request to a registry and returns the status, 0 without an answer.
-func nmosCall(ctx context.Context, method, url string, body any) int {
+func (c *client) call(ctx context.Context, method, url string, body any) int {
+	code := c.once(ctx, method, url, body, false)
+	if code == http.StatusUnauthorized && c.n.ticket != nil { // the token may have been withdrawn
+		code = c.once(ctx, method, url, body, true)
+	}
+	c.refused = c.n.asks() && (code == http.StatusUnauthorized || code == http.StatusForbidden)
+	return code
+}
+
+func (c *client) once(ctx context.Context, method, url string, body any, fresh bool) int {
 	var rd io.Reader
 	if body != nil {
 		b, _ := json.Marshal(body)
@@ -74,14 +84,27 @@ func nmosCall(ctx context.Context, method, url string, body any) int {
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	res, err := nmosClient.Do(req)
+	c.failed = nil
+	if c.n.ticket != nil {
+		token, err := c.n.ticket.get(ctx, fresh)
+		if err != nil {
+			c.failed = noTicket{err}
+			return 0
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	res, err := c.n.web.Do(req)
 	if err != nil {
+		c.failed = err
 		return 0
 	}
 	io.Copy(io.Discard, io.LimitReader(res.Body, 1<<20))
 	res.Body.Close()
 	return res.StatusCode
 }
+
+// noTicket: there was no access token to ask the registry with.
+type noTicket struct{ error }
 
 const nmosRegister = "_nmos-register._tcp"
 
@@ -172,10 +195,16 @@ func (n *NMOS) find(ctx context.Context, service string) []string {
 	var good []api
 	for _, s := range list {
 		pri, err := strconv.Atoi(s.TXT["pri"])
-		if err != nil || !slices.Contains(strings.Split(s.TXT["api_ver"], ","), "v1.3") || s.TXT["api_proto"] != "http" || s.TXT["api_auth"] == "true" {
+		// A registry wants a sign-in when this server uses one. Searching with a sign-in is not possible, but the refusal explains it.
+		auth := s.TXT["api_auth"] == "true"
+		wrong := auth != n.asks()
+		if service != nmosRegister {
+			wrong = auth && !n.secured()
+		}
+		if err != nil || !slices.Contains(strings.Split(s.TXT["api_ver"], ","), "v1.3") || s.TXT["api_proto"] != n.proto() || wrong {
 			continue
 		}
-		good = append(good, api{s.addr(), pri})
+		good = append(good, api{n.at(s), pri})
 	}
 	rand.Shuffle(len(good), func(i, j int) { good[i], good[j] = good[j], good[i] })
 	sort.SliceStable(good, func(i, j int) bool { return good[i].pri < good[j].pri })
@@ -191,7 +220,7 @@ func (n *NMOS) discover(ctx context.Context) {
 	n.reg.wake()
 	dnsCtx, stopDNS := context.WithCancel(context.Background())
 	defer stopDNS()
-	if d, err := openMDNS(n.cfg.IP, n.dnsName()+".local"); err != nil {
+	if d, err := openMDNS(n.cfg.IP, n.dnsHost()); err != nil {
 		log.Printf("NMOS: no mDNS on %s: %v", n.cfg.IP, err)
 	} else {
 		n.mu.Lock()
@@ -208,7 +237,7 @@ func (n *NMOS) discover(ctx context.Context) {
 	// The registries may share their data, so what the last one got is kept, and
 	// the next one is asked first whether it knows this server.
 	var last *client
-	failed := map[string]time.Time{}
+	failed, why := map[string]time.Time{}, ""
 	for ctx.Err() == nil {
 		list := n.find(ctx, nmosRegister)
 		if ctx.Err() != nil {
@@ -223,8 +252,9 @@ func (n *NMOS) discover(ctx context.Context) {
 		late := func(addr string) bool { return !failed[addr].IsZero() && time.Since(failed[addr]) < time.Minute }
 		sort.SliceStable(list, func(i, j int) bool { return !late(list[i]) && late(list[j]) })
 		reached := false
+		why = ""
 		for _, addr := range list {
-			c := &client{n: n, base: "http://" + addr + "/x-nmos/registration/v1.3", addr: addr, sent: map[string]string{}}
+			c := &client{n: n, base: n.proto() + "://" + addr + "/x-nmos/registration/v1.3", addr: addr, sent: map[string]string{}}
 			if last != nil {
 				c.sent, c.order = last.sent, last.order
 				c.moved = true
@@ -237,6 +267,9 @@ func (n *NMOS) discover(ctx context.Context) {
 				return
 			}
 			failed[addr] = time.Now()
+			if addr == list[0] {
+				why = n.explain(c)
+			}
 			if ok {
 				reached, last = true, c
 				break // look at the present list
@@ -246,10 +279,38 @@ func (n *NMOS) discover(ctx context.Context) {
 			pause = time.Second
 			continue // look again at once
 		}
-		n.reg.set("the registry at " + list[0] + " does not answer")
+		n.reg.set(cmp.Or(why, "the registry at "+list[0]+" does not answer"))
 		n.alone(ctx, pause)
 		pause = min(pause*2, 30*time.Second)
 	}
+}
+
+// dnsHost is the name the announcement leads to. Over HTTPS it is the one the
+// certificate is for.
+func (n *NMOS) dnsHost() string {
+	if n.secured() {
+		return n.cfg.Host
+	}
+	return n.dnsName() + ".local"
+}
+
+// quiet: with DNS only, a protected node is not announced to the whole network (BCP-003-01).
+func (n *NMOS) quiet() bool { return n.secured() && n.cfg.Browse == "dns" }
+
+// explain says why a registration did not work when the encryption or the
+// sign-in is the reason.
+func (n *NMOS) explain(c *client) string {
+	var t noTicket
+	if c.refused {
+		return "the registry at " + c.addr + " refuses the sign-in of this server"
+	}
+	if errors.As(c.failed, &t) {
+		return "not registered: " + t.Error()
+	}
+	if x := n.why(c.failed); x != "" {
+		return "no connection with the registry at " + c.addr + ": " + x
+	}
+	return ""
 }
 
 func (n *NMOS) dnsName() string { return "polytron-" + n.cfg.NodeID[:8] }
@@ -274,7 +335,7 @@ func (n *NMOS) alone(ctx context.Context, d time.Duration) {
 		heard = c
 	}
 	for {
-		if n.dns != nil {
+		if n.dns != nil && !n.quiet() {
 			n.announce()
 		}
 		select {
@@ -305,7 +366,7 @@ func (n *NMOS) announce() {
 		}
 	}
 	n.mu.Unlock()
-	txt := []string{"api_proto=http", "api_ver=v1.3", "api_auth=false", "pri=100"}
+	txt := []string{"api_proto=" + n.proto(), "api_ver=v1.3", "api_auth=" + strconv.FormatBool(n.asks()), "pri=100"}
 	for _, k := range [][2]string{{"ver_slf", "node"}, {"ver_src", "source"}, {"ver_flw", "flow"}, {"ver_dvc", "device"}, {"ver_snd", "sender"}, {"ver_rcv", "receiver"}} {
 		x := sums[k[1]]
 		txt = append(txt, fmt.Sprintf("%s=%d", k[0], byte(x^x>>8^x>>16^x>>24)))
@@ -325,21 +386,23 @@ type client struct {
 	addr, base string
 	sent       map[string]string // versions by "kind/id"
 	order      []string
-	moved      bool // another registry of the same network had us
+	moved      bool  // another registry of the same network had us
+	failed     error // why the last request got no answer
+	refused    bool  // the registry does not accept our sign-in
 }
 
 func (c *client) post(ctx context.Context, r resource) int {
-	return nmosCall(ctx, "POST", c.base+"/resource", obj{"type": r.kind, "data": r.body})
+	return c.call(ctx, "POST", c.base+"/resource", obj{"type": r.kind, "data": r.body})
 }
 
 func (c *client) remove(ctx context.Context, key string) int {
 	kind, id, _ := strings.Cut(key, "/")
 	delete(c.sent, key)
-	return nmosCall(ctx, "DELETE", c.base+"/resource/"+kind+"s/"+id, nil)
+	return c.call(ctx, "DELETE", c.base+"/resource/"+kind+"s/"+id, nil)
 }
 
 func (c *client) health(ctx context.Context) int {
-	return nmosCall(ctx, "POST", c.base+"/health/nodes/"+c.n.cfg.NodeID, nil)
+	return c.call(ctx, "POST", c.base+"/health/nodes/"+c.n.cfg.NodeID, nil)
 }
 
 func good(code int) bool { return code >= 200 && code < 300 }
@@ -388,8 +451,8 @@ func (c *client) sync(ctx context.Context) bool {
 			continue
 		}
 		code := c.post(ctx, r)
-		if code == 0 || code >= 500 || code == http.StatusNotFound {
-			return false
+		if code == 0 || code >= 500 || code == http.StatusNotFound || c.refused {
+			return false // it was not taken, and must be sent again
 		}
 		if !good(code) {
 			// It must not be sent again unchanged.
@@ -498,16 +561,21 @@ type nmosFlowDoc struct {
 	Grain      struct{ Numerator, Denominator int } `json:"grain_rate"`
 }
 
-func nmosFetch(ctx context.Context, url string, v any) error {
+var errUserLogin = errors.New("this needs the sign-in of a user, which this server cannot do; connect the stream with a controller, or paste the SDP of the sender")
+
+func (n *NMOS) fetch(ctx context.Context, url string, v any) error {
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return err
 	}
-	res, err := nmosClient.Do(req)
+	res, err := n.web.Do(req)
 	if err != nil {
 		return err
 	}
 	defer res.Body.Close()
+	if n.secured() && (res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden) {
+		return errUserLogin
+	}
 	if res.StatusCode != http.StatusOK {
 		return fmt.Errorf("%s answered %s", req.URL.Host, res.Status)
 	}
@@ -524,11 +592,11 @@ func (n *NMOS) FoundSenders(ctx context.Context) ([]FoundSender, error) {
 		var senders []nmosSenderDoc
 		var flows []nmosFlowDoc
 		var devices []struct{ ID, Label string }
-		if err := nmosFetch(ctx, base+"/senders", &senders); err != nil {
+		if err := n.fetch(ctx, base+"/senders", &senders); err != nil {
 			return err
 		}
-		nmosFetch(ctx, base+"/flows", &flows)
-		nmosFetch(ctx, base+"/devices", &devices)
+		n.fetch(ctx, base+"/flows", &flows)
+		n.fetch(ctx, base+"/devices", &devices)
 		names, by := map[string]string{}, map[string]nmosFlowDoc{}
 		for _, d := range devices {
 			names[d.ID] = d.Label
@@ -562,7 +630,7 @@ func (n *NMOS) FoundSenders(ctx context.Context) ([]FoundSender, error) {
 	}
 	apis := n.find(ctx, "_nmos-query._tcp")
 	for _, a := range apis {
-		if err = add("http://" + a + "/x-nmos/query/v1.3"); err == nil {
+		if err = add(n.proto() + "://" + a + "/x-nmos/query/v1.3"); err == nil {
 			break
 		}
 	}
@@ -571,13 +639,13 @@ func (n *NMOS) FoundSenders(ctx context.Context) ([]FoundSender, error) {
 		var wg sync.WaitGroup
 		nodes := d.browse(ctx, "_nmos-node._tcp", 1500*time.Millisecond)
 		for _, s := range nodes[:min(len(nodes), 50)] {
-			if s.TXT["api_proto"] != "http" || s.addr() == n.cfg.IP+":"+strconv.Itoa(n.cfg.Port) {
+			if s.TXT["api_proto"] != n.proto() || s.addr() == n.cfg.IP+":"+strconv.Itoa(n.cfg.Port) {
 				continue
 			}
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				add("http://" + s.addr() + nmosNode)
+				add(n.proto() + "://" + n.at(s) + nmosNode)
 			}()
 		}
 		wg.Wait()
@@ -591,20 +659,26 @@ func (n *NMOS) FoundSenders(ctx context.Context) ([]FoundSender, error) {
 	return list, err
 }
 
-// Manifest fetches the SDP of a sender found before.
-func nmosManifest(ctx context.Context, url string) (string, error) {
-	if !strings.HasPrefix(url, "http://") {
+// manifest fetches the SDP of a sender found before.
+func (n *NMOS) manifest(ctx context.Context, url string) (string, error) {
+	if n.secured() && !strings.HasPrefix(url, "https://") {
+		return "", errors.New("this sender gives its description only without encryption, paste its SDP instead")
+	}
+	if !n.secured() && !strings.HasPrefix(url, "http://") {
 		return "", errors.New("this sender gives its description only encrypted, paste its SDP instead")
 	}
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return "", err
 	}
-	res, err := nmosClient.Do(req)
+	res, err := n.web.Do(req)
 	if err != nil {
 		return "", err
 	}
 	defer res.Body.Close()
+	if n.secured() && (res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden) {
+		return "", errUserLogin
+	}
 	b, err := io.ReadAll(io.LimitReader(res.Body, maxSDP+1))
 	if err != nil || res.StatusCode != http.StatusOK || len(b) > maxSDP {
 		return "", errors.New("the sender gave no description of its stream")

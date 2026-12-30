@@ -209,11 +209,27 @@
       <p class="hint">For professional AV-over-IP devices that follow VSF TR-10 or SMPTE ST 2110. Uses the network port for multicast above. One 1080p60 picture needs about 510 Mbit/s as JPEG XS (13 as H.264): use a wired network whose switches handle multicast (IGMP snooping).</p>
       <label>Second network port <select name="tr10Second"></select></label>
       <p class="hint" id="tr10-second-hint">With a second port, in another network, every TR-10 stream is sent and received twice at the same time (SMPTE ST 2022-7). When a cable or a switch fails, the picture goes on without a gap. Each network carries the full bit rate. NMOS and the PTP clock use the first port only.</p>
-      <p class="hint">NMOS lets controllers on the network find, switch and connect the TR-10 streams of this server. It has no password: everyone who reaches its port can do that.</p>
+      <p class="hint">NMOS lets controllers on the network find, switch and connect the TR-10 streams of this server. <span id="nmos-open">It has no password: everyone who reaches its port can do that.</span></p>
       <div class="addr">
         <label>NMOS registry is found by <select name="tr10Browse"><option value="">DNS, then mDNS</option><option value="dns">DNS only</option><option value="mdns">mDNS only</option></select></label>
         <label>or is at <input name="tr10Registry" placeholder="192.168.1.20:8010" autocomplete="off" spellcheck="false"></label>
         <label>NMOS port <input name="tr10Port" inputmode="numeric" placeholder="8060" autocomplete="off"></label>
+      </div>
+      <label>NMOS connections <select name="tr10Security"><option value="off">Not encrypted (HTTP)</option><option value="tls">Encrypted (HTTPS)</option><option value="auth">Encrypted, with sign-in (HTTPS, IS-10)</option></select></label>
+      <div id="nmos-secure" class="stack">
+        <p class="hint">For networks in which every NMOS device uses HTTPS (AMWA BCP-003-01). Controllers and registries without it then no longer reach this server. It needs a certificate with an RSA key for the name below, signed by the certificate authority of the network: upload it at the top under <b>HTTPS certificate</b>.</p>
+        <label>Name of this server <input name="tr10Host" placeholder="streamer.example.com" autocomplete="off" spellcheck="false"></label>
+        <label>Root certificate of the network (PEM file) <input type="file" name="nmosRoot" accept=".pem,.crt,.cer"></label>
+        <p class="hint"><span id="nmos-root-state"></span> <button type="button" id="nmos-root-remove">Remove</button></p>
+        <div id="nmos-login" class="stack">
+          <p class="hint">Controllers then need an access token of the network's sign-in server (AMWA IS-10) for everything they see or do here. Every request is written to the log of this server with the client and the user the token names. The clock of this server must be right.</p>
+          <label>Sign-in server <input name="nmosIssuer" placeholder="found in the DNS" autocomplete="off" spellcheck="false"></label>
+          <p class="hint">Its address (issuer), such as <i>https://auth.example.com</i>. Empty: this server asks the DNS for <i>_nmos-auth._tcp</i>. Entering it is safer.</p>
+          <label>Client ID for the registry <input name="nmosClient" autocomplete="off" spellcheck="false"></label>
+          <label>Its secret <input name="nmosSecret" type="password" autocomplete="new-password"></label>
+          <label>Token for registering <input name="nmosInitial" type="password" autocomplete="new-password"></label>
+          <p class="hint">This server signs in at the NMOS registry too. Enter the client that was made for it at the sign-in server, or leave the ID empty: then this server registers there itself, with the token if the sign-in server gave you one, and may have to be approved there.</p>
+        </div>
       </div>
       <p class="hint" id="nmos-state"></p>
       <label>PTP domain <input name="tr10PTP" inputmode="numeric" placeholder="127" autocomplete="off"></label>

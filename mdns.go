@@ -245,6 +245,7 @@ func unpackDNS(b []byte) (m dnsMessage, err error) {
 
 type dnsService struct {
 	Name string // the instance
+	Host string // the machine, in small letters without a dot at the end
 	IP   string
 	Port int
 	TXT  map[string]string
@@ -315,7 +316,7 @@ func (c *dnsCache) services(kind string) (list []dnsService, missing []dnsQuesti
 			missing = append(missing, dnsQuestion{Name: srv.Target, Type: dnsA})
 			continue
 		}
-		s := dnsService{Name: labels[0], IP: ip.String(), Port: srv.Port, TXT: map[string]string{}}
+		s := dnsService{Name: labels[0], Host: strings.TrimSuffix(strings.ToLower(srv.Target), "."), IP: ip.String(), Port: srv.Port, TXT: map[string]string{}}
 		for _, t := range txt {
 			k, v, _ := strings.Cut(t, "=")
 			s.TXT[strings.ToLower(k)] = v

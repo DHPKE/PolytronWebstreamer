@@ -126,6 +126,9 @@ func (s *Server) handler() http.Handler {
 	admin("GET /api/channels/{id}/preview.jpg", s.preview)
 	admin("PUT /api/certificate", s.uploadCertificate)
 	admin("DELETE /api/certificate", s.removeCertificate)
+	only("master", "PUT /api/nmos/root", s.uploadTrust)
+	only("master", "DELETE /api/nmos/root", s.removeTrust)
+	only("master", "PUT /api/nmos/login", s.changeLogin)
 	only("master", "POST /api/scan", s.scan)
 	only("master", "GET /api/ndi/sources", s.listSources(ndiSources))
 	only("master", "GET /api/omt/sources", s.listSources(omtSources))
@@ -455,7 +458,7 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 		"https":     https,
 		"machine": map[string]any{"ports": networkPorts(), "encoders": s.manager.encoders,
 			"ndi": ndiVersion, "ndiProblem": ndiProblem, "omt": omtVersion, "omtProblem": omtProblem,
-			"tr10": tr10Ready, "tr10JXS": tr10JXS, "tr10PEP": tr10PEP, "tr10Problem": tr10Problem, "nmos": s.nmos.view(), "ptp": ptp.view()},
+			"tr10": tr10Ready, "tr10JXS": tr10JXS, "tr10PEP": tr10PEP, "tr10Problem": tr10Problem, "nmos": s.nmos.view(), "nmosRoot": s.certs.nmosTrust().info, "nmosLogin": s.nmos.loginView(), "ptp": ptp.view()},
 		"outputs": map[string]int{"rtmp": portRTMP, "srt": portSRT, "rtsp": portRTSP},
 	})
 }
@@ -728,6 +731,13 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 		c.MulticastIP, c.MulticastTTL, c.AES67, c.PTPClock = q.MulticastIP, q.MulticastTTL, q.AES67, q.PTPClock
 		c.NDIDiscovery, c.OMTDiscovery = discovery, omtDiscovery
 		if q.TR10 != nil {
+			// A page from before an update does not know these settings and must not switch the protection off.
+			switch q.TR10.Security {
+			case "":
+				q.TR10.Security, q.TR10.Host, q.TR10.Issuer = c.TR10.Security, c.TR10.Host, c.TR10.Issuer
+			case "off":
+				q.TR10.Security = ""
+			}
 			if err := q.TR10.check(); err != nil {
 				return err
 			}
@@ -737,6 +747,11 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 			}
 			if q.TR10.SecondPort = ""; q.TR10.SecondIP == c.TR10.SecondIP {
 				q.TR10.SecondPort = c.TR10.SecondPort
+			}
+			if t := q.TR10; t.Enabled && t.Security != "" && (!c.TR10.Enabled || t.Security != c.TR10.Security || t.Host != c.TR10.Host) {
+				if _, err := s.certs.nmosCertificate(t.Host); err != nil {
+					return err
+				}
 			}
 			c.TR10 = *q.TR10
 			if err := checkKeys(c); err != nil {
@@ -779,6 +794,7 @@ func (s *Server) uploadCertificate(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, err)
 		return
 	}
+	s.nmos.look()
 	reply(w, true)
 }
 

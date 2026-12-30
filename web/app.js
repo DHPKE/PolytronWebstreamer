@@ -573,7 +573,35 @@ $("#open-settings").onclick = () => {
   $("#tr10-keys-hint").textContent = machine.tr10 && !machine.tr10PEP ? "The helper on this server was built without encryption." : "Both devices need the same key with the same ID (Privacy Encryption Protocol, VSF TR-10-13, 128 bits). A channel is encrypted once a key is chosen for it.";
   $("#ptp-state").textContent = machine.ptp ? sentence(machine.ptp) : "";
   const nmos = machine.nmos ?? {};
-  $("#nmos-state").textContent = !settings.tr10.enabled ? "" : nmos.problem ? `NMOS: ${sentence(nmos.problem)}` : nmos.url ? `NMOS: ${nmos.state || "starting"}. This server for controllers: ${nmos.url}` : "";
+  $("#nmos-state").textContent = !settings.tr10.enabled ? "" : nmos.problem ? `NMOS: ${sentence(nmos.problem)}` : nmos.url ? `NMOS: ${nmos.state || "starting"}. This server for controllers: ${nmos.url}${nmos.signIn ? `. ${sentence(nmos.signIn)}` : ""}` : "";
+  f.tr10Security.value = settings.tr10.security || "off";
+  f.tr10Host.value = settings.tr10.host ?? "";
+  f.nmosRoot.value = "";
+  const showRoot = root => {
+    $("#nmos-root-state").textContent = root ? `Installed: ${root.names.join(", ")}, valid until ${new Date(root.expires).toLocaleDateString()}. Only registries and devices with a certificate signed by it are trusted.`
+      : "None installed yet: without it this server trusts no registry and no other device.";
+    $("#nmos-root-remove").hidden = !root;
+  };
+  showRoot(machine.nmosRoot);
+  $("#nmos-root-remove").onclick = () => {
+    if (confirm("Remove the root certificate? This server then no longer registers over HTTPS."))
+      run(form, $("#nmos-root-remove"), "", async () => { await api("DELETE", "/nmos/root"); showRoot(null); refresh(); });
+  };
+  const login = machine.nmosLogin ?? {}, typedID = login.own ? "" : login.clientID ?? "";
+  f.nmosIssuer.value = settings.tr10.issuer ?? "";
+  f.nmosClient.value = typedID;
+  f.nmosClient.placeholder = login.own ? `${login.clientID} (registered by this server)` : "";
+  f.nmosSecret.value = f.nmosInitial.value = "";
+  f.nmosSecret.placeholder = typedID ? "saved" : "";
+  f.nmosInitial.placeholder = login.initial ? "saved" : "only when the sign-in server asks for one";
+  const showSecure = () => {
+    const kind = f.tr10Security.value;
+    $("#nmos-secure").hidden = kind === "off";
+    $("#nmos-login").hidden = kind !== "auth";
+    $("#nmos-open").textContent = kind === "auth" ? "They need an access token for that." : "It has no password: everyone who reaches its port can do that.";
+  };
+  f.tr10Security.onchange = showSecure;
+  showSecure();
   const showTR10 = () => { $("#tr10-settings").hidden = !f.tr10.checked; };
   f.tr10.onchange = showTR10;
   showTR10();
@@ -583,10 +611,13 @@ $("#open-settings").onclick = () => {
   form.onsubmit = e => {
     e.preventDefault();
     run(form, form.querySelector(".primary"), "", async () => {
+      if (f.nmosRoot.files[0] && f.tr10.checked && f.tr10Security.value !== "off") await api("PUT", "/nmos/root", {certificate: await f.nmosRoot.files[0].text()});
+      if (f.tr10.checked && f.tr10Security.value === "auth" && (f.nmosClient.value.trim() !== typedID || f.nmosSecret.value || f.nmosInitial.value))
+        await api("PUT", "/nmos/login", {clientID: f.nmosClient.value, secret: f.nmosSecret.value, initial: f.nmosInitial.value});
       await api("PUT", "/settings", {inputIP: f.inputIP.value, encoder: f.encoder.value, publicHost: f.publicHost.value,
         multicastIP: f.multicastIP.value, multicastTTL: Number(f.multicastTTL.value), aes67: f.aes67.checked, ptpClock: f.ptpClock.value,
         ndiDiscovery: f.ndiDiscovery.value, omtDiscovery: f.omtDiscovery.value,
-        tr10: {enabled: f.tr10.checked, port: Number(f.tr10Port.value) || 0, registry: f.tr10Registry.value, browse: f.tr10Browse.value, ptpDomain: f.tr10PTP.value.trim(), secondIP: f.tr10Second.value, keys: [...$("#tr10-keys").children].map(r => r.value())}});
+        tr10: {enabled: f.tr10.checked, port: Number(f.tr10Port.value) || 0, registry: f.tr10Registry.value, browse: f.tr10Browse.value, ptpDomain: f.tr10PTP.value.trim(), security: f.tr10Security.value, host: f.tr10Host.value.trim(), issuer: f.nmosIssuer.value.trim(), secondIP: f.tr10Second.value, keys: [...$("#tr10-keys").children].map(r => r.value())}});
       d.close();
       refresh();
     });

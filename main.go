@@ -77,7 +77,7 @@ func main() {
 	}
 	logKeys(store.get())
 	manager.detectTR10Coders()
-	nmos := newNMOSService(manager)
+	nmos := newNMOSService(manager, certs, loadLogin(*dataDir))
 	nmosCtx, stopNMOS := context.WithCancel(work)
 	nmosDone := make(chan struct{})
 	go func() { nmos.run(nmosCtx); close(nmosDone) }()

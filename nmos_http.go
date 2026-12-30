@@ -1,9 +1,9 @@
 package main
 
 // The HTTP interface of NMOS: IS-04 Node API v1.3, IS-05 Connection API v1.1
-// and IS-11 Stream Compatibility API v1.0. NMOS has no sign-in (IS-10 is not
-// built), so whoever reaches this port can switch and move the TR-10 streams,
-// as with every NMOS device.
+// and IS-11 Stream Compatibility API v1.0. Without the sign-in (nmos_auth.go),
+// which is off by default, whoever reaches this port can switch and move the
+// TR-10 streams, as with every NMOS device.
 
 import (
 	"bytes"
@@ -15,6 +15,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	pathpkg "path"
 	"regexp"
 	"sort"
 	"strconv"
@@ -56,6 +57,9 @@ func (n *NMOS) Handler() http.Handler {
 		allow := r.Header.Get("Access-Control-Request-Headers")
 		if len(allow) > 1000 || allow == "" {
 			allow = "Content-Type, Accept"
+			if n.asks() {
+				allow = "Authorization, Content-Type, Accept"
+			}
 		}
 		h.Set("Access-Control-Allow-Headers", allow)
 		h.Set("Access-Control-Max-Age", "3600")
@@ -66,7 +70,19 @@ func (n *NMOS) Handler() http.Handler {
 			return
 		}
 		path := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+		if n.asks() {
+			// One reading of the path for the permission and for the answer.
+			path = strings.Split(strings.Trim(pathpkg.Clean("/"+r.URL.Path), "/"), "/")
+			if err := n.permit(r, path); err != nil {
+				n.deny(w, err)
+				return
+			}
+		}
 		if path[0] == "" {
+			if n.secured() && r.Method != http.MethodGet && r.Method != http.MethodHead {
+				nmosFail(w, refuse(http.StatusMethodNotAllowed, "Method Not Allowed"))
+				return
+			}
 			nmosReply(w, http.StatusOK, []string{"x-nmos/"})
 			return
 		}
@@ -74,6 +90,10 @@ func (n *NMOS) Handler() http.Handler {
 		// written afterwards: a slow or silent client holds up nobody else.
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
+			if big := (*http.MaxBytesError)(nil); n.secured() && errors.As(err, &big) {
+				nmosFail(w, refuse(http.StatusRequestEntityTooLarge, "the request is too large"))
+				return
+			}
 			nmosFail(w, refuse(http.StatusBadRequest, "the request could not be read"))
 			return
 		}

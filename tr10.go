@@ -49,6 +49,12 @@ type TR10Config struct {
 	SecondPort string `json:"secondPort,omitempty"` // its name, see Caretaker.followPorts
 
 	Keys []TR10Key `json:"keys,omitempty"` // for encrypted streams
+
+	// How the NMOS interface is protected: "" not at all, tls: HTTPS,
+	// auth: HTTPS and a sign-in. See nmos_tls.go and nmos_auth.go.
+	Security string `json:"security,omitempty"`
+	Host     string `json:"host,omitempty"`   // the name of this server its certificate is for
+	Issuer   string `json:"issuer,omitempty"` // address of the sign-in server, empty: look for one in the DNS
 }
 
 // TR10Output is what a channel sends.
@@ -1157,7 +1163,7 @@ func (t *TR10Config) check() error {
 			return errors.New("enter the NMOS registry as name or address with its port, such as 192.168.1.20:8010")
 		}
 	}
-	return nil
+	return t.checkSecurity()
 }
 
 // tr10Descriptions gives the SDP texts of what a channel sends, to copy them
