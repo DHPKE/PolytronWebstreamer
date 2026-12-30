@@ -87,7 +87,7 @@ The owner wants the server to run for years without reboots or maintenance, with
 - `gate` limits guessing: one check at a time, at most three waiting per address. Owner and viewers have one each, so that nobody can lock the owner out.
 - A page that shows the sign-in asks again every 10 s: a screen must recover by itself when the switch is taken back.
 - Reviewed by three readers, each finding checked by another one: 5 fixed.
-- Tested in WSL (master, edge and an edge of an older version in namespaces): with and without key over HLS, WebRTC (WHEP), RTMP, SRT and RTSP on master and edge; 16 players at once, the eight with a renewed key ended within 4 s on both servers, the others went on; no key in any log. Pages in Chromium, WebKit and Firefox.
+- Tested in WSL (master, edge and an edge of an older version in namespaces): with and without key over HLS, WebRTC (WHEP), RTMP, SRT and RTSP on master and edge; 16 players at once, the eight with a renewed key ended within 4 s on both servers, the others went on; no key in any log. Port 8443 blocked between them: the edge lost the channel with login within 145 s, kept the open one, and had both back 3 s after the block ended. The same players and the pairing on the owner's server (30 December 2026, in namespaces, with the rights of the service); `install.sh` over the running version, the way back rehearsed (`/root/polytron-before-logins/rollback.sh`, 8 s). Pages in Chromium, WebKit and Firefox. Not tested: a TV or a VLC window with such an address (FFmpeg stood in for them), a player embedded in another website.
 
 ### Website (`site.go`, `web/site.*`, `web/frame.*`)
 
