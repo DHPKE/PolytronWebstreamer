@@ -179,6 +179,12 @@ func (s *Server) handler() http.Handler {
 	// Viewers use one port for everything a browser needs.
 	mux.Handle("/live/", s.balance(engineProxy(engineHLS)))
 	mux.Handle("/rtc/", engineProxy(engineWebRTC))
+	joint := s.joint(engineProxy(engineHLS))
+	mux.HandleFunc("GET /multi/{id}/index.m3u8", joint)
+	mux.HandleFunc("GET /multi/{id}/{quality}/{file}", joint)
+	for _, q := range smaller {
+		mux.Handle(fmt.Sprintf("/rtc%d/", q.height), engineProxy(engineWebRTC))
+	}
 	// Encoders that send WebRTC (WHIP) to a pushed channel.
 	mux.Handle("/in/", engineProxy(engineWebRTC))
 	return secure(mux)
@@ -233,7 +239,7 @@ func secure(next http.Handler) http.Handler {
 		}
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")
-		if !strings.HasPrefix(r.URL.Path, "/live/") && !strings.HasPrefix(r.URL.Path, "/rtc/") {
+		if kind, _, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/"); kind != "live" && kind != "multi" && !isRTC(kind) {
 			h.Set("Cache-Control", "no-cache")
 			csp := "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'"
 			if p := r.URL.Path; p == "/" || p == "/site/" || strings.HasPrefix(p, "/watch/") {
@@ -882,11 +888,18 @@ func (s *Server) watchInfo(w http.ResponseWriter, r *http.Request) {
 				// Edges first; this server only takes viewers when no edge can.
 				servers = append(s.cluster.pick(cfg, "", c.Login), "")
 			}
+			var qualities []int
+			if len(servers) == 1 && cfg.Role == "master" { // edges have only the best one
+				qualities = s.manager.qualities(c.ID)
+				if qualities == nil && c.wantsQualities() {
+					qualities = []int{} // not yet: the player asks again
+				}
+			}
 			var bug map[string]any
 			if cfg.Role == "master" {
 				bug = bugView(cfg.Site.withDefaults(nil))
 			}
-			reply(w, map[string]any{"name": c.Name, "hls": c.Outputs.HLS, "webrtc": c.Outputs.WebRTC, "servers": servers, "bug": bug, "key": key})
+			reply(w, map[string]any{"name": c.Name, "hls": c.Outputs.HLS, "webrtc": c.Outputs.WebRTC, "servers": servers, "bug": bug, "key": key, "qualities": qualities})
 			return
 		}
 	}

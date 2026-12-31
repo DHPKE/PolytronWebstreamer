@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Polytron Webstreamer</title>
 <link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/player.css">
 </head>
 <body>
 <main id="gate" class="gate" hidden>
@@ -259,6 +260,8 @@
     <label class="switch"><input type="checkbox" name="enabled"> Channel is on</label>
     <label class="switch"><input type="checkbox" name="login"> Only with login</label>
     <p class="hint" id="login-hint" hidden></p>
+    <label class="switch"><input type="checkbox" name="qualities"> Several qualities in the player (1080p, 720p, 480p)</label>
+    <p class="hint">Viewers choose the picture quality, or the player adapts it to their connection. The server then converts this channel into the smaller sizes all the time.</p>
     <h3>Input</h3>
     <div class="addr">
       <label>Type

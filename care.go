@@ -341,6 +341,9 @@ func (c *Caretaker) audience(ctx context.Context) (audience, error) {
 		}
 		a.add(protocol, list)
 	}
+	for id := range c.engine.jointViewers(time.Now()) {
+		a.busy[id] = true
+	}
 	list, err := c.engine.list(ctx, "/rtspssessions")
 	if err != nil {
 		return a, err
@@ -371,7 +374,7 @@ func (a *audience) add(protocol string, list []viewer) {
 			}
 		case protocol == "rtsp" && isLoopback(v.RemoteAddr):
 			// this server's own programs
-		case kind == "live" || kind == "rtc":
+		case kind == "live" || isRTC(kind):
 			a.busy[id] = true
 		}
 	}
@@ -422,6 +425,8 @@ func (c *Caretaker) refresh(a audience, now time.Time) {
 			gpu = r.ndi
 		case r.omt != nil && r.omtGPU.over() && !r.gpu.paused() && omtReceivers == 0:
 			gpu = r.omt
+		case r.ladder != nil && r.ladderGPU.over() && !r.gpu.paused():
+			gpu = r.ladder
 		case r.tr10 != nil && r.tr10GPU.over() && !r.gpu.paused() && isNight(now): // nobody knows who receives
 			gpu = r.tr10
 		}

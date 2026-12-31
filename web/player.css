@@ -1,0 +1,8 @@
+/* The quality menu of the player, on every page that has one. */
+.screen > .cover { position: absolute; inset: 0; pointer-events: none; }
+.quality { position: absolute; top: 10px; right: 10px; width: auto; height: 36px; min-height: 0; margin: 0; padding: 0 10px; border: 0; border-radius: 8px; background: rgba(10, 12, 14, .55); color: #fff; font: inherit; font-size: 13px; cursor: pointer; opacity: 0; transition: opacity .2s; -webkit-appearance: none; appearance: none; -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); }
+.quality[hidden] { display: none; }
+.quality option { background: #14181c; color: #fff; }
+.quality:has(~ .full) { right: 54px; }
+.screen:hover .quality, .quality:focus-visible { opacity: 1; }
+@media (hover: none) { .quality { opacity: .8; } }

@@ -1326,7 +1326,7 @@ func (m *Manager) relaySpec(key, src string, c Channel, r *running, secret strin
 			"-analyzeduration", "1000000", "-rtsp_transport", "tcp", "-timeout", "8000000", "-i", src,
 			// Copying AAC from RTSP to RTSP stalls FFmpeg after a few seconds, so the sound is encoded again.
 			"-map", "0", "-c:v", "copy", "-c:a", "aac", "-b:a", "160k"}
-		args = append(args, m.engine.publishMain(c.ID, video)...)
+		args = append(args, m.engine.publish(mainPath(c.ID), video)...)
 		if c.Outputs.WebRTC {
 			args = append(args, "-map", "0", "-c:v", "copy", "-c:a", "libopus", "-b:a", "128k",
 				"-f", "rtsp", "-rtsp_transport", "tcp", m.engine.internalURL(rtcPath(c.ID)))

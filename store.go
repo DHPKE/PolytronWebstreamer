@@ -56,6 +56,8 @@ type Channel struct {
 	Height  int     `json:"height"`  // maximum height, 0 = same as input
 	Outputs Outputs `json:"outputs"`
 	Pushes  []Push  `json:"pushes"`
+	// The player offers smaller pictures too, see qualities.go. Only on a master.
+	Qualities bool `json:"qualities"`
 	// Multicast is sent only by a master, on the local network.
 	Multicast Multicast `json:"multicast"`
 	// TR-10 streams, only on a master, see tr10.go.

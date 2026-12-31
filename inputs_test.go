@@ -206,7 +206,7 @@ func TestPublishMain(t *testing.T) {
 	st := &Store{cfg: Config{EngineSecret: "secret"}}
 	e := &Engine{store: st}
 	for video, want := range map[string]string{"h264": "rtmp://", "hevc": "rtmp://", "mpeg2video": "rtsp://", "vp8": "rtsp://"} {
-		args := e.publishMain("cam", video)
+		args := e.publish(mainPath("cam"), video)
 		last := args[len(args)-1]
 		if !strings.HasPrefix(last, want) || !strings.Contains(last, "live/cam") {
 			t.Errorf("%s goes to %s, want %s", video, last, want)

@@ -19,6 +19,8 @@ export function decorate(box, bug) {
     img.style.opacity = bug.opacity / 100;
     box.append(img);
   }
+  const quality = box.querySelector(":scope > .quality");
+  if (quality) box.append(quality); // behind the bug, whose place decides about theirs
   if (box.requestFullscreen) {
     const full = document.createElement("button");
     full.type = "button";

@@ -306,7 +306,7 @@ function openPlayer(id) {
   const c = state.channels.find(c => c.id === id), d = $("#player");
   d.querySelector("h2").textContent = c.name;
   open(d);
-  stopPlayer = play(d.querySelector(".screen"), id, {...c.outputs, key: c.login && state.key});
+  stopPlayer = play(d.querySelector(".screen"), id, {...c.outputs, qualities: state.status[id]?.qualities, key: c.login && state.key});
 }
 $("#player").addEventListener("close", () => stopPlayer());
 
@@ -375,6 +375,7 @@ function openChannel(id) {
   f.name.value = c.name;
   f.enabled.checked = c.enabled;
   f.login.checked = c.login;
+  f.qualities.checked = c.qualities;
   const showLogin = () => {
     const open = ["ndi", "omt"].filter(k => c.outputs[k]).map(k => k.toUpperCase());
     if (f.mcVideo.checked || f.mcAudio.checked) open.push("multicast");
@@ -451,7 +452,7 @@ function openChannel(id) {
     e.preventDefault();
     run(form, form.querySelector(".primary"), "", async () => {
       await api("PUT", `/channels/${encodeURIComponent(id)}`, {
-        name: f.name.value, enabled: f.enabled.checked, login: f.login.checked, convert: f.convert.value,
+        name: f.name.value, enabled: f.enabled.checked, login: f.login.checked, qualities: f.qualities.checked, convert: f.convert.value,
         url: {other: () => f.inURL.value, ndi: () => "ndi://" + f.inSource.value.trim(), omt: () => "omt://" + f.inSource.value.trim(), tr10: () => "tr10://", push: () => newKey ? "push://new" : pushed ? c.url : "push"}[f.inType.value]?.()
           ?? `${f.inType.value}://${f.inHost.value.trim()}:${f.inPort.value.trim()}`,
         height: Number(f.height.value), pushes: [...$("#pushes").children].map(r => r.value()),

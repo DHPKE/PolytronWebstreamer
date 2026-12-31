@@ -80,6 +80,15 @@ Raw pictures (NDI, OMT, JPEG XS, uncompressed) and everything browsers cannot pl
 
 **Graphics chips:** Settings › "Video conversion runs on" chooses the processor or a graphics chip: NVIDIA (NVENC), Intel Quick Sync, or Intel/AMD through VA-API (`/dev/dri/renderD128`). With a chip, the whole conversion stays on it: decoding, deinterlacing, scaling and encoding, and only the preview picture every 2 s comes back to the processor. At start the server tries this with a short H.264 and a short MPEG-2 test clip per chip and logs `GPU chains: …`; a format the chip cannot decode is decoded by the processor as before. `install.sh` sets this up for Intel and AMD; with Docker use `docker-compose.gpu.yml` (Intel only). By hand: install the VA-API driver (`intel-media-va-driver-non-free` on Debian/Ubuntu, or `intel-media-va-driver`) and give the server's user access to `/dev/dri` (group `render`). Older Intel chips may offer only VA-API and not Quick Sync; the automatic choice then takes VA-API. Encoders such as OBS should send H.264 without B-frames (and with a keyframe every 2 s) so that a channel with WebRTC can be passed through instead of converted.
 
+### Picture quality
+
+**Edit → Several qualities in the player** adds a menu to the player, on the website, on the player page and in other websites: **Auto**, 1080p, 720p and 480p (only sizes below the channel's own). The browser remembers the choice.
+
+- **Auto** follows the viewer's connection and does not load more than the player can show. It goes down within a few seconds when the connection is too slow, and up again when there is room. With WebRTC it can only find that out by trying, so it waits 20 seconds first, and longer after each try that failed.
+- The server makes 720p (about 3.3 Mbit/s at 50 or 60 pictures a second, 2.2 at 25 or 30) and 480p (1.3 or 0.85 Mbit/s) all the time, whether somebody watches or not. That costs about as much again as converting the channel, so switch it on where it is needed.
+- HLS and WebRTC only; all other outputs keep the full quality, and so does the HLS address for VLC and TVs. Devices that choose a quality by themselves can take `http://SERVER:8080/multi/CHANNEL/index.m3u8`.
+- Channels that are watched through edge servers have no menu yet: edges fetch only the full quality.
+
 ### Edge servers
 
 Edges take viewers off the master. Install the server the same way on another machine and choose **Edge** on the first start. The edge lists the masters it finds on the local network; press **Connect to master**, or type the master's address. The master then shows a request with a six-digit code: press **Accept** only if the edge shows the same code. Both need the same version for this step; edges that are connected already stay connected through an update.

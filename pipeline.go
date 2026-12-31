@@ -48,6 +48,8 @@ type running struct {
 	omt    *proc
 	tr10   *proc
 
+	ladder, ladderRTC *proc // smaller pictures for the player, see qualities.go
+
 	mu        sync.Mutex
 	live      bool
 	info      *Program
@@ -56,10 +58,11 @@ type running struct {
 	sound     string    // why there is none although a stream arrives, see tr10_aes3.go
 	noData    string    // why the ancillary data that is connected is not passed on
 	watched   time.Time // when somebody last watched, see care.go
+	heights   []int     // the qualities the player can choose from now
 	// NDI and OMT receivers that are connected.
 	receivers, omtReceivers int
 
-	gpu, ndiGPU, omtGPU, tr10GPU gpuGuard // of the input and of the NDI, OMT and TR-10 senders
+	gpu, ndiGPU, omtGPU, tr10GPU, ladderGPU gpuGuard // of the input, the NDI, OMT and TR-10 senders and the smaller pictures
 
 	places         tr10Places // where the TR-10 streams go
 	sent, received pathWatch  // redundant TR-10 streams
@@ -224,7 +227,7 @@ func (r *running) procs() []*proc {
 	for _, p := range r.pushes {
 		list = append(list, p)
 	}
-	for _, p := range []*proc{r.mcast, r.aes67, r.ndi, r.omt, r.tr10, r.rtc, r.ingest} {
+	for _, p := range []*proc{r.mcast, r.aes67, r.ndi, r.omt, r.tr10, r.ladderRTC, r.ladder, r.rtc, r.ingest} {
 		if p != nil {
 			list = append(list, p)
 		}
@@ -360,6 +363,7 @@ func (m *Manager) applyChannel(cfg Config, c Channel) {
 	m.applyNDI(cfg, c, r)
 	m.applyOMT(c, r)
 	m.applyTR10(cfg, c, r)
+	m.applyQualities(cfg, c, r)
 }
 
 // applyMulticast starts or stops the multicast senders of a channel.
@@ -668,7 +672,7 @@ func (m *Manager) ingestArgs(cfg Config, c Channel, src string, p Program, conve
 		} else {
 			args = append(args, "-c:v", "copy")
 		}
-		args = append(args, m.engine.publishMain(c.ID, video)...)
+		args = append(args, m.engine.publish(mainPath(c.ID), video)...)
 	}
 	preview := "select='isnan(prev_selected_t)+gte(t-prev_selected_t,2)',scale=480:270"
 	if gpu {
@@ -755,6 +759,11 @@ func hwFilter(encoder, scale string, interlaced bool) string {
 }
 
 func videoArgs(encoder string, p Program, maxHeight int) []string {
+	return encodeArgs(encoder, p, maxHeight, 0)
+}
+
+// encodeArgs is for at most so many kbit/s at up to 30 pictures a second; 0: fits the picture.
+func encodeArgs(encoder string, p Program, maxHeight, kbit int) []string {
 	h := p.Height
 	if maxHeight > 0 && maxHeight < h {
 		h = maxHeight
@@ -777,14 +786,16 @@ func videoArgs(encoder string, p Program, maxHeight int) []string {
 			filter = "setfield=tff," + filter
 		}
 	}
-	kbit := 2000
 	switch {
+	case kbit > 0:
 	case h > 1080:
 		kbit = 14000
 	case h > 720:
 		kbit = 5000
 	case h > 576:
 		kbit = 3500
+	default:
+		kbit = 2000
 	}
 	if p.FPS > 31 && !p.Interlaced {
 		kbit = kbit * 3 / 2
@@ -914,6 +925,8 @@ type Status struct {
 	OMT       string            `json:"omt,omitempty"`
 	TR10      string            `json:"tr10,omitempty"`
 	TR10Kbit  int               `json:"tr10Kbit,omitempty"`
+	Ladder    string            `json:"ladder,omitempty"`    // the program for the smaller pictures
+	Qualities []int             `json:"qualities,omitempty"` // heights the player can choose from
 	// Of redundant TR-10 streams: how the two paths are doing.
 	Sent     *PathStatus `json:"sentPaths,omitempty"`
 	Received *PathStatus `json:"receivedPaths,omitempty"`
@@ -965,7 +978,7 @@ func (m *Manager) newStatus() map[string]Status {
 	for id, r := range m.channels {
 		_, procErr := r.ingest.status()
 		r.mu.Lock()
-		s := Status{State: "starting", Problem: r.problem, Sound: r.sound, NoData: r.noData, Input: r.info, Converted: r.converted, Viewers: viewers[id],
+		s := Status{State: "starting", Problem: r.problem, Sound: r.sound, NoData: r.noData, Input: r.info, Converted: r.converted, Viewers: viewers[id], Qualities: slices.Clone(r.heights),
 			Pushes: map[string]string{}, Multicast: map[string]string{}}
 		for kind, n := range map[string]int{"ndi": r.receivers, "omt": r.omtReceivers} {
 			if n > 0 {
@@ -997,6 +1010,9 @@ func (m *Manager) newStatus() map[string]Status {
 		}
 		if r.omt != nil {
 			s.OMT = outputState(r.omt, live)
+		}
+		if r.ladder != nil {
+			s.Ladder = outputState(r.ladder, live)
 		}
 		if r.tr10 != nil {
 			s.TR10 = outputState(r.tr10, live)

@@ -33,6 +33,9 @@ type Engine struct {
 	readyMu sync.Mutex
 	ready   map[string]bool // paths something publishes to
 	readyAt time.Time
+
+	jointMu sync.Mutex
+	joint   map[string]*jointChannel // viewers of HLS in several qualities, see qualities.go
 }
 
 func newEngine(store *Store, certs *Certs, dir string) *Engine {
@@ -60,7 +63,7 @@ func (e *Engine) internalURL(path string) string {
 	return fmt.Sprintf("rtsp://%s:%s@%s/%s", engineUser, e.store.get().EngineSecret, engineRTSP, path)
 }
 
-// publishMain is how FFmpeg hands a finished channel to the engine: over RTMP,
+// publish is how FFmpeg hands a finished channel to the engine: over RTMP,
 // which carries the times of picture and sound. Over RTSP the engine counts
 // each of the two from the moment it first arrives, and AAC then was up to
 // 0.4 s away from its picture in every output (measured). Only RTSP takes
@@ -68,12 +71,12 @@ func (e *Engine) internalURL(path string) string {
 // SRT was tried for them and was no better.
 // Without flush_packets FFmpeg gathers 32 KB before it writes: a still picture
 // then reached every output in bursts of two seconds (measured).
-func (e *Engine) publishMain(id, video string) []string {
+func (e *Engine) publish(path, video string) []string {
 	if video != "h264" && video != "hevc" {
-		return []string{"-f", "rtsp", "-rtsp_transport", "tcp", e.internalURL(mainPath(id))}
+		return []string{"-f", "rtsp", "-rtsp_transport", "tcp", e.internalURL(path)}
 	}
 	return []string{"-flush_packets", "1", "-flvflags", "no_duration_filesize", "-f", "flv", fmt.Sprintf("rtmp://127.0.0.1:%d/%s?user=%s&pass=%s",
-		portRTMP, mainPath(id), engineUser, e.store.get().EngineSecret)}
+		portRTMP, path, engineUser, e.store.get().EngineSecret)}
 }
 
 func (e *Engine) redact(s string) string {
@@ -103,7 +106,7 @@ func (e *Engine) start(ctx context.Context) (*proc, error) {
 	written, inFile := false, "" // by this server: an older file leads the engine to the wrong port
 	write := func() error {
 		hosts := publicHosts(e.store.get())
-		err := writeFile(file, []byte(engineConfig(ln.Addr().String(), crt, key, hosts)))
+		err := writeFile(file, []byte(engineConfig(ln.Addr().String(), crt, key, hosts, e.store.get().EngineSecret)))
 		if err != nil && !written {
 			return err
 		}
@@ -129,7 +132,7 @@ func (e *Engine) start(ctx context.Context) (*proc, error) {
 	}), nil
 }
 
-func engineConfig(auth, crt, key, hosts string) string {
+func engineConfig(auth, crt, key, hosts, secret string) string {
 	return fmt.Sprintf(`# Written by the server on every start of the engine. Changes made here are lost.
 logLevel: warn
 authMethod: http
@@ -150,6 +153,7 @@ hlsAddress: %s
 hlsVariant: fmp4
 hlsSegmentCount: 6
 hlsSegmentDuration: 1s
+hlsCDNSecret: %s
 webrtc: true
 webrtcAddress: %s
 webrtcLocalUDPAddress: :%d
@@ -160,7 +164,7 @@ srtAddress: :%d
 moq: false
 paths:
   all_others:
-`, auth, engineAPI, portRTSP, portRTSPS, yamlString(crt), yamlString(key), portRTMP, engineHLS, engineWebRTC,
+`, auth, engineAPI, portRTSP, portRTSPS, yamlString(crt), yamlString(key), portRTMP, engineHLS, yamlString(secret), engineWebRTC,
 		portWebRTC, portWebRTC, hosts, portSRT)
 }
 
@@ -256,7 +260,7 @@ func allowed(cfg Config, path, protocol string) bool {
 		case "rtsp":
 			return kind == "live" && c.Outputs.RTSP
 		case "webrtc":
-			return kind == "rtc" && c.Outputs.WebRTC
+			return c.Outputs.WebRTC && (kind == "rtc" || c.Qualities && isRTC(kind))
 		}
 	}
 	return false
@@ -348,6 +352,7 @@ type viewer struct {
 	RemoteAddr string `json:"remoteAddr"`
 	Query      string `json:"query"`
 	User       string `json:"user"`
+	Joint      bool   `json:"isCDN"` // this server asks for all viewers of a quality, see qualities.go
 }
 
 var viewerLists = map[string]string{
@@ -361,7 +366,7 @@ func (e *Engine) viewers(ctx context.Context, protocol string) ([]viewer, error)
 	list, err := e.sessions(ctx, protocol)
 	var res []viewer
 	for _, v := range list {
-		if (v.State == "" || v.State == "read") && !(protocol == "rtsp" && isLoopback(v.RemoteAddr)) {
+		if (v.State == "" || v.State == "read") && !v.Joint && !(protocol == "rtsp" && isLoopback(v.RemoteAddr)) {
 			res = append(res, v)
 		}
 	}
@@ -447,9 +452,11 @@ func (e *Engine) dropForbidden(ctx context.Context) {
 		for _, v := range list {
 			ok := true
 			switch v.State {
+			case "":
+				ok = v.Joint || mayWatch(cfg, v.Path, protocol, v.Query)
 			case "publish":
 				ok = !strings.HasPrefix(v.Path, "in/") || mayPublish(cfg, v.Path)
-			case "", "read":
+			case "read":
 				edge, isEdge := strings.CutPrefix(v.User, "edge-") // kickFrom is for those
 				ok = isLoopback(v.RemoteAddr) && protocol == "rtsp" || isEdge && findEdge(cfg, edge) != nil && v.Query == "" && e.edgeMayHave(cfg, edge, v.Path) ||
 					mayWatch(cfg, v.Path, protocol, v.Query)
@@ -477,6 +484,12 @@ func (e *Engine) countViewers(ctx context.Context) map[string]map[string]int {
 			}
 			res[id][protocol]++
 		}
+	}
+	for id, n := range e.jointViewers(time.Now()) {
+		if res[id] == nil {
+			res[id] = map[string]int{}
+		}
+		res[id]["hls"] += n
 	}
 	return res
 }
