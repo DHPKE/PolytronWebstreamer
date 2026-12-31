@@ -91,3 +91,24 @@ func TestNDIPictureArgs(t *testing.T) {
 		}
 	}
 }
+
+// Raw pictures of NDI and OMT are converted on the chip where the start-up test worked.
+func TestRawChain(t *testing.T) {
+	raw := Program{Video: "rawvideo", PixFmt: "uyvy422", Width: 1920, Height: 1080, FPS: 60, ndi: true}
+	filter := func(p Program, encoder string) string { return videoArgs(encoder, p, 720)[1] }
+	for _, on := range []bool{false, true} {
+		withChains(t, map[bool][]string{true: {"vaapi|uyvy422"}}[on]...)
+		if f := filter(raw, "vaapi"); strings.Contains(f, "hwupload,scale_vaapi=") != on || !strings.HasPrefix(f, "setparams=range=tv:color_primaries=bt709") {
+			t.Errorf("chain %v: %s", on, f)
+		}
+	}
+	other := raw
+	other.Interlaced = true
+	rgb := raw
+	rgb.PixFmt = "bgra"
+	for _, f := range []string{filter(other, "vaapi"), filter(rgb, "vaapi"), filter(raw, "cpu"), filter(raw, "nvidia")} {
+		if strings.Contains(f, "scale_vaapi") {
+			t.Errorf("not for the chip: %s", f)
+		}
+	}
+}

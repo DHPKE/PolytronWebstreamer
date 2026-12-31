@@ -727,6 +727,13 @@ func gpuChain(encoder string, p Program) bool {
 	return !p.ndi && p.PixFmt == "yuv420p" && hwChains[encoder+"|"+p.Video]
 }
 
+// rawChain tells whether the chip also takes over the colours and the size of
+// raw pictures (NDI, OMT): 1080p60 then needs 0.5 instead of 1.3 processor
+// cores (i3-7100U, measured). Interlaced ones stay with the processor.
+func rawChain(encoder string, p Program) bool {
+	return p.ndi && !p.Interlaced && encoder == "vaapi" && hwChains[encoder+"|"+p.PixFmt]
+}
+
 // hwInputArgs: FFmpeg's options before the input for a GPU chain. Intel
 // chips (Quick Sync or VA-API) decode and filter through VA-API.
 func hwInputArgs(encoder string) []string {
@@ -822,6 +829,8 @@ func encodeArgs(encoder string, p Program, maxHeight, kbit int) []string {
 	vf := filter + ",format=" + pix
 	if gpuChain(encoder, p) {
 		vf = hwFilter(encoder, scale, p.Interlaced)
+	} else if rawChain(encoder, p) {
+		vf = p.colours().params() + ",hwupload," + hwFilter(encoder, scale, false)
 	}
 	args := append([]string{"-vf", vf}, codec...)
 	return append(args, "-profile:v", "main", "-bf", "0", "-g", fmt.Sprint(int(fps*2+0.5)),
@@ -897,6 +906,18 @@ func (m *Manager) detectChains() {
 			}
 			found = append(found, e+" "+codec)
 		}
+	}
+	if slices.Contains(m.encoders, "vaapi") {
+		hwChains["vaapi|uyvy422"] = true
+		args := []string{"-v", "error", "-nostdin", "-vaapi_device", vaapiDevice, "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=50,format=uyvy422", "-t", "1"}
+		args = append(args, videoArgs("vaapi", Program{Video: "rawvideo", PixFmt: "uyvy422", Width: 1280, Height: 720, FPS: 50, ndi: true}, 0)...)
+		ctx, cancel := context.WithTimeout(m.ctx, 30*time.Second)
+		if waitAtMost(ctx, exec.CommandContext(ctx, *ffmpegPath, append(args, "-f", "null", "-")...).Run) == nil {
+			found = append(found, "vaapi raw")
+		} else {
+			delete(hwChains, "vaapi|uyvy422")
+		}
+		cancel()
 	}
 	slices.Sort(found)
 	log.Printf("GPU chains (decode to encode on the GPU): %v", found)

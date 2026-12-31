@@ -284,6 +284,7 @@ export function play(box, id, formats, servers = [""], locked = () => {}) {
       trouble = calm = 0;
       to(wanted());
     };
+    if (choice) move(); // perhaps chosen while this was connecting
     // Every 2 seconds: is this quality too much, or could it be better?
     timer = setInterval(async () => {
       const c = line, now = await c?.report().catch(() => null);
