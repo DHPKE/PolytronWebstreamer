@@ -135,6 +135,7 @@ summary { cursor: pointer; font-weight: 600; font-size: 13px; color: var(--muted
 textarea.mono { font-family: var(--mono); font-size: 12px; }
 .found { max-height: 50dvh; overflow: auto; padding: 4px; }
 .found-row { display: grid; grid-template-columns: 20px 128px minmax(0, 1fr); gap: 12px; align-items: center; padding: 8px; border-radius: 10px; }
+.found-row .info { overflow-wrap: anywhere; }
 .found-row:has(:checked) { background: var(--well); }
 .found-row img, .nopic { width: 128px; aspect-ratio: 16/9; border-radius: 6px; background: #05080b; }
 

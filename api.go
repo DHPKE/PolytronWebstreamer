@@ -538,9 +538,6 @@ func (s *Server) scan(w http.ResponseWriter, r *http.Request) {
 				addrs = append(addrs, f.URL)
 			}
 		}
-		if len(srt) == 0 {
-			err = fmt.Errorf("no SRT stream arrives. Let the sender call this server (type Caller) on a port from %d to %d", portSRT, lastSRT)
-		}
 	case hasPrefixFold(a, ndiScheme), hasPrefixFold(a, omtScheme), hasPrefixFold(a, srtScheme):
 		var addr string
 		if addr, err = normalizeInput(a); err == nil {
@@ -558,10 +555,12 @@ func (s *Server) scan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.scanning.Unlock()
-	found, err := scan(r.Context(), addrs, s.store.get().InputIP, s.manager.engine)
-	if err != nil {
-		fail(w, http.StatusBadGateway, err)
-		return
+	found := []Found{}
+	if len(addrs) > 0 { // none: no SRT stream arrives
+		if found, err = scan(r.Context(), addrs, s.store.get().InputIP, s.manager.engine); err != nil {
+			fail(w, http.StatusBadGateway, err)
+			return
+		}
 	}
 	for _, f := range srt {
 		if f.Problem != "" {

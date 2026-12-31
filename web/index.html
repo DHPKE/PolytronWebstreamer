@@ -94,7 +94,7 @@
       <input id="scan-address" placeholder="224.2.2.1:1234-1250" required autocomplete="off" spellcheck="false">
     </label>
     <p class="hint">One address such as 224.2.2.1:1234. Several ports of one address: 224.2.2.1:1234-1250 or 224.2.2.1:1234,1236,1240. Several addresses: 239.1.1.1-20:1234. Plain UDP is assumed; addresses starting with rtp, srt, rtmp, rtsp or http also work.</p>
-    <div class="row"><span>Or show what is there:</span> <button type="button" data-find="srt" title="SRT streams that are sent to this server">SRT</button> <button type="button" data-find="ndi" title="NDI sources on the network">NDI</button> <button type="button" data-find="omt" title="OMT sources on the network">OMT</button></div>
+    <div class="row"><span>Or show what is there:</span> <button type="button" data-find="srt" title="SRT streams that are sent to this server, or a port to wait on">SRT</button> <button type="button" data-find="ndi" title="NDI sources on the network">NDI</button> <button type="button" data-find="omt" title="OMT sources on the network">OMT</button></div>
     <p class="error" role="alert"></p>
     <div class="actions"><button type="button" id="add-encoder" title="A channel that OBS, vMix or a hardware encoder sends to, with RTMP, SRT, RTSP or WebRTC">Channel for an encoder</button><span class="grow"></span><button type="button" data-close>Cancel</button><button class="primary" id="scan-button">Find channels</button></div>
   </form>
@@ -273,7 +273,7 @@
       <button type="button" class="in-source" id="in-source-find">Find</button>
       <label class="in-other">Address <input name="inURL" placeholder="srt://server:9000" autocomplete="off" spellcheck="false"></label>
     </div>
-    <label id="in-sources" hidden>Found on the network <select name="inFound"></select></label>
+    <label id="in-sources" hidden><span id="in-sources-name">Found on the network</span> <select name="inFound"></select></label>
     <div class="in-push">
       <div id="in-push-links" class="links"></div>
       <button type="button" id="in-push-key">New stream key</button>

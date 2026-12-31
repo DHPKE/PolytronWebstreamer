@@ -165,6 +165,16 @@ function srtLabel(url) {
   return `port ${port}` + (stream ? `, stream ID ${stream.length > 24 ? stream.slice(0, 20) + "…" : stream}` : "");
 }
 
+// What a sender must be set to for a channel that waits on an SRT port.
+const srtSender = url => {
+  const [, port, stream] = url.match(/^srtin:\/\/(\d+)\/?(.*)$/s);
+  return `Set the sender (vMix and others) to type Caller, hostname ${serverName()}, port ${port}, no passphrase, `
+    + (stream ? `stream ID ${stream}.` : port === "8890" ? "no stream ID." : "any stream ID or none.") + " The channel waits and goes live when it sends.";
+};
+// The ports a channel can wait on before anything arrives there; on 8890 the stream ID decides.
+const freeSRTPorts = (id, taken = []) => Array.from({length: 9}, (_, i) => `srtin://${8891 + i}`)
+  .filter(url => !taken.includes(url) && !state.channels.some(c => c.id !== id && c.url === url));
+
 function inputLabel(c) {
   if (c.url.startsWith("srtin://")) return `From SRT, ${srtLabel(c.url)}`;
   if (c.url.startsWith("push://")) return "An encoder sends to this channel";
@@ -422,7 +432,7 @@ function openChannel(id) {
     omt: "An OMT (Open Media Transport) source on the local network, written as MACHINE (Name), or its address such as 10.1.1.5:6400. Find lists the sources this server sees.",
     tr10: "JPEG XS, uncompressed, H.264 or H.265 pictures and PCM sound from a device that follows VSF TR-10 or SMPTE ST 2110. NMOS controllers can connect this channel too, once it is saved.",
     push: "Encoders such as OBS, vMix or a hardware encoder send to this server with RTMP, SRT, RTSP or WebRTC (WHIP). The stream key is the password: whoever has it can send to this channel.",
-    srtin: `An SRT stream that is sent to this server. Find lists the streams that arrive now. In vMix and other senders: type Caller, hostname ${serverName()}, a port from 8890 to 8899 and no passphrase. Give each stream a port of its own, then the stream ID does not matter. On port 8890 the stream ID tells several streams apart.`,
+    srtin: `An SRT stream that is sent to this server. Choose one that arrives now, or a port the channel shall wait on. In vMix and other senders: type Caller, hostname ${serverName()}, a port from 8890 to 8899 and no passphrase. Give each stream a port of its own, then the stream ID does not matter. On port 8890 the stream ID tells several streams apart.`,
     other: "A stream this server fetches: srt://, rtmp://, rtsp:// or http(s):// (HLS).",
   };
   const showType = () => {
@@ -431,12 +441,13 @@ function openChannel(id) {
     d.querySelectorAll(".in-source").forEach(e => e.hidden = type !== "ndi" && type !== "omt" && (type !== "srtin" || e.id !== "in-source-find"));
     $("#in-source-name").textContent = `${type.toUpperCase()} source`;
     $("#in-sources").hidden = type !== "srtin";
-    if (type === "srtin") showSRT([]);
+    $("#in-sources-name").textContent = type === "srtin" ? "Stream or port" : "Found on the network";
     d.querySelector(".in-tr10").hidden = type !== "tr10";
     d.querySelector(".in-push").hidden = type !== "push";
     d.querySelector(".in-other").hidden = type !== "other";
     for (const e of d.querySelectorAll(".tr10-data")) e.hidden = type !== "tr10" || !f.trData.checked || e.matches(".tr10-second") && !state.settings.tr10.secondIP;
     $("#in-hint").textContent = hints[type];
+    if (type === "srtin") showSRT([], false);
     if (type === "push") showPush();
   };
   // What other channels receive already is shown: machines often offer several sources with similar names.
@@ -445,14 +456,18 @@ function openChannel(id) {
     return names.length ? `, used by ${names.join(", ")}` : "";
   };
   // The stream this channel has stays in the list, also while it does not arrive.
-  const showSRT = found => {
+  const showSRT = (found, searched = true) => {
     const own = c.url.startsWith("srtin://") ? c.url : "", chosen = f.inFound.value;
     const free = found.filter(s => !s.problem), list = free.map(s => option(s.url, `${s.from}, ${srtLabel(s.url)}${usedBy(s.url)}`));
-    if (own && !free.some(s => s.url === own)) list.unshift(option(own, `${srtLabel(own)}${found.length ? ", does not arrive now" : ""}`));
+    if (own && !free.some(s => s.url === own)) list.unshift(option(own, `${srtLabel(own)}${searched ? ", does not arrive now" : ""}`));
     for (const s of found.filter(s => s.problem)) list.push(Object.assign(option("", `${s.from}, ${srtLabel(s.url)}: ${s.problem}`), {disabled: true}));
-    f.inFound.replaceChildren(option("", free.length ? `Choose one of ${free.length}` : "Press Find to see the streams that arrive"), ...list);
-    f.inFound.value = [chosen, own, free.find(s => s.local && !usedBy(s.url))?.url].find(v => v && list.some(o => o.value === v)) ?? "";
+    const ports = freeSRTPorts(id, [own, ...found.map(s => s.url)]).map(url => option(url, srtLabel(url) + (searched ? ", nothing arrives yet" : "")));
+    f.inFound.replaceChildren(option("", free.length || !searched ? "Choose a stream or a port" : "Nothing arrives now, choose a port to wait on"),
+      ...(list.length ? [el("optgroup", {label: "Streams"}, ...list)] : []), ...(ports.length ? [el("optgroup", {label: "Wait for a sender on"}, ...ports)] : []));
+    f.inFound.value = [chosen, own, free.find(s => s.local && !usedBy(s.url))?.url].find(v => v && [...list, ...ports].some(o => o.value === v)) ?? "";
+    showSender();
   };
+  const showSender = () => { $("#in-hint").textContent = f.inFound.value ? srtSender(f.inFound.value) : hints.srtin; };
   f.inType.onchange = () => {
     showType();
     if (f.inType.value === "srtin") $("#in-source-find").click();
@@ -462,9 +477,7 @@ function openChannel(id) {
     const type = f.inType.value, {sources} = await api("GET", `/${type === "srtin" ? "srt" : type}/sources`);
     if (f.inType.value !== type || turn !== opened) return; // the dialog shows something else by now
     if (type === "srtin") {
-      showSRT(sources);
-      if (!sources.length) throw new Error("No SRT stream arrives now. Is the sender set to this server, type Caller, and started?");
-      return f.inFound.focus();
+      return showSRT(sources);
     }
     $("#in-sources").hidden = !sources.length;
     if (!sources.length) throw new Error(`No ${type.toUpperCase()} sources were found on the network.`);
@@ -474,7 +487,11 @@ function openChannel(id) {
     f.inFound.value = sources.find(s => s.toLowerCase() === f.inSource.value.trim().toLowerCase()) ?? "";
     f.inFound.focus();
   });
-  f.inFound.onchange = () => { if (f.inFound.value && f.inType.value !== "srtin") f.inSource.value = f.inFound.value; };
+  f.inFound.onchange = () => {
+    form.querySelector(".error").textContent = "";
+    if (f.inType.value === "srtin") showSender();
+    else if (f.inFound.value) f.inSource.value = f.inFound.value;
+  };
   tr10Form(form, f, c);
   showType();
   [f.mcHost.value, f.mcPort.value] = splitGroup(c.multicast.group);
@@ -495,7 +512,7 @@ function openChannel(id) {
   form.onsubmit = e => {
     e.preventDefault();
     run(form, form.querySelector(".primary"), "", async () => {
-      if (f.inType.value === "srtin" && !f.inFound.value) throw new Error("Press Find and choose an SRT stream first.");
+      if (f.inType.value === "srtin" && !f.inFound.value) throw new Error("Choose an SRT stream, or a port to wait on.");
       await api("PUT", `/channels/${encodeURIComponent(id)}`, {
         name: f.name.value, enabled: f.enabled.checked, login: f.login.checked, qualities: f.qualities.checked, convert: f.convert.value,
         url: {other: () => f.inURL.value, ndi: () => "ndi://" + f.inSource.value.trim(), omt: () => "omt://" + f.inSource.value.trim(), srtin: () => f.inFound.value, tr10: () => "tr10://", push: () => newKey ? "push://new" : pushed ? c.url : "push"}[f.inType.value]?.()
@@ -935,11 +952,13 @@ $("#scan-form").onsubmit = e => {
     const rows = found.flatMap(f => f.programs?.length
       ? f.programs.map(p => foundRow(f, p, f.programs.length > 1))
       : searched > 1 || f.url.startsWith("srtin://") ? [foundProblem(f)] : []);
+    const ports = $("#scan-address").value.trim().toLowerCase() === "srt" ? freeSRTPorts("", found.map(f => f.url)) : [];
+    if (ports.length) rows.push(waitingRow(ports));
     if (!rows.length) throw new Error(searched > 1
       ? `None of the ${searched} addresses is sending. Check the address and the network port in Settings.`
       : `${sentence(found[0]?.error ?? "no signal")}. Check the address and the network port in Settings.`);
     $("#found").replaceChildren(...rows);
-    $("#found-title").textContent = ((n, all) => `${n || "No"} channel${n === 1 ? "" : "s"} found${all > n ? `, ${all - n} without a picture` : ""}`)(found.reduce((n, f) => n + (f.programs?.length ?? 0), 0), rows.length);
+    $("#found-title").textContent = ((n, all) => `${n || "No"} ${ports.length ? "SRT stream" : "channel"}${n === 1 ? "" : "s"} found${all > n ? `, ${all - n} without a picture` : ""}`)(found.reduce((n, f) => n + (f.programs?.length ?? 0), 0), rows.length - !!ports.length);
     $("#scan-form").hidden = true;
     $("#found-form").hidden = false;
     countFound();
@@ -960,6 +979,21 @@ function foundRow(f, p, several) {
     p.preview ? el("img", {src: p.preview, alt: ""}) : el("div", {className: "nopic"}),
     el("div", {}, name, el("p", {className: "info", textContent: `${address} · ${note}`})));
   row.value = () => box.checked ? {name: name.value, url: f.url, program: several ? p.number : 0} : null;
+  return row;
+}
+
+// A channel for an SRT sender that comes later.
+function waitingRow(ports) {
+  const box = el("input", {type: "checkbox", onchange: countFound, ariaLabel: "Add a channel that waits for a sender"});
+  const port = el("select", {ariaLabel: "SRT port"}, ...ports.map(url => option(url, sentence(srtLabel(url)))));
+  const name = el("input", {ariaLabel: "Channel name", maxLength: 100}), hint = el("p", {className: "info"});
+  port.onchange = () => {
+    if (!name.value || /^SRT \d+$/.test(name.value)) name.value = `SRT ${port.value.match(/\d+/)}`;
+    hint.textContent = "Nothing arrives there yet. " + srtSender(port.value);
+  };
+  port.onchange();
+  const row = el("div", {className: "found-row"}, box, port, el("div", {}, name, hint));
+  row.value = () => box.checked ? {name: name.value, url: port.value, program: 0} : null;
   return row;
 }
 
