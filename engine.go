@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -50,7 +51,7 @@ const (
 	engineWebRTC = "127.0.0.1:8889"
 	portRTSPS    = 8322 // edges fetch channels here, with their key
 	portRTMP     = 1935
-	portSRT      = 8890
+	portSRT      = 8890 // the relay's, see srtin.go
 	portWebRTC   = 8189
 	engineUser   = "internal"
 )
@@ -160,12 +161,12 @@ webrtcLocalUDPAddress: :%d
 webrtcLocalTCPAddress: :%d
 webrtcAdditionalHosts: %s
 srt: true
-srtAddress: :%d
+srtAddress: %s
 moq: false
 paths:
   all_others:
 `, auth, engineAPI, portRTSP, portRTSPS, yamlString(crt), yamlString(key), portRTMP, engineHLS, yamlString(secret), engineWebRTC,
-		portWebRTC, portWebRTC, hosts, portSRT)
+		portWebRTC, portWebRTC, hosts, engineSRT)
 }
 
 // copyLog passes the engine's log on, without its own time and stream keys.
@@ -214,10 +215,11 @@ func mayUse(cfg Config, q authRequest) bool {
 	// The internal password never leaves this machine.
 	if q.User == engineUser {
 		ip := net.ParseIP(q.IP)
-		return ip != nil && ip.IsLoopback() && subtle.ConstantTimeCompare([]byte(q.Password), []byte(cfg.EngineSecret)) == 1
+		// SRT always comes from the relay on this machine, whoever sent it.
+		return q.Protocol != "srt" && ip != nil && ip.IsLoopback() && subtle.ConstantTimeCompare([]byte(q.Password), []byte(cfg.EngineSecret)) == 1
 	}
 	if q.Action == "publish" {
-		return mayPublish(cfg, q.Path)
+		return mayPublish(cfg, q.Path) || srtNet.looksAt(cfg, strings.TrimPrefix(q.Path, "in/"))
 	}
 	if q.Action != "read" {
 		return false
@@ -230,18 +232,24 @@ func mayUse(cfg Config, q authRequest) bool {
 }
 
 // mayPublish lets an encoder send to a pushed channel: the stream key in
-// the path in/<key> is the password.
-func mayPublish(cfg Config, path string) bool {
+// the path in/<key> is the password. The relay sends SRT streams that a
+// channel has chosen to such a path too.
+func mayPublish(cfg Config, path string) bool { return pushedChannel(cfg, path) != "" }
+
+func pushedChannel(cfg Config, path string) string {
 	kind, key, _ := strings.Cut(path, "/")
 	if kind != "in" || !pushKeyPattern.MatchString(key) {
-		return false
+		return ""
 	}
 	for _, c := range cfg.Channels {
-		if c.Enabled && subtle.ConstantTimeCompare([]byte(c.URL), []byte(pushScheme+key)) == 1 {
-			return true
+		if !c.Enabled {
+			continue
+		}
+		if want, ok := pushedKey(cfg, c.URL); ok && subtle.ConstantTimeCompare([]byte(want), []byte(key)) == 1 {
+			return cmp.Or(c.Name, c.ID)
 		}
 	}
-	return false
+	return ""
 }
 
 func allowed(cfg Config, path, protocol string) bool {
@@ -455,7 +463,8 @@ func (e *Engine) dropForbidden(ctx context.Context) {
 			case "":
 				ok = v.Joint || mayWatch(cfg, v.Path, protocol, v.Query)
 			case "publish":
-				ok = !strings.HasPrefix(v.Path, "in/") || mayPublish(cfg, v.Path)
+				key, in := strings.CutPrefix(v.Path, "in/")
+				ok = !in || mayPublish(cfg, v.Path) || srtNet.looksAt(cfg, key)
 			case "read":
 				edge, isEdge := strings.CutPrefix(v.User, "edge-") // kickFrom is for those
 				ok = isLoopback(v.RemoteAddr) && protocol == "rtsp" || isEdge && findEdge(cfg, edge) != nil && v.Query == "" && e.edgeMayHave(cfg, edge, v.Path) ||

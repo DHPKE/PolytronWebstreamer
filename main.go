@@ -61,6 +61,8 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	srtNet.start(store, engine.pathReady)
+	go srtNet.run(work)
 	manager := newManager(work, store, engine, previews)
 	waitForGPU()
 	manager.detectEncoders()

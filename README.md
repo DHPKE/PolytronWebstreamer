@@ -62,8 +62,9 @@ Every input is turned into one stream on the server, and every output is made fr
 | Input (Edit → Input → Type) | How |
 | --- | --- |
 | UDP, RTP | Multicast or unicast MPEG-TS, address and port, as the Polytron sends |
-| NDI | An NDI source, written `MACHINE (Name)`; **Find** lists them, or type `ndi` in **Add channels** to add several with still pictures. Needs the NDI helper (see NDI below) |
+| NDI | An NDI source, written `MACHINE (Name)`; **Find** lists them, or press **NDI** in **Add channels** to add several with still pictures. Needs the NDI helper (see NDI below) |
 | OMT | An Open Media Transport source, chosen from the list or typed as `host:port`; see OMT below |
+| SRT | A stream that vMix or another sender sends to this server. **Find** lists what arrives, or press **SRT** in **Add channels** to see it with still pictures. At the sender: type Caller, this server's address, a port from 8890 to 8899, no passphrase. Give each stream a port of its own, then its stream ID does not matter; on port 8890 the stream ID tells several streams apart. There is no password: a stream is only taken in when a channel has chosen it, but then from any sender that uses this port (on 8890: this port and stream ID). Where strangers can reach the server, use **Encoder sends here** or a long stream ID on port 8890 |
 | TR-10 | JPEG XS, uncompressed, H.264 or H.265, with PCM or AES3 sound; choose a sender, paste its SDP, or connect it with an NMOS controller; see TR-10 below |
 | Encoder sends here | The server receives: **Add channels → Channel for an encoder**. Its Edit dialog (and **Addresses**) shows where to send: RTMP server `rtmp://SERVER:1935/in` with the stream key (for OBS: Server and Stream Key), `srt://SERVER:8890?streamid=publish:in/KEY`, `rtsp://SERVER:8554/in/KEY`, or WebRTC/WHIP `http://SERVER:8080/in/KEY/whip`. The stream key is the password; **New stream key** replaces it and disconnects the old sender. Devices with only one address field take `rtmp://SERVER:1935/in/KEY`. RTMP, SRT and RTSP sending is not encrypted, so use it on your own network or a VPN |
 | Other address | Streams the server fetches: `srt://`, `rtmp://`, `rtsp://`, `http(s)://` (HLS) |
@@ -228,6 +229,7 @@ Use Docker inside WSL 2 for development with the test channels. Real multicast f
 | 8189 UDP and TCP | WebRTC video |
 | 1935 TCP | RTMP, viewing and encoders sending |
 | 8890 UDP | SRT, viewing and encoders sending |
+| 8891 to 8899 UDP | SRT, one stream each that is sent to this server; a port that a UDP or RTP input uses is left out |
 | 8554 TCP | RTSP, viewing (channels with RTSP on) and encoders sending |
 | 9875 UDP out | SAP announcements to `239.255.255.255` |
 | 5353 UDP, 5960 and up TCP | NDI: sources are announced with mDNS, each channel is sent from its own port |

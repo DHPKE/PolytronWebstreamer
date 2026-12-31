@@ -364,6 +364,19 @@ func (o *omtNetwork) forget(source string) {
 	o.mu.Unlock()
 }
 
+// machine gives the name of a machine that offers OMT sources.
+func (o *omtNetwork) machine(ip string) string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for name, f := range o.found {
+		if host, _, _ := net.SplitHostPort(f.addr); host == ip {
+			name, _, _ = strings.Cut(name, " (")
+			return strings.ToUpper(name)
+		}
+	}
+	return ""
+}
+
 // omtSources lists the OMT sources on the network.
 func omtSources(ctx context.Context) ([]string, error) {
 	if err := omtReady(); err != nil {

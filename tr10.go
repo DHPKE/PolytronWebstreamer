@@ -738,7 +738,7 @@ func (m *Manager) applyTR10(cfg Config, c Channel, r *running) {
 func tr10Direct(c Channel) bool {
 	scheme, rest, _ := strings.Cut(c.URL, "://")
 	switch scheme {
-	case "tr10", "push", "omt":
+	case "tr10", "push", "omt", "srtin":
 		return true
 	case "ndi":
 		return ndiNested

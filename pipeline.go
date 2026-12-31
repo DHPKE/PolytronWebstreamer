@@ -482,14 +482,19 @@ func (m *Manager) ingestSpec(key string, cfg Config, c Channel, r *running) proc
 		label: c.ID + " input",
 		command: func(ctx context.Context) (string, []string, error) {
 			src := m.inputURL(c)
-			if key, ok := strings.CutPrefix(c.URL, pushScheme); ok {
+			key, pushed := pushedKey(cfg, c.URL)
+			waiting := func() string {
+				if strings.HasPrefix(c.URL, srtScheme) {
+					return srtNet.why(c.URL)
+				}
+				return "waiting for an encoder to send to this channel"
+			}
+			if pushed {
 				// Notice an encoder within half a second instead of probing again and again.
-				for i := 0; !m.engine.pathReady(ctx, pushPath(key)); i++ {
-					if i == 0 {
-						r.mu.Lock()
-						r.problem = "waiting for an encoder to send to this channel"
-						r.mu.Unlock()
-					}
+				for !m.engine.pathReady(ctx, pushPath(key)) {
+					r.mu.Lock()
+					r.problem = waiting()
+					r.mu.Unlock()
 					select {
 					case <-ctx.Done():
 						return "", nil, ctx.Err()
@@ -519,8 +524,8 @@ func (m *Manager) ingestSpec(key string, cfg Config, c Channel, r *running) proc
 			} else {
 				list, err = probe(ctx, src, cfg.InputIP)
 			}
-			if err != nil && strings.HasPrefix(c.URL, pushScheme) {
-				err = errors.New("waiting for an encoder to send to this channel")
+			if err != nil && pushed {
+				err = errors.New(waiting())
 			}
 			var p Program
 			if err == nil {
@@ -632,7 +637,7 @@ func needsConvert(c Channel, p Program) bool {
 
 // inputURL is where FFmpeg reads a channel: a pushed channel from its engine path.
 func (m *Manager) inputURL(c Channel) string {
-	if key, ok := strings.CutPrefix(c.URL, pushScheme); ok {
+	if key, ok := pushedKey(m.store.get(), c.URL); ok {
 		return m.engine.internalURL(pushPath(key))
 	}
 	return c.URL

@@ -93,7 +93,8 @@
     <label>Address or range
       <input id="scan-address" placeholder="224.2.2.1:1234-1250" required autocomplete="off" spellcheck="false">
     </label>
-    <p class="hint">One address such as 224.2.2.1:1234. Several ports of one address: 224.2.2.1:1234-1250 or 224.2.2.1:1234,1236,1240. Several addresses: 239.1.1.1-20:1234. Plain UDP is assumed; addresses starting with rtp, srt, rtmp, rtsp or http also work. Type <b>ndi</b> or <b>omt</b> to find the NDI or OMT sources on the network.</p>
+    <p class="hint">One address such as 224.2.2.1:1234. Several ports of one address: 224.2.2.1:1234-1250 or 224.2.2.1:1234,1236,1240. Several addresses: 239.1.1.1-20:1234. Plain UDP is assumed; addresses starting with rtp, srt, rtmp, rtsp or http also work.</p>
+    <div class="row"><span>Or show what is there:</span> <button type="button" data-find="srt" title="SRT streams that are sent to this server">SRT</button> <button type="button" data-find="ndi" title="NDI sources on the network">NDI</button> <button type="button" data-find="omt" title="OMT sources on the network">OMT</button></div>
     <p class="error" role="alert"></p>
     <div class="actions"><button type="button" id="add-encoder" title="A channel that OBS, vMix or a hardware encoder sends to, with RTMP, SRT, RTSP or WebRTC">Channel for an encoder</button><span class="grow"></span><button type="button" data-close>Cancel</button><button class="primary" id="scan-button">Find channels</button></div>
   </form>
@@ -265,7 +266,7 @@
     <h3>Input</h3>
     <div class="addr">
       <label>Type
-        <select name="inType"><option value="udp">UDP</option><option value="rtp">RTP</option><option value="ndi">NDI</option><option value="omt">OMT</option><option value="tr10">TR-10</option><option value="push">Encoder sends here</option><option value="other">Other address</option></select></label>
+        <select name="inType"><option value="udp">UDP</option><option value="rtp">RTP</option><option value="ndi">NDI</option><option value="omt">OMT</option><option value="srtin">SRT</option><option value="tr10">TR-10</option><option value="push">Encoder sends here</option><option value="other">Other address</option></select></label>
       <label class="in-ip">Multicast address <input name="inHost" placeholder="224.2.2.1" autocomplete="off" spellcheck="false"></label>
       <label class="in-ip">Port <input name="inPort" inputmode="numeric" placeholder="1234" autocomplete="off"></label>
       <label class="in-source"><span id="in-source-name">NDI source</span> <input name="inSource" placeholder="STUDIO (Camera 1)" autocomplete="off" spellcheck="false"></label>

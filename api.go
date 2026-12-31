@@ -156,6 +156,9 @@ func (s *Server) handler() http.Handler {
 	only("master", "POST /api/scan", s.scan)
 	only("master", "GET /api/ndi/sources", s.listSources(ndiSources))
 	only("master", "GET /api/omt/sources", s.listSources(omtSources))
+	only("master", "GET /api/srt/sources", func(w http.ResponseWriter, r *http.Request) {
+		reply(w, map[string]any{"sources": srtNet.sources(r.Context())})
+	})
 	only("master", "POST /api/channels", s.addChannels)
 	only("master", "GET /api/channels/{id}/tr10", s.tr10Descriptions)
 	only("master", "GET /api/tr10/senders", s.foundTR10)
@@ -511,6 +514,7 @@ func (s *Server) scan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var addrs []string
+	var srt []srtFound
 	var err error
 	switch a := strings.TrimSpace(q.Address); {
 	case strings.EqualFold(a, "ndi"), strings.EqualFold(a, "omt"):
@@ -526,7 +530,18 @@ func (s *Server) scan(w http.ResponseWriter, r *http.Request) {
 		for _, n := range list {
 			addrs = append(addrs, scheme+n)
 		}
-	case hasPrefixFold(a, ndiScheme), hasPrefixFold(a, omtScheme):
+	case strings.EqualFold(a, "srt"):
+		// All SRT streams that arrive here.
+		srt = srtNet.sources(r.Context())
+		for _, f := range srt {
+			if f.Problem == "" && !slices.Contains(addrs, f.URL) {
+				addrs = append(addrs, f.URL)
+			}
+		}
+		if len(srt) == 0 {
+			err = fmt.Errorf("no SRT stream arrives. Let the sender call this server (type Caller) on a port from %d to %d", portSRT, lastSRT)
+		}
+	case hasPrefixFold(a, ndiScheme), hasPrefixFold(a, omtScheme), hasPrefixFold(a, srtScheme):
 		var addr string
 		if addr, err = normalizeInput(a); err == nil {
 			addrs = []string{addr}
@@ -543,10 +558,21 @@ func (s *Server) scan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.scanning.Unlock()
-	found, err := scan(r.Context(), addrs, s.store.get().InputIP)
+	found, err := scan(r.Context(), addrs, s.store.get().InputIP, s.manager.engine)
 	if err != nil {
 		fail(w, http.StatusBadGateway, err)
 		return
+	}
+	for _, f := range srt {
+		if f.Problem != "" {
+			found = append(found, Found{URL: f.URL, From: f.From, Error: f.Problem})
+			continue
+		}
+		for i := range found {
+			if found[i].URL == f.URL {
+				found[i].From, found[i].Local = f.From, f.Local
+			}
+		}
 	}
 	reply(w, map[string]any{"searched": len(addrs), "found": found})
 }
@@ -645,7 +671,7 @@ func (s *Server) changeChannel(w http.ResponseWriter, r *http.Request) {
 			}
 			n.URL = settlePush(n.URL, c.Channels[i].URL)
 			switch scheme, _, _ := strings.Cut(n.URL, "://"); scheme {
-			case "ndi", "omt", "tr10", "push":
+			case "ndi", "omt", "tr10", "push", "srtin":
 				n.Program = 0 // only transport streams have several; the dialog cannot change it
 			}
 			if n.Convert != "auto" && n.Convert != "always" && n.Convert != "never" {

@@ -315,9 +315,13 @@ func hasControl(s string) bool {
 }
 
 // normalizeInput accepts "239.1.1.1:1234" as well as full addresses,
-// "ndi://MACHINE (Source)" for an NDI source, "omt://…" for an OMT source, and "push" for a channel that
-// encoders send to (see settlePush).
+// "ndi://MACHINE (Source)" for an NDI source, "omt://…" for an OMT source,
+// "srtin://…" for an SRT stream that arrives (see srtin.go), and "push" for a
+// channel that encoders send to (see settlePush).
 func normalizeInput(s string) (string, error) {
+	if rest, ok := cutPrefixFold(s, srtScheme); ok && !hasControl(s) {
+		return normalizeSRTIn(rest) // a stream ID may end with a space
+	}
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return "", errors.New("enter the address of the stream")

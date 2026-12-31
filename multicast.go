@@ -111,6 +111,9 @@ func checkChannels(list []Channel, second bool) error {
 	if err := checkMulticast(list, second); err != nil {
 		return err
 	}
+	if err := checkSRT(list); err != nil {
+		return err
+	}
 	return tr10Loop(list)
 }
 

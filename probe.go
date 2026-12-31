@@ -394,14 +394,19 @@ func hasPackets(ctx context.Context, addr, inputIP string, wait time.Duration) (
 // Found is one address that carries a stream.
 type Found struct {
 	URL      string    `json:"url"`
+	From     string    `json:"from,omitempty"`  // of SRT: the sender
+	Local    bool      `json:"local,omitempty"` // and whether it is on a private network
 	Programs []Program `json:"programs"`
 	Error    string    `json:"error,omitempty"`
 }
 
-func scan(ctx context.Context, addrs []string, inputIP string) ([]Found, error) {
+func scan(ctx context.Context, addrs []string, inputIP string, engine *Engine) ([]Found, error) {
+	if err := srtNet.stepAside(engine.store.get().Channels, addrs); err != nil {
+		return nil, err
+	}
 	var alive []string
-	if len(addrs) == 1 || strings.HasPrefix(addrs[0], ndiScheme) || strings.HasPrefix(addrs[0], omtScheme) {
-		// NDI and OMT sources that were listed are sending.
+	if len(addrs) < 2 || strings.HasPrefix(addrs[0], ndiScheme) || strings.HasPrefix(addrs[0], omtScheme) || strings.HasPrefix(addrs[0], srtScheme) {
+		// NDI, OMT and SRT sources that were listed are sending.
 		alive = addrs
 	} else {
 		ok := make([]bool, len(addrs))
@@ -424,13 +429,21 @@ func scan(ctx context.Context, addrs []string, inputIP string) ([]Found, error) 
 	found := make([]Found, len(alive))
 	each(len(alive), 4, func(i int) {
 		f := Found{URL: alive[i]}
-		var err error
-		if f.Programs, err = probe(ctx, f.URL, inputIP); err != nil {
+		src, err := f.URL, error(nil)
+		if strings.HasPrefix(src, srtScheme) {
+			var path string
+			path, err = srtNet.look(ctx, src)
+			src = engine.internalURL(path)
+		}
+		if err == nil {
+			f.Programs, err = probe(ctx, src, inputIP)
+		}
+		if err != nil {
 			f.Error = err.Error()
 		}
 		each(len(f.Programs), 2, func(n int) {
 			if f.Programs[n].Width > 0 {
-				f.Programs[n].Preview = snapshot(ctx, f.URL, inputIP, f.Programs[n])
+				f.Programs[n].Preview = snapshot(ctx, src, inputIP, f.Programs[n])
 			}
 		})
 		found[i] = f
