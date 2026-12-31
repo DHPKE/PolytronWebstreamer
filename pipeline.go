@@ -827,7 +827,7 @@ func (m *Manager) detectEncoders() {
 		args = append(args, videoArgs(name, Program{Height: 360, FPS: 25}, 0)...)
 		args = append(args, "-frames:v", "10", "-f", "null", "-")
 		ctx, cancel := context.WithTimeout(m.ctx, 15*time.Second)
-		if exec.CommandContext(ctx, *ffmpegPath, args...).Run() == nil {
+		if waitAtMost(ctx, exec.CommandContext(ctx, *ffmpegPath, args...).Run) == nil {
 			m.encoders = append(m.encoders, name)
 		}
 		cancel()
@@ -871,12 +871,15 @@ func (m *Manager) detectChains() {
 			args = append(args, videoArgs(e, p, 0)...)
 			args = append(args, "-f", "null", "-", "-map", "0:v:0", "-vf", gpuPreview(e), "-f", "null", "-")
 			ctx, cancel := context.WithTimeout(m.ctx, 30*time.Second)
-			out, err := exec.CommandContext(ctx, *ffmpegPath, args...).CombinedOutput()
+			tail := &tailWriter{}
+			cmd := exec.CommandContext(ctx, *ffmpegPath, args...)
+			cmd.Stderr = tail
+			err := waitAtMost(ctx, cmd.Run)
 			cancel()
 			if err != nil {
 				delete(hwChains, e+"|"+codec)
-				if msg := strings.TrimSpace(string(out)); msg != "" {
-					log.Printf("GPU chain %s for %s does not work, the processor decodes: %s", e, codec, lastLine(msg))
+				if msg := tail.last(); msg != "" {
+					log.Printf("GPU chain %s for %s does not work, the processor decodes: %s", e, codec, msg)
 				}
 				continue
 			}
@@ -885,11 +888,6 @@ func (m *Manager) detectChains() {
 	}
 	slices.Sort(found)
 	log.Printf("GPU chains (decode to encode on the GPU): %v", found)
-}
-
-func lastLine(s string) string {
-	lines := strings.Split(s, "\n")
-	return lines[len(lines)-1]
 }
 
 func (m *Manager) pickEncoder(setting string) string {

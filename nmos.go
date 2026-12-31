@@ -239,7 +239,7 @@ func (n *NMOS) Changed() {
 
 // stamp is a new version: the time in TAI, later than all before.
 func (n *NMOS) stamp() string {
-	t := taiNow()
+	t := taiNow().Round(0) // the clock alone, which somebody may set back
 	if !t.After(n.last) {
 		t = n.last.Add(time.Nanosecond)
 	}

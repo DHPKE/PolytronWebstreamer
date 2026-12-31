@@ -266,7 +266,7 @@ func newDNSCache() *dnsCache {
 }
 
 func (c *dnsCache) add(list []dnsRecord) {
-	if len(c.srv)+len(c.a)+len(c.txt) > 5000 {
+	if len(c.srv)+len(c.a)+len(c.txt)+len(c.ptr) > 5000 {
 		return
 	}
 	for _, r := range list {
@@ -279,7 +279,7 @@ func (c *dnsCache) add(list []dnsRecord) {
 					keep = append(keep, t)
 				}
 			}
-			if r.TTL > 0 {
+			if r.TTL > 0 && len(keep) < 2000 {
 				keep = append(keep, r.Target)
 			}
 			c.ptr[name] = keep
@@ -385,8 +385,33 @@ func openMDNS(ip, host string) (*mdns, error) {
 	return &mdns{conn: c.(*net.UDPConn), ip: addr, host: host, offers: map[string]mdnsOffer{}, listens: map[chan dnsMessage]bool{}}, nil
 }
 
+// rejoin joins the group again after the network port was gone for a while,
+// such as a USB adapter: Linux then forgets the group. Otherwise it is refused
+// and nothing happens.
+func (m *mdns) rejoin() {
+	rc, err := m.conn.SyscallConn()
+	if err != nil {
+		return
+	}
+	rc.Control(func(fd uintptr) {
+		if syscall.SetsockoptIPMreq(int(fd), syscall.IPPROTO_IP, syscall.IP_ADD_MEMBERSHIP,
+			&syscall.IPMreq{Multiaddr: [4]byte{224, 0, 0, 251}, Interface: [4]byte(m.ip)}) == nil {
+			syscall.SetsockoptInet4Addr(int(fd), syscall.IPPROTO_IP, syscall.IP_MULTICAST_IF, [4]byte(m.ip))
+		}
+	})
+}
+
 func (m *mdns) run(ctx context.Context) {
-	go func() { <-ctx.Done(); m.conn.Close() }()
+	go func() {
+		for ctx.Err() == nil {
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Minute):
+				m.rejoin()
+			}
+		}
+		m.conn.Close()
+	}()
 	b := make([]byte, dnsMax)
 	for {
 		n, from, err := m.conn.ReadFromUDP(b)

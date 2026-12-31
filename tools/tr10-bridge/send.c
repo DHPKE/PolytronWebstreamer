@@ -53,11 +53,12 @@ static struct {
 
 // Input up to this media time is here; it is needed 'lead' before it plays.
 static void arrived(int64_t media, int64_t lead) {
+    unsigned generation = clock_generation(); // before the time: a step between the two counts as a step then
     int64_t t = clock_tai();
     pthread_mutex_lock(&tl.m);
-    if (!tl.on || tl.generation != clock_generation()) {
+    if (!tl.on || tl.generation != generation) {
         tl.on = true;
-        tl.generation = clock_generation();
+        tl.generation = generation;
         tl.base = t - media + lead + 2 * TARGET;
         tl.worst = INT64_MAX;
         tl.since = tl.began = t;
@@ -652,7 +653,7 @@ static void *encode_video(void *arg) {
         }
         int next = -1;
         for (int i = 0; i < CODED && next < 0; i++)
-            if (i != vid.sending && i != slot && vid.out[i].last_tick < n - 2) next = i;
+            if (i != vid.sending && i != slot && (vid.out[i].last_tick < n - 2 || vid.out[i].last_tick > n)) next = i; // later: the clock went back
         pthread_mutex_unlock(&vid.m);
         bool ok = next >= 0 && encode(best->data, vid.out[next].data);
         pthread_mutex_lock(&vid.m);

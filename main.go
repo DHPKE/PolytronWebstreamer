@@ -131,10 +131,10 @@ func main() {
 			var err error
 			if srv.TLSConfig != nil {
 				log.Printf("web interface over HTTPS on %s", srv.Addr)
-				err = srv.ServeTLS(tlsListener, "", "")
+				err = srv.ServeTLS(newFairListener(tlsListener), "", "")
 			} else {
 				log.Printf("web interface on %s", srv.Addr)
-				err = srv.Serve(listener)
+				err = srv.Serve(newFairListener(listener))
 			}
 			if err != http.ErrServerClosed {
 				log.Print(err)
@@ -142,7 +142,7 @@ func main() {
 			}
 		}()
 	}
-	care := &Caretaker{store: store, manager: manager, engine: engine, engineProc: engineProc, cluster: cluster, server: web, previews: previews}
+	care := &Caretaker{store: store, manager: manager, engine: engine, engineProc: engineProc, cluster: cluster, server: web, previews: previews, end: stop}
 	go care.run(work)
 	go care.watchClock(work)
 	notify("READY=1")

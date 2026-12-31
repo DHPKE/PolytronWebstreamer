@@ -36,7 +36,10 @@ available() { apt-cache policy "$1" | grep -q 'Candidate: [0-9]'; }
 step "Packages"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-packages="ca-certificates curl ffmpeg golang-go git make gcc g++ cmake nasm libssl-dev linuxptp"
+packages="ca-certificates curl ffmpeg linuxptp"
+# Only for building. Those that were not here before are removed again at the
+# end, so nothing that is not needed stays; KEEP_BUILD_TOOLS=yes keeps them.
+tools="golang-go git make gcc g++ cmake nasm libssl-dev"
 case "$(cat /sys/class/drm/renderD128/device/vendor 2>/dev/null || true)" in
 0x8086)
 	# Many Intel chips can only encode with the driver from Debian's "non-free" section.
@@ -52,7 +55,28 @@ esac
 apt-get install -y -qq --no-install-recommends $packages >/dev/null
 
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+# On the disk, because /tmp may be small memory. Go would keep it for ever elsewhere.
+export GOCACHE="$(mktemp -d -p /var/tmp)"
+installed() { dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' | sed -n 's/^ii *//p' | sort; }
+installed >"$tmp/before"
+finish() {
+	code=$?
+	trap - EXIT
+	installed >"$tmp/after"
+	added=$(comm -13 "$tmp/before" "$tmp/after")
+	if [ -n "$added" ] && [ "${KEEP_BUILD_TOOLS:-no}" != yes ]; then
+		step "Removing the build tools again"
+		# shellcheck disable=SC2086 # one word per package
+		apt-get purge -y -qq $added >/dev/null || echo "They could not be removed; the server works all the same."
+		apt-get clean
+	fi
+	rm -rf "$tmp" "$GOCACHE"
+	exit $code
+}
+trap finish EXIT
+trap 'exit 1' INT TERM HUP
+# shellcheck disable=SC2086
+apt-get install -y -qq --no-install-recommends $tools >/dev/null
 
 if [ "$(/usr/local/bin/mediamtx --version 2>/dev/null || true)" != "v$MEDIAMTX_VERSION" ]; then
 	step "MediaMTX $MEDIAMTX_VERSION"
@@ -75,8 +99,9 @@ if [ -x /usr/local/bin/ndi-bridge ]; then
 	done
 	if [ -n "$sdk" ] && command -v gcc >/dev/null; then
 		step "NDI helper"
-		gcc -O2 -Wall -Wextra -I"$sdk/include" -o "$tmp/ndi-bridge" tools/ndi-bridge/ndi-bridge.c -ldl -lpthread -lm
-		put 755 "$tmp/ndi-bridge" /usr/local/bin/ndi-bridge
+		cp -r tools/ndi-bridge "$tmp/ndi"
+		make -s -C "$tmp/ndi" -B ndi-bridge NDI_SDK="$sdk"
+		put 755 "$tmp/ndi/ndi-bridge" /usr/local/bin/ndi-bridge
 	else
 		echo "NDI: the helper stays as it is. To build it again: NDI_SDK=\"/path/to/NDI SDK for Linux\" sh install.sh"
 	fi

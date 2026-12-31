@@ -250,6 +250,10 @@ jxs_decoder *jxs_decoder_open(const uint8_t *b, size_t n, int threads) {
 
 bool jxs_decode(jxs_decoder *d, const uint8_t *b, size_t n, uint8_t *out, int first_line, int line_step) {
     svt_jpeg_xs_frame_t f = {0}, done = {0};
+    svt_jpeg_xs_image_config_t c; // out has room for the size the decoder was opened with, times line_step
+    uint32_t size;
+    if (svt_jpeg_xs_decoder_get_single_frame_size_with_proxy(b, n, &c, &size, 1, proxy_mode_full) ||
+        c.width != d->c.width || c.height != d->c.height || c.format != d->c.format || c.bit_depth != d->c.bit_depth) return false;
     for (int k = 0; k < 3; k++) {
         f.image.data_yuv[k] = d->planes[k];
         f.image.stride[k] = d->c.components[k].width;

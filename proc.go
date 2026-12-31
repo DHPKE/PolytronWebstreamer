@@ -186,7 +186,7 @@ func (p *proc) once(ctx context.Context, spec procSpec) (msg, detail, full strin
 			defer t.Stop()
 		}
 	}
-	err = cmd.Wait()
+	err = waitAtMost(ctx, cmd.Wait)
 	if os.Getenv("DEBUG") != "" {
 		log.Printf("%s: full output:\n%s", spec.label, spec.clean(tail.all()))
 	}
@@ -212,6 +212,29 @@ func (p *proc) once(ctx context.Context, spec procSpec) (msg, detail, full strin
 	}
 	return msg, ended + ": " + strings.Join(lines, " | "), full
 }
+
+var errStuck = errors.New("the program does not end, it hangs in a driver; going on without it")
+
+// waitAtMost waits for a program that ctx ends. Not even the system can end
+// one that hangs in the driver of a graphics chip: it is left behind, so that
+// the channel goes on with a new one, after some tries on the processor.
+func waitAtMost(ctx context.Context, wait func() error) error {
+	done := make(chan error, 1)
+	go func() { done <- wait() }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+	}
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(stuckAfter):
+		return errStuck
+	}
+}
+
+var stuckAfter = 15 * time.Second // WaitDelay is over long before
 
 // tailWriter remembers the last lines a program printed, and when.
 type tailWriter struct {

@@ -138,7 +138,7 @@ int wait_ffmpeg(void (*tick)(void)) {
         if (!atomic_load(&stopping)) tick();
         else if (!asked) asked = now();
         // An FFmpeg that hangs, or waits on a pipe nobody reads, ignores the polite way.
-        if (asked && now() - asked > 3) kill(child, SIGKILL);
+        if (asked && now() - asked > 2) kill(child, SIGKILL); // before the server does it to this program
     }
     atomic_store(&child_done, true);
     atomic_store(&stopping, true);

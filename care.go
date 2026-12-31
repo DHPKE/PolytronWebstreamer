@@ -15,9 +15,11 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -36,6 +38,8 @@ const (
 
 	settled = 10 * time.Minute // then a program's memory is its normal need
 	mb      = 1 << 20
+
+	maxOwnMemory = 1 << 30 // the server itself needs about 30 MB
 )
 
 type Caretaker struct {
@@ -46,6 +50,7 @@ type Caretaker struct {
 	cluster    *Cluster
 	server     *Server
 	previews   string
+	end        func() // ends the server; systemd or Docker starts it again
 
 	deaf     int       // checks the engine did not answer
 	watched  time.Time // when somebody last watched any channel
@@ -67,15 +72,15 @@ func (c *Caretaker) run(ctx context.Context) {
 		c.checkEngine(ctx)
 		c.engine.dropForbidden(ctx)
 		c.checkMemory()
+		c.checkSelf()
 		c.followPorts()
 		if err := c.engine.setPublicHost(ctx); err != nil && ctx.Err() == nil {
 			calmLog.print("public address", err.Error())
 		}
-		a, err := c.audience(ctx)
-		if err != nil {
-			continue // unknown, so somebody may be watching
+		reapOrphans()
+		if a, err := c.audience(ctx); err == nil { // otherwise somebody may be watching
+			c.refresh(a, time.Now())
 		}
-		c.refresh(a, time.Now())
 		c.clean(time.Now())
 		if time.Since(c.reported) >= 24*time.Hour {
 			c.reported = time.Now()
@@ -145,7 +150,7 @@ func (c *Caretaker) followPorts() {
 		return // it may be on its way back
 	}
 	c.moved = 0
-	err := c.store.update(func(cfg *Config) error {
+	err := c.store.learned(func(cfg *Config) error {
 		if cfg.InputIP != old.InputIP || cfg.MulticastIP != old.MulticastIP || cfg.TR10.SecondIP != old.TR10.SecondIP {
 			return errors.New("the settings were changed meanwhile")
 		}
@@ -221,6 +226,35 @@ func (c *Caretaker) checkMemory() {
 	}
 }
 
+// checkSelf ends the server when it is the one that leaks: a new start of a
+// few seconds is better than a machine without memory or free connections.
+func (c *Caretaker) checkSelf() {
+	files, limit := openFiles()
+	if why := selfProblem(ownMemory(os.Getpid()), totalMemory(), files, limit); why != "" {
+		log.Printf("the server ends and starts again, %s; %d tasks", why, runtime.NumGoroutine())
+		c.end()
+	}
+}
+
+func selfProblem(used, total int64, files, limit int) string {
+	if total > 0 && used > min(maxOwnMemory, total*2/5) {
+		return fmt.Sprintf("it uses %d MB of memory", used/mb)
+	}
+	if limit > 0 && files > limit/10*9 {
+		return fmt.Sprintf("it has %d open files and connections of %d", files, limit)
+	}
+	return ""
+}
+
+func openFiles() (open, limit int) {
+	files, _ := os.ReadDir("/proc/self/fd")
+	var r syscall.Rlimit
+	if syscall.Getrlimit(syscall.RLIMIT_NOFILE, &r) == nil {
+		limit = int(min(uint64(r.Cur), 1<<30))
+	}
+	return len(files), limit
+}
+
 func totalMemory() int64 {
 	b, _ := os.ReadFile("/proc/meminfo")
 	for _, l := range strings.Split(string(b), "\n") {
@@ -245,13 +279,49 @@ func ownMemory(pid int) int64 {
 // memoryOf is the memory a program and the programs it started use.
 func memoryOf(pid int) int64 {
 	sum := ownMemory(pid)
-	kids, _ := os.ReadFile(fmt.Sprintf("/proc/%d/task/%d/children", pid, pid))
-	for _, k := range strings.Fields(string(kids)) {
-		if n, err := strconv.Atoi(k); err == nil && n > 1 {
-			sum += memoryOf(n)
-		}
+	for _, n := range children(pid) {
+		sum += memoryOf(n)
 	}
 	return sum
+}
+
+// children lists the programs that any thread of a program started.
+func children(pid int) (list []int) {
+	files, _ := filepath.Glob(fmt.Sprintf("/proc/%d/task/*/children", pid))
+	for _, f := range files {
+		kids, _ := os.ReadFile(f)
+		for _, k := range strings.Fields(string(kids)) {
+			if n, err := strconv.Atoi(k); err == nil && n > 1 {
+				list = append(list, n)
+			}
+		}
+	}
+	return list
+}
+
+// ended are programs that had ended at the last check without anybody taking note.
+var ended = map[int]bool{}
+
+// reapOrphans clears away programs whose own parent died first. In Docker
+// this server is the first program, which inherits them; elsewhere the system
+// does it. What this server started itself is gone long before the second check.
+func reapOrphans() {
+	if os.Getpid() != 1 {
+		return
+	}
+	now := map[int]bool{}
+	for _, pid := range children(1) {
+		b, _ := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+		if s := string(b); !strings.HasPrefix(s[strings.LastIndexByte(s, ')')+1:], " Z") {
+			continue
+		}
+		if ended[pid] {
+			syscall.Wait4(pid, nil, syscall.WNOHANG, nil)
+		} else {
+			now[pid] = true
+		}
+	}
+	ended = now
 }
 
 // ---- viewers ----
@@ -446,9 +516,9 @@ func (c *Caretaker) report() {
 			watching += n
 		}
 	}
-	files, _ := os.ReadDir("/proc/self/fd")
-	log.Printf("running for %s: %d channels live, %d watching; memory: server %d MB, engine %d MB, %d programs %d MB; %d open files",
-		days(time.Since(c.started)), live, watching, ownMemory(os.Getpid())/mb, ownMemory(enginePID)/mb, running, programs/mb, len(files))
+	files, _ := openFiles()
+	log.Printf("running for %s: %d channels live, %d watching; memory: server %d MB, engine %d MB, %d programs %d MB; %d open files, %d tasks",
+		days(time.Since(c.started)), live, watching, ownMemory(os.Getpid())/mb, ownMemory(enginePID)/mb, running, programs/mb, files, runtime.NumGoroutine())
 }
 
 // ---- systemd ----

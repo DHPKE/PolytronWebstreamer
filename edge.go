@@ -510,7 +510,7 @@ func (c *Cluster) followEdge(e Edge, ip string, own []string) {
 	if u == e.URL && auto == e.AutoIP {
 		return
 	}
-	err := c.store.update(func(cfg *Config) error {
+	err := c.store.learned(func(cfg *Config) error {
 		now := findEdge(*cfg, e.ID)
 		if now == nil || now.URL != e.URL || now.Manual != e.Manual {
 			return errors.New("changed meanwhile")
@@ -1077,7 +1077,7 @@ func (c *Cluster) followMaster(cfg Config) {
 			calmLog.print("looking for the master", f.URL+" leads to the master but is not its address")
 			continue
 		}
-		err = c.store.update(func(now *Config) error {
+		err = c.store.learned(func(now *Config) error {
 			if now.Master == nil || now.Master.Key != cfg.Master.Key || now.Master.URL != cfg.Master.URL {
 				return errors.New("no longer the same master")
 			}
@@ -1126,7 +1126,7 @@ func (c *Cluster) keep(q *fromMaster) {
 		}
 	}
 	changed := false
-	c.store.update(func(cfg *Config) error {
+	c.store.learned(func(cfg *Config) error {
 		if cfg.Role != "edge" || cfg.Master == nil || cfg.Master.Key != next.Key {
 			return errors.New("no longer the same master")
 		}

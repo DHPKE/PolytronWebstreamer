@@ -503,3 +503,26 @@ func readFile(path string) string {
 	b, _ := os.ReadFile(path)
 	return string(b)
 }
+
+func TestSelfProblem(t *testing.T) {
+	const total = 8 << 30
+	for _, c := range []struct {
+		used, total  int64
+		files, limit int
+		bad          bool
+	}{
+		{30 * mb, total, 100, 65536, false},
+		{maxOwnMemory + mb, total, 100, 65536, true},
+		{300 * mb, 512 * mb, 100, 65536, true}, // a small machine
+		{maxOwnMemory + mb, 0, 100, 65536, false},
+		{30 * mb, total, 60000, 65536, true},
+		{30 * mb, total, 60000, 0, false}, // the limit is not known
+	} {
+		if got := selfProblem(c.used, c.total, c.files, c.limit); (got != "") != c.bad {
+			t.Errorf("%+v: %q", c, got)
+		}
+	}
+	if open, limit := openFiles(); open < 3 || limit < open {
+		t.Errorf("open files %d of %d", open, limit)
+	}
+}

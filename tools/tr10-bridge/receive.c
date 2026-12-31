@@ -50,7 +50,8 @@ struct stream {
     bool fec;
     fec_rx_t *fix[2]; // of each path
     int fds[2][3];    // packets, reports and error correction of each path
-    struct { bool known; uint32_t ssrc, rtp; int64_t tai; } coming; // the report of a sender whose packets are not here yet
+    struct { bool known; uint32_t ssrc, rtp; int64_t tai; const char *how; } coming; // the report of a sender whose packets are not here yet
+    bool own; // reports with the number of the packets' sender have come, so others are of somebody else
     atomic_llong received, lost_packets, repaired, late; // packets; late: they came when their turn was over
 };
 
@@ -102,7 +103,7 @@ static struct {
     char **decoder;
     bool pass, pass_data;
     _Atomic double data_shut; // until then ancillary data is protected
-} rx = {.m = PTHREAD_MUTEX_INITIALIZER, .ready = PTHREAD_COND_INITIALIZER, .sound_ready = PTHREAD_COND_INITIALIZER,
+} rx = {.m = PTHREAD_MUTEX_INITIALIZER,
         .min_offset = INT64_MAX, .max_offset = INT64_MIN};
 
 // ---- time ----
@@ -112,7 +113,12 @@ static struct {
 static int64_t time_of(stream_t *s, uint32_t rtp) {
     pthread_mutex_lock(&s->m);
     bool mapped = s->mapped;
-    int64_t t = s->map_tai + muldiv((int32_t)(rtp - s->map_rtp), SEC, s->clock);
+    int32_t since = (int32_t)(rtp - s->map_rtp);
+    int64_t t = s->map_tai + muldiv(since, SEC, s->clock);
+    if (since > 1 << 29) { // no more reports for hours: go along, before the difference turns negative
+        s->map_tai = t;
+        s->map_rtp = rtp;
+    }
     pthread_mutex_unlock(&s->m);
     if (mapped) return t;
     int64_t local = muldiv(clock_tai(), s->clock, SEC);
@@ -128,8 +134,7 @@ static void map_time(stream_t *s, uint32_t ssrc, int64_t tai, uint32_t rtp) {
     pthread_mutex_unlock(&s->m);
 }
 
-static void check_protection(const stream_t *s, const uint8_t *b, size_t n) {
-    const char *how = protection(b, n, s->pep != NULL);
+static void check_protection(const stream_t *s, const char *how) {
     if (!how) return;
     if (s == &rx.ds) { // picture and sound go on, and this does too once no report says so any more
         if (atomic_exchange(&rx.data_shut, now() + 10) < now()) complain("the ancillary data is protected with %s, which this server cannot receive", how);
@@ -137,6 +142,47 @@ static void check_protection(const stream_t *s, const uint8_t *b, size_t n) {
     }
     complain("this stream is protected with %s, which this server cannot receive", how);
     _exit(1); // nothing of it may reach the decoder
+}
+
+// Whether a report belongs to the packets that come. Another device may send
+// to the same group. A sender whose reports never carry the number of its
+// packets is believed all the same.
+static bool own_report(stream_t *s, uint32_t ssrc) {
+    pthread_mutex_lock(&s->m);
+    bool same = ssrc == s->from;
+    if (same) s->own = true;
+    bool ok = same || !s->own;
+    pthread_mutex_unlock(&s->m);
+    return ok;
+}
+
+static void keep_report(stream_t *s, uint32_t ssrc, int64_t tai, uint32_t rtp, const char *how) {
+    pthread_mutex_lock(&s->m);
+    s->coming.known = true;
+    s->coming.ssrc = ssrc;
+    s->coming.tai = tai;
+    s->coming.rtp = rtp;
+    s->coming.how = how;
+    pthread_mutex_unlock(&s->m);
+}
+
+// The packets come from another sender now: the times of the one before are
+// worth nothing, but its first report may have come before its packets.
+static void new_sender(stream_t *s, uint32_t ssrc) {
+    const char *how = NULL;
+    pthread_mutex_lock(&s->m);
+    s->from = ssrc;
+    if (s->ssrc != ssrc) s->mapped = s->own = false;
+    if (s->coming.known && s->coming.ssrc == ssrc) {
+        s->map_tai = s->coming.tai;
+        s->map_rtp = s->coming.rtp;
+        s->ssrc = ssrc;
+        s->mapped = s->own = true;
+        how = s->coming.how;
+    }
+    s->coming.known = false;
+    pthread_mutex_unlock(&s->m);
+    check_protection(s, how);
 }
 
 static void *receive_reports(void *arg) {
@@ -148,7 +194,12 @@ static void *receive_reports(void *arg) {
         uint32_t ssrc, rtp;
         int64_t tai;
         if (n <= 0 || !parse_report(b, (size_t)n, &ssrc, &tai, &rtp)) continue;
-        check_protection(s, b, (size_t)n);
+        const char *how = protection(b, (size_t)n, s->pep != NULL);
+        if (!own_report(s, ssrc)) { // of another device, or of one whose packets follow
+            keep_report(s, ssrc, tai, rtp, how);
+            continue;
+        }
+        check_protection(s, how);
         map_time(s, ssrc, tai, rtp);
     }
     return NULL;
@@ -189,7 +240,7 @@ static void sort_in(stream_t *s, const uint8_t *b, int len, bool quiet) {
     if (!s->started || (quiet && from != s->from)) {
         if (s->started) start_again(s);
         s->started = s->anew = true;
-        s->from = from;
+        new_sender(s, from);
         s->next = seq;
     }
     int d = (int16_t)(seq - s->next);
@@ -201,7 +252,7 @@ static void sort_in(stream_t *s, const uint8_t *b, int len, bool quiet) {
         if (d >= SLOTS || s->strange >= 20) {   // a long gap, or the sender started again
             start_again(s);
             if (d >= SLOTS && from == s->from) atomic_fetch_add(&s->lost_packets, d);
-            s->from = from;
+            if (from != s->from) new_sender(s, from);
             s->next = seq;
         }
     }
@@ -274,22 +325,19 @@ static void merge_restart(void *ctx, uint32_t ssrc) {
     pep_gap(s->pep);
     s->lost();
     s->anew = ssrc != s->from;
-    if (s->coming.known && s->coming.ssrc == ssrc) map_time(s, ssrc, s->coming.tai, s->coming.rtp);
-    s->coming.known = false;
+    new_sender(s, ssrc);
 }
 
 static void merge_report(stream_t *s, const uint8_t *b, size_t n) {
     uint32_t ssrc, rtp, follows;
     int64_t tai;
     if (!parse_report(b, n, &ssrc, &tai, &rtp)) return;
-    check_protection(s, b, n);
+    const char *how = protection(b, n, s->pep != NULL);
     if (merge_stream(s->merge, &follows) && ssrc != follows) { // a sender that starts, or the last words of one that ended
-        s->coming.known = true;
-        s->coming.ssrc = ssrc;
-        s->coming.tai = tai;
-        s->coming.rtp = rtp;
+        keep_report(s, ssrc, tai, rtp, how);
         return;
     }
+    check_protection(s, how);
     int32_t newer = (int32_t)(rtp - s->map_rtp);
     if (s->mapped && s->ssrc == ssrc && newer <= 0 && newer > -s->clock / 10) return; // the copy, or one that was overtaken
     map_time(s, ssrc, tai, rtp);
@@ -638,11 +686,13 @@ static void unpack_raw(const uint8_t *b, uint8_t *out, int field) {
     }
 }
 
+enum { OLD = 5 }; // so many old pictures in a row mean that the sender's clock went back a little
+
 static int64_t tick(int64_t n) { return muldiv(n, SEC * (int64_t)rx.v.rd, rx.v.rn); }
 
 static picture_t *next_picture(double seconds) {
     struct timespec until;
-    clock_gettime(CLOCK_REALTIME, &until);
+    clock_gettime(CLOCK_MONOTONIC, &until);
     until.tv_sec += (time_t)seconds + 1;
     picture_t *best = NULL;
     pthread_mutex_lock(&rx.m);
@@ -692,6 +742,7 @@ static void *write_video(void *arg) {
     size_t size = input_size(&rx.v);
     int64_t limit = 10 * (int64_t)rx.v.rn / rx.v.rd + 1, field_time = 0;
     bool have = true; // out holds picture 0
+    int old = 0; // pictures in a row that are older than the last one written
     while (!atomic_load(&stopping)) {
         int64_t at = atomic_load(&rx.frames);
         if (!have) {
@@ -712,7 +763,9 @@ static void *write_video(void *arg) {
             field_time = 0;
             int64_t d = muldiv(2 * (t - atomic_load(&rx.origin)), rx.v.rn, SEC * (int64_t)rx.v.rd);
             at = (d + 1) >> 1; // the nearest picture number
-            if (at < atomic_load(&rx.frames) - limit || at > atomic_load(&rx.frames) + limit) {
+            old = at < atomic_load(&rx.frames) - 1 ? old + 1 : 0;
+            if (at < atomic_load(&rx.frames) - limit || at > atomic_load(&rx.frames) + limit || old >= OLD) {
+                old = 0;
                 // The sender's clock jumped: go on from here, the sound too.
                 atomic_store(&rx.origin, t - muldiv(atomic_load(&rx.frames), SEC * (int64_t)rx.v.rd, rx.v.rn));
                 at = atomic_load(&rx.frames);
@@ -737,12 +790,15 @@ static void *write_coded(void *arg) {
     bool h265 = strcmp(rx.v.codec, "h265") == 0, first = true;
     uint8_t *out = malloc(ts_size(rx.cap + rx.params_len)), *whole = malloc(rx.cap + rx.params_len);
     int64_t last = -1;
+    int old = 0;
     while (out && whole && !atomic_load(&stopping)) {
         if (!p && !(p = next_picture(QUIET))) { complain("the source stopped sending"); break; }
         int64_t t = time_of(&rx.vs, p->rtp), at = t - atomic_load(&rx.origin);
-        if (at < last - 10 * SEC || at > last + 10 * SEC) { // the sender's clock jumped: go on from here, the sound too
+        old = !first && at <= last ? old + 1 : 0;
+        if (at < last - 10 * SEC || at > last + 10 * SEC || old >= OLD) { // the sender's clock jumped: go on from here, the sound too
             at = last + tick(1);
             atomic_store(&rx.origin, t - at);
+            old = 0;
         }
         const uint8_t *data = p->data;
         size_t len = p->len;
@@ -806,7 +862,7 @@ static void take_audio(const uint8_t *b, int len, uint32_t rtp, bool marker) {
 
 static bool next_sound(sound_t *into) {
     struct timespec until;
-    clock_gettime(CLOCK_REALTIME, &until);
+    clock_gettime(CLOCK_MONOTONIC, &until);
     until.tv_nsec += 100000000;
     if (until.tv_nsec >= SEC) { until.tv_nsec -= SEC; until.tv_sec++; }
     pthread_mutex_lock(&rx.m);
@@ -1150,6 +1206,11 @@ static bool open_stream(stream_t *s, const path_t *path, int paths, int slots) {
 }
 
 static bool open_streams(video_t *v, audio_t *a, data_t *d) {
+    pthread_condattr_t steady; // nobody can set this clock
+    pthread_condattr_init(&steady);
+    pthread_condattr_setclock(&steady, CLOCK_MONOTONIC);
+    pthread_cond_init(&rx.ready, &steady);
+    pthread_cond_init(&rx.sound_ready, &steady);
     if (v) {
         rx.has_video = true;
         rx.v = *v;

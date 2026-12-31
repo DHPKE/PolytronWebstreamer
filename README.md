@@ -15,7 +15,7 @@ cd PolytronWebstreamer
 sudo sh install.sh
 ```
 
-This installs FFmpeg, Go, MediaMTX and, for Intel or AMD graphics, the driver; then it builds the server with its helpers for TR-10 and OMT (some minutes the first time) and starts it, also after every reboot.
+This installs FFmpeg, Go, MediaMTX and, for Intel or AMD graphics, the driver; then it builds the server with its helpers for TR-10 and OMT (some minutes the first time) and starts it, also after every reboot. Build tools that were not on the machine before are removed again at the end; `KEEP_BUILD_TOOLS=yes sh install.sh` keeps them.
 
 - Update: `git pull && sudo sh install.sh`. The settings stay.
 - Log: `journalctl -u polytron-webstreamer -f`
@@ -253,4 +253,7 @@ The server looks after itself (`care.go`). Nothing has to be cleaned or restarte
 - **Disk:** the still pictures, a new one every 2 seconds, are kept in memory, not on the disk. Streams are never written to the disk. The settings are stored twice (`config.json` and `config.json.bak`); when a disk error damages one, the server uses the other. The certificate the edges know has a second copy too.
 - **New addresses:** when the router gives the machine another IP address, the server finds the network ports chosen in Settings again. An edge finds a master with a new address when both are on the same network and connected over HTTPS, which is the normal case (a master connected by name needs no search). The master sends viewers to an edge's new address, unless you entered an address for viewers yourself. Encoders, decoders and links keep the old address, so a fixed address for the server is still the better choice.
 - **Clock:** when the clock is corrected by more than 10 seconds, for example after a start without network, all channels start again for a few seconds, because a stream cannot follow the step.
+- **A disk that can no longer be written** does not stop the server: it goes on, starts again and follows new network addresses. Only changes in the settings are refused then.
+- **The server itself** ends and starts again when it uses more than 1 GB of memory or nearly all connections it may have. One device cannot take the web interface away from the others by opening connections and leaving them.
+- **A machine only for this server:** `sudo sh tools/unattended.sh on` also covers Linux itself. After a crash of the system the machine starts again after 10 seconds, the mainboard's watchdog resets it when everything hangs (from the next start on), and the system's log is kept on the disk, on DietPi too. `off` takes it back. Set the BIOS to "power on after a power failure" as well.
 - **Browser pages** that stay open reconnect by themselves, also when a channel was switched off, or to another format, in between.

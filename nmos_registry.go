@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"math/rand/v2"
 	"net/http"
 	"slices"
@@ -239,6 +240,7 @@ func (n *NMOS) discover(ctx context.Context) {
 	known, reachedOne := &registered{sent: map[string]string{}}, false
 	failed, why := map[string]time.Time{}, ""
 	for ctx.Err() == nil {
+		maps.DeleteFunc(failed, func(_ string, t time.Time) bool { return time.Since(t) >= time.Minute })
 		list := n.find(ctx, nmosRegister)
 		if ctx.Err() != nil {
 			return

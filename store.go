@@ -135,7 +135,7 @@ func openStore(dir string) (*Store, error) {
 		os.Rename(s.path, s.path+".damaged")
 		s.cfg = spare
 		if err := s.save(); err != nil {
-			return nil, err
+			log.Printf("the settings cannot be written: %v", err)
 		}
 	}
 	if s.cfg.Role == "" && (s.cfg.PasswordHash != "" || len(s.cfg.Channels) > 0) {
@@ -249,6 +249,22 @@ func (s *Store) update(fn func(*Config) error) error {
 	if err := s.save(); err != nil {
 		s.cfg = old
 		return err
+	}
+	return nil
+}
+
+// learned keeps what the server found out by itself, such as a new address or
+// what the master sent. It counts even when the disk cannot be written.
+func (s *Store) learned(fn func(*Config) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := s.copyLocked()
+	if err := fn(&next); err != nil {
+		return err
+	}
+	s.cfg = next
+	if err := s.save(); err != nil {
+		calmLog.print("settings", "cannot be written: "+err.Error())
 	}
 	return nil
 }

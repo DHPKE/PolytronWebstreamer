@@ -68,7 +68,9 @@ static double now(void) {
 }
 
 static void complain(const char *format, ...) __attribute__((format(printf, 1, 2)));
+static _Thread_local bool mute; // for a thread that tries again and again
 static void complain(const char *format, ...) {
+    if (mute) return;
     char text[512];
     va_list args;
     va_start(args, format);
@@ -197,6 +199,7 @@ typedef struct {
     pthread_cond_t wake;
     message_t *queue[QUEUE];
     int first, count, pictures; // pictures: how many of them wait
+    double since;
 } connection_t;
 
 static struct {
@@ -339,6 +342,22 @@ static void *serve(void *arg) {
     return NULL;
 }
 
+// All places are taken: the oldest connection that has not asked for anything
+// has to go, so that silent ones cannot keep the receivers out. The next try
+// of the new one finds its place. tx.m is held.
+static void make_room(void) {
+    connection_t *old = NULL;
+    for (int i = 0; i < CONNECTIONS; i++) {
+        connection_t *c = &tx.c[i];
+        if (c->used && !c->closed && !(c->wants & (VIDEO | AUDIO)) && now() - c->since > 10 && (!old || c->since < old->since)) old = c;
+    }
+    if (old) {
+        old->closed = true;
+        shutdown(old->fd, SHUT_RDWR);
+        pthread_cond_signal(&old->wake);
+    }
+}
+
 static void *accept_all(void *arg) {
     int listener = *(int *)arg;
     message_t *hello = text_message("<OMTInfo ProductName=\"Polytron Webstreamer\" Manufacturer=\"Polytron Webstreamer\" Version=\"1\" />");
@@ -350,8 +369,9 @@ static void *accept_all(void *arg) {
         connection_t *c = NULL;
         for (int i = 0; i < CONNECTIONS && !c; i++)
             if (!tx.c[i].used) c = &tx.c[i];
-        if (c) {
-            *c = (connection_t){.used = true, .fd = fd};
+        if (!c) make_room();
+        else {
+            *c = (connection_t){.used = true, .fd = fd, .since = now()};
             pthread_cond_init(&c->wake, NULL);
             queue(c, hello);
             message_t *m = text_message(tallies[tx.tally]);
@@ -490,7 +510,7 @@ static void *send_video(void *arg) {
             put(e + 24, 0, 4);
             put(e + 28, h >= 720 ? 709 : 601, 4);
             broadcast(m);
-        }
+        } else VMX_SetQuality(codec, VMX_GetQuality(codec) - 10); // too big for a frame; it adjusts itself only after one that fits
         release(m);
     }
     if (codec) VMX_Destroy(codec);
@@ -507,7 +527,7 @@ static void *send_audio(void *arg) {
     int fd = *(int *)arg;
     float in[SAMPLES * 2];
     for (int64_t j = 0; read_full(fd, in, sizeof in); j += SAMPLES) {
-        int64_t time = stamp(j * SECOND / 48000);
+        int64_t time = stamp((int64_t)((__int128)j * SECOND / 48000));
         message_t *m = new_message(AUDIO, HEAD + AUDIO_HEAD + sizeof in);
         if (!m) break;
         float *out = (float *)(m->data + HEAD + AUDIO_HEAD);
@@ -565,7 +585,7 @@ static int watch_ffmpeg(bool on_demand, bool *idle) {
         }
         // An FFmpeg that hangs, or waits on a pipe nobody reads, ignores the polite way.
         if (atomic_load(&stopping) && !asked) asked = t;
-        if (asked && t - asked > 3) kill(child, SIGKILL);
+        if (asked && t - asked > 2) kill(child, SIGKILL); // before the server does it to this program
     }
     atomic_store(&child_done, true);
     atomic_store(&stopping, true);
@@ -643,6 +663,7 @@ typedef struct {
 enum { WAITING = 32 };
 
 typedef struct {
+    const char *source;
     int fd, type, room; // how many frames may wait: few pictures, more sound
     pthread_mutex_t m;
     pthread_cond_t wake;
@@ -701,6 +722,29 @@ static int connect_to(const char *source) {
     return fd;
 }
 
+// The sound may pause, and its connection may break without the one of the
+// picture: it is opened again, and silence fills the gap.
+static bool wait_for_sound(line_t *l) {
+    struct pollfd p = {.fd = l->fd, .events = POLLIN};
+    while (!atomic_load(&stopping))
+        if (poll(&p, 1, 500) > 0) return true;
+    return false;
+}
+
+static bool open_sound_again(line_t *l) {
+    mute = true;
+    close(l->fd);
+    l->fd = -1;
+    while (!atomic_load(&stopping)) {
+        sleep(2);
+        if ((l->fd = connect_to(l->source)) < 0) continue;
+        if (send_text(l->fd, "<OMTSubscribe Audio=\"true\" />")) return true;
+        close(l->fd);
+        l->fd = -1;
+    }
+    return false;
+}
+
 // Reads frames as fast as they come. When FFmpeg cannot follow, the oldest
 // one waiting is given up; the source is never held up.
 static void *read_line_frames(void *arg) {
@@ -708,11 +752,17 @@ static void *read_line_frames(void *arg) {
     frame_t f = {0};
     uint8_t head[HEAD];
     double began = now();
-    while (read_full(l->fd, head, HEAD)) {
+    for (;;) {
+        if (l->type == AUDIO && !wait_for_sound(l)) break;
+        if (!read_full(l->fd, head, HEAD)) {
+            if (l->type == AUDIO && open_sound_again(l)) continue;
+            break;
+        }
         int type = head[1];
         int64_t len = get32(head + 12);
         f.meta = (int)get(head + 10, 2);
         f.time = (int64_t)get(head + 2, 8);
+        if (f.time > 1LL << 60 || f.time < -(1LL << 60)) f.time = 0; // nonsense, and the differences must fit
         int64_t limit = type == VIDEO ? VIDEO_MAX + VIDEO_HEAD : type == AUDIO ? AUDIO_MAX + AUDIO_HEAD : TEXT_MAX;
         int extra = type == VIDEO ? VIDEO_HEAD : type == AUDIO ? AUDIO_HEAD : 0;
         if (head[0] != 1 || (type != VIDEO && type != AUDIO && type != METADATA) || len > limit || len < (int64_t)extra + (extra ? f.meta : 0)) {
@@ -724,7 +774,10 @@ static void *read_line_frames(void *arg) {
             f.cap = (size_t)len * 5 / 4 + 4096;
             if (!(f.data = malloc(f.cap))) break;
         }
-        if (!read_full(l->fd, f.data, (size_t)len)) break;
+        if (!read_full(l->fd, f.data, (size_t)len)) {
+            if (l->type == AUDIO && open_sound_again(l)) continue;
+            break;
+        }
         f.len = (int)len;
         if (type == METADATA) {
             f.data[len] = 0;
@@ -734,8 +787,8 @@ static void *read_line_frames(void *arg) {
         if (type != l->type) continue;
         if (type == VIDEO) atomic_store(&rx.latest, f.time);
         pthread_mutex_lock(&l->m);
-        if (l->count == l->room) { l->first = (l->first + 1) % WAITING; l->count--; }
-        frame_t *slot = &l->q[(l->first + l->count++) % WAITING], old = *slot; // the buffers change places
+        if (l->count == l->room) { l->first = (l->first + 1) % l->room; l->count--; }
+        frame_t *slot = &l->q[(l->first + l->count++) % l->room], old = *slot; // the buffers change places
         *slot = f;
         f = old;
         pthread_cond_signal(&l->wake);
@@ -753,7 +806,7 @@ static void *read_line_frames(void *arg) {
 // Takes the next frame and gives the buffer of the one before back.
 static bool next_frame(line_t *l, frame_t *f, double seconds) {
     struct timespec until;
-    clock_gettime(CLOCK_REALTIME, &until);
+    clock_gettime(CLOCK_MONOTONIC, &until);
     int64_t t = until.tv_nsec + (int64_t)(seconds * 1e9);
     until.tv_sec += t / 1000000000;
     until.tv_nsec = t % 1000000000;
@@ -764,7 +817,7 @@ static bool next_frame(line_t *l, frame_t *f, double seconds) {
         frame_t old = *f;
         *f = l->q[l->first];
         l->q[l->first] = old;
-        l->first = (l->first + 1) % WAITING;
+        l->first = (l->first + 1) % l->room;
         l->count--;
     }
     pthread_mutex_unlock(&l->m);
@@ -776,7 +829,11 @@ static bool open_line(line_t *l, const char *source, int type) {
     l->type = type;
     l->room = type == VIDEO ? 4 : WAITING;
     pthread_mutex_init(&l->m, NULL);
-    pthread_cond_init(&l->wake, NULL);
+    pthread_condattr_t steady; // nobody can set this clock
+    pthread_condattr_init(&steady);
+    pthread_condattr_setclock(&steady, CLOCK_MONOTONIC);
+    pthread_cond_init(&l->wake, &steady);
+    l->source = source;
     if ((l->fd = connect_to(source)) < 0) return false;
     bool ok = type == VIDEO ? send_text(l->fd, "<OMTSubscribe Metadata=\"true\" />") && send_text(l->fd, "<OMTSubscribe Video=\"true\" />") &&
                                   send_text(l->fd, "<OMTSettings Quality=\"High\" />")
@@ -885,7 +942,7 @@ static void *write_audio(void *arg) {
     float *buf = NULL;
     size_t cap = 0;
     int64_t have = 0; // sample frames written
-    double drift = 0;
+    double drift = 0, apart = 0;
     bool ok = true;
     while (ok && !atomic_load(&stopping)) {
         // Where the picture is. While FFmpeg waits for the first sound it reads
@@ -908,8 +965,13 @@ static void *write_audio(void *arg) {
         int64_t at = llround((double)(f.time - atomic_load(&rx.t0)) * rate / SECOND), off = at - have, ten = 10 * (int64_t)rate;
         int skip = 0;
         if (off > ten || off < -ten) {
-            continue; // much older than the picture, or its thread will see the jump and move time 0
-        }
+            // Much older than the picture, or its thread will see the jump and
+            // move time 0. When that does not happen, the source has two clocks:
+            // then the sound simply goes on.
+            if (!apart) apart = now();
+            if (now() - apart < 2) continue;
+            off = 0;
+        } else apart = 0;
         if (off > rate / 20) { ok = pad_sound(&have, at); drift = 0; }
         else if (off < -rate / 20) { skip = -off < n ? (int)-off : n; drift = 0; }
         else { // timestamps can jitter: only a lasting difference counts
@@ -1006,7 +1068,7 @@ static int run_receive(const char *source, bool audio, int argc, char **argv) {
             stop_ffmpeg();
         }
         if (atomic_load(&stopping) && !asked) asked = now();
-        if (asked && now() - asked > 3) kill(child, SIGKILL);
+        if (asked && now() - asked > 2) kill(child, SIGKILL);
     }
     fflush(NULL);
     _exit(exit_code(status)); // the threads use memory that ends with the program

@@ -227,6 +227,10 @@ func engineProxy(addr string) http.Handler {
 
 func secure(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ContentLength != 0 {
+			// Nobody may keep a connection by announcing more than they send.
+			http.NewResponseController(w).SetReadDeadline(time.Now().Add(time.Minute))
+		}
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")
 		if !strings.HasPrefix(r.URL.Path, "/live/") && !strings.HasPrefix(r.URL.Path, "/rtc/") {
@@ -249,7 +253,6 @@ func secure(next http.Handler) http.Handler {
 			// The whole request is read here with a time limit: a browser that
 			// lost its network must not keep a handler waiting that holds a lock.
 			c := http.NewResponseController(w)
-			c.SetReadDeadline(time.Now().Add(time.Minute))
 			b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
 			if err != nil {
 				// The time limit stays, or the web server would wait for the rest of the request.

@@ -339,7 +339,7 @@ static int watch_ffmpeg(bool on_demand, bool *idle) {
         }
         // An FFmpeg that hangs, or waits on a pipe nobody reads, ignores the polite way.
         if (stopping && !asked) asked = t;
-        if (asked && t - asked > 3) kill(child, SIGKILL);
+        if (asked && t - asked > 2) kill(child, SIGKILL); // before the server does it to this program
     }
     child_done = 1;
     stopping = true;
@@ -409,7 +409,7 @@ static bool picture_of(const NDIlib_video_frame_v2_t *v, picture_t *p) {
         .alpha = v->FourCC != NDIlib_FourCC_video_type_UYVY,
         .interlaced = v->frame_format_type == NDIlib_frame_format_type_interleaved,
     };
-    if (p->w <= 0 || p->h <= 0 || p->n <= 0 || p->d <= 0) {
+    if (p->w <= 0 || p->h <= 0 || p->n <= 0 || p->d <= 0 || p->n / p->d > 1000) {
         fprintf(stderr, "the NDI picture has no size or frame rate\n");
         return false;
     }
