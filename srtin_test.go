@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -321,4 +323,17 @@ func FuzzSRTHello(f *testing.F) {
 		}
 		srtShutdown(p)
 	})
+}
+
+func TestUDPBuffer(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "rmem_max")
+	for text, want := range map[string]int{"": 0, "nonsense": 0, "212992\n": 212992, "16777216\n": 8 << 20} {
+		os.WriteFile(file, []byte(text), 0o600)
+		if got := udpBuffer(file); got != want {
+			t.Errorf("%q: %d, want %d", text, got, want)
+		}
+	}
+	if udpBuffer(file+"-missing") != 0 {
+		t.Error("without a limit to read the size must stay the system's")
+	}
 }

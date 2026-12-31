@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -133,6 +134,15 @@ func (e *Engine) start(ctx context.Context) (*proc, error) {
 	}), nil
 }
 
+// udpBuffer is the room for packets the engine has not read yet. All SRT
+// senders share one socket, and with the system's usual 0.2 MB a busy machine
+// loses packets. The engine does not start when it is not allowed as much.
+func udpBuffer(limitFile string) int {
+	b, _ := os.ReadFile(limitFile)
+	most, _ := strconv.Atoi(strings.TrimSpace(string(b)))
+	return min(max(most, 0), 8<<20) // 0: the system's usual size
+}
+
 func engineConfig(auth, crt, key, hosts, secret string) string {
 	return fmt.Sprintf(`# Written by the server on every start of the engine. Changes made here are lost.
 logLevel: warn
@@ -162,11 +172,12 @@ webrtcLocalTCPAddress: :%d
 webrtcAdditionalHosts: %s
 srt: true
 srtAddress: %s
+udpReadBufferSize: %d
 moq: false
 paths:
   all_others:
 `, auth, engineAPI, portRTSP, portRTSPS, yamlString(crt), yamlString(key), portRTMP, engineHLS, yamlString(secret), engineWebRTC,
-		portWebRTC, portWebRTC, hosts, engineSRT)
+		portWebRTC, portWebRTC, hosts, engineSRT, udpBuffer("/proc/sys/net/core/rmem_max"))
 }
 
 // copyLog passes the engine's log on, without its own time and stream keys.
