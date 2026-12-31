@@ -48,7 +48,8 @@ type running struct {
 	omt    *proc
 	tr10   *proc
 
-	ladder, ladderRTC *proc // smaller pictures for the player, see qualities.go
+	ladder    *proc         // smaller pictures for the player, see qualities.go
+	ladderRTC map[int]*proc // the same for WebRTC, by height
 
 	mu        sync.Mutex
 	live      bool
@@ -227,7 +228,7 @@ func (r *running) procs() []*proc {
 	for _, p := range r.pushes {
 		list = append(list, p)
 	}
-	for _, p := range []*proc{r.mcast, r.aes67, r.ndi, r.omt, r.tr10, r.ladderRTC, r.ladder, r.rtc, r.ingest} {
+	for _, p := range []*proc{r.mcast, r.aes67, r.ndi, r.omt, r.tr10, r.ladderRTC[720], r.ladderRTC[480], r.ladder, r.rtc, r.ingest} {
 		if p != nil {
 			list = append(list, p)
 		}

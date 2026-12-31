@@ -177,6 +177,7 @@ function encoderLinks(c) {
     ["RTMP stream key (OBS: Stream Key)", key],
     ["RTMP as one address (devices without a key field)", `rtmp://${host}:${o.rtmp}/in/${key}`],
     ["SRT", `srt://${host}:${o.srt}?streamid=publish:in/${key}`],
+    [`SRT Stream ID (vMix: type Caller, hostname ${host}, port ${o.srt} for every channel)`, `publish:in/${key}`],
     ["RTSP", `rtsp://${host}:${o.rtsp}/in/${key}`],
     ["WebRTC (WHIP, OBS: WHIP)", `${web}/in/${key}/whip`],
   ];
@@ -414,7 +415,7 @@ function openChannel(id) {
     d.querySelectorAll(".in-ip").forEach(e => e.hidden = type !== "udp" && type !== "rtp");
     d.querySelectorAll(".in-source").forEach(e => e.hidden = type !== "ndi" && type !== "omt");
     $("#in-source-name").textContent = `${type.toUpperCase()} source`;
-    $("#in-sources").replaceChildren();
+    $("#in-sources").hidden = true;
     d.querySelector(".in-tr10").hidden = type !== "tr10";
     d.querySelector(".in-push").hidden = type !== "push";
     d.querySelector(".in-other").hidden = type !== "other";
@@ -426,11 +427,16 @@ function openChannel(id) {
   $("#in-source-find").onclick = () => run(form, $("#in-source-find"), "Searching…", async () => {
     const type = f.inType.value, {sources} = await api("GET", `/${type}/sources`);
     if (f.inType.value !== type) return;
-    $("#in-sources").replaceChildren(...sources.map(s => option(s, s)));
+    $("#in-sources").hidden = !sources.length;
     if (!sources.length) throw new Error(`No ${type.toUpperCase()} sources were found on the network.`);
-    if (!f.inSource.value) f.inSource.value = sources[0];
-    f.inSource.focus();
+    // Show what other channels receive already: machines often offer several sources with similar names.
+    const users = s => state.channels.filter(o => o.id !== id && o.url.toLowerCase() === `${type}://${s}`.toLowerCase()).map(o => o.name);
+    f.inFound.replaceChildren(option("", `Choose one of ${sources.length}`), ...sources.map(s => option(s, users(s).length ? `${s}, used by ${users(s).join(", ")}` : s)));
+    if (!f.inSource.value) f.inSource.value = sources.find(s => !users(s).length) ?? sources[0];
+    f.inFound.value = sources.find(s => s.toLowerCase() === f.inSource.value.trim().toLowerCase()) ?? "";
+    f.inFound.focus();
   });
+  f.inFound.onchange = () => { if (f.inFound.value) f.inSource.value = f.inFound.value; };
   tr10Form(form, f, c);
   showType();
   [f.mcHost.value, f.mcPort.value] = splitGroup(c.multicast.group);

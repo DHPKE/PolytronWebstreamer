@@ -92,18 +92,24 @@ func (m *Manager) qualities(id string) []int {
 }
 
 func (m *Manager) applyQualities(cfg Config, c Channel, r *running) {
-	set := func(p **proc, on bool, key string, spec func() procSpec) {
-		if *p != nil && (!on || (*p).key != key) {
-			(*p).stop()
-			*p = nil
+	set := func(p *proc, on bool, key string, spec func() procSpec) *proc {
+		if p != nil && (!on || p.key != key) {
+			p.stop()
+			p = nil
 		}
-		if *p == nil && on {
-			*p = startProc(m.ctx, spec())
+		if p == nil && on {
+			p = startProc(m.ctx, spec())
 		}
+		return p
 	}
 	key := fmt.Sprint("ladder|", cfg.Encoder, "|", c.Height)
-	set(&r.ladder, c.wantsQualities(), key, func() procSpec { return m.ladderSpec(key, cfg, c, r) })
-	set(&r.ladderRTC, c.wantsQualities() && c.Outputs.WebRTC, "rtc", func() procSpec { return m.ladderRTCSpec("rtc", c.ID, r) })
+	r.ladder = set(r.ladder, c.wantsQualities(), key, func() procSpec { return m.ladderSpec(key, cfg, c, r) })
+	if r.ladderRTC == nil {
+		r.ladderRTC = map[int]*proc{}
+	}
+	for _, q := range smaller {
+		r.ladderRTC[q.height] = set(r.ladderRTC[q.height], c.wantsQualities() && c.Outputs.WebRTC, "rtc", func() procSpec { return m.ladderRTCSpec("rtc", c.ID, q.height) })
+	}
 }
 
 // ladderSpec makes the smaller pictures of a channel.
@@ -196,33 +202,25 @@ func (m *Manager) ladderArgs(id, encoder string, p Program, heights []int) []str
 	return args
 }
 
-// ladderRTCSpec offers the smaller pictures with Opus sound, which WebRTC needs.
-func (m *Manager) ladderRTCSpec(key, id string, r *running) procSpec {
+// ladderRTCSpec offers one of the smaller pictures with Opus sound, which
+// WebRTC needs. Each has a program of its own: one program for both held a
+// picture back until the other had come, up to half a second (measured).
+func (m *Manager) ladderRTCSpec(key, id string, height int) procSpec {
 	return procSpec{
 		key:   key,
-		label: id + " qualities for WebRTC",
+		label: fmt.Sprintf("%s %dp for WebRTC", id, height),
 		command: func(ctx context.Context) (string, []string, error) {
-			var heights []int
-			for len(heights) == 0 || !slices.ContainsFunc(heights[1:], func(h int) bool { return m.engine.pathReady(ctx, qualityPath(h, id)) }) {
+			for !m.engine.pathReady(ctx, qualityPath(height, id)) {
 				select {
 				case <-ctx.Done():
 					return "", nil, ctx.Err()
 				case <-time.After(500 * time.Millisecond):
 				}
-				r.mu.Lock()
-				heights = r.heights
-				r.mu.Unlock()
 			}
-			args := []string{"-v", "error", "-nostdin", "-progress", "pipe:1"}
-			for _, h := range heights[1:] {
-				args = append(args, "-fflags", "nobuffer", "-analyzeduration", "1000000", "-rtsp_transport", "tcp", "-timeout", "8000000",
-					"-i", m.engine.internalURL(qualityPath(h, id)))
-			}
-			for i, h := range heights[1:] {
-				args = append(args, "-map", strconv.Itoa(i), "-c:v", "copy", "-c:a", "libopus", "-b:a", "128k",
-					"-f", "rtsp", "-rtsp_transport", "tcp", m.engine.internalURL(rtcQualityPath(h, id)))
-			}
-			return *ffmpegPath, args, nil
+			return *ffmpegPath, []string{"-v", "error", "-nostdin", "-progress", "pipe:1", "-fflags", "nobuffer",
+				"-analyzeduration", "1000000", "-rtsp_transport", "tcp", "-timeout", "8000000",
+				"-i", m.engine.internalURL(qualityPath(height, id)), "-map", "0", "-c:v", "copy", "-c:a", "libopus", "-b:a", "128k",
+				"-f", "rtsp", "-rtsp_transport", "tcp", m.engine.internalURL(rtcQualityPath(height, id))}, nil
 		},
 		onStdout: func(rd io.Reader) string { return watchProgress(rd, stallTime, func() {}, nil) },
 		redact:   m.engine.redact,
