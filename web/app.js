@@ -328,7 +328,7 @@ function openPlayer(id) {
   const c = state.channels.find(c => c.id === id), d = $("#player");
   d.querySelector("h2").textContent = c.name;
   open(d);
-  stopPlayer = play(d.querySelector(".screen"), id, {...c.outputs, qualities: state.status[id]?.qualities, key: c.login && state.key});
+  stopPlayer = play(d.querySelector(".screen"), id, {...c.outputs, buffers: c.buffers, qualities: state.status[id]?.qualities, key: c.login && state.key});
 }
 $("#player").addEventListener("close", () => stopPlayer());
 
@@ -391,6 +391,8 @@ $("#add-push").onclick = () => $("#pushes").append(pushRow({id: "", name: "", ur
 
 // An address and port typed separately; no address means automatic.
 const group = (host, port) => host.value.trim() ? `${host.value.trim()}:${port.value.trim() || 5004}` : "";
+
+const bufferFields = [["bufInput", "input"], ["bufWebRTC", "webrtc"], ["bufHLS", "hls"], ["bufSRT", "srt"]];
 
 let opened = 0;
 function openChannel(id) {
@@ -502,6 +504,12 @@ function openChannel(id) {
   $("#channel-aes67").hidden = !state.settings.aes67;
   for (const box of [f.login, f.mcVideo, f.mcAudio]) box.onchange = showLogin;
   showLogin();
+  for (const [name, kind] of bufferFields) {
+    const ms = c.buffers?.[kind] ?? 0, list = f[name];
+    list.querySelector(".own")?.remove();
+    if (![...list.options].some(o => +o.value === ms)) list.append(Object.assign(option(ms, `${ms / 1000} s`), {className: "own"}));
+    list.value = ms;
+  }
   f.convert.value = c.convert;
   f.height.value = c.height;
   d.querySelector("details").open = false;
@@ -517,6 +525,7 @@ function openChannel(id) {
         name: f.name.value, enabled: f.enabled.checked, login: f.login.checked, qualities: f.qualities.checked, convert: f.convert.value,
         url: {other: () => f.inURL.value, ndi: () => "ndi://" + f.inSource.value.trim(), omt: () => "omt://" + f.inSource.value.trim(), srtin: () => f.inFound.value, tr10: () => "tr10://", push: () => newKey ? "push://new" : pushed ? c.url : "push"}[f.inType.value]?.()
           ?? `${f.inType.value}://${f.inHost.value.trim()}:${f.inPort.value.trim()}`,
+        buffers: Object.fromEntries(bufferFields.map(([name, kind]) => [kind, Number(f[name].value)])),
         height: Number(f.height.value), pushes: [...$("#pushes").children].map(r => r.value()),
         multicast: Object.assign({video: f.mcVideo.checked, plain: f.mcFormat.value === "udp", group: group(f.mcHost, f.mcPort)},
           state.settings.aes67 ? {audio: f.mcAudio.checked, audioGroup: group(f.acHost, f.acPort)} : {}),

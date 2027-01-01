@@ -90,6 +90,22 @@ Raw pictures (NDI, OMT, JPEG XS, uncompressed) and everything browsers cannot pl
 - HLS and WebRTC only; all other outputs keep the full quality, and so does the HLS address for VLC and TVs. Devices that choose a quality by themselves can take `http://SERVER:8080/multi/CHANNEL/index.m3u8`.
 - Channels that are watched through edge servers have no menu yet: edges fetch only the full quality.
 
+### Buffers against an uneven connection
+
+**Edit → Buffer** holds the stream back a little, so that short stops in the network do not show. The picture arrives that much later.
+
+| Buffer | What it does | Usual |
+|---|---|---|
+| Input | Evens out what arrives, for all outputs at once. With SRT it is the latency: lost packets have that long to be sent again. The server holds SRT streams for up to another 0.4 s, against unevenness of the sender itself. | none (SRT: what the sender has set) |
+| WebRTC | The browser keeps this much in reserve. | 0.2 s |
+| HLS | How far the player stays behind, in browsers other than Safari. | 4 s |
+| SRT output | The latency of SRT viewers. | what the player asks for |
+
+- With SRT the larger of both sides' values counts, so a buffer here works without changing the sender. After a change the sender has to connect again, which takes a few seconds; other inputs start anew too.
+- RTMP and RTSP viewers set a buffer in their own player (VLC: network caching). NDI, OMT, TR-10 and multicast have none of their own, only the input's. TR-10 outputs that read the channel's input directly go without that one too.
+- A buffer bridges delays. Packets that are lost for good, as with UDP, it cannot bring back.
+- The input buffer needs H.264 or H.265, which every channel has unless Video conversion is set to Never.
+
 ### Edge servers
 
 Edges take viewers off the master. Install the server the same way on another machine and choose **Edge** on the first start. The edge lists the masters it finds on the local network; press **Connect to master**, or type the master's address. The master then shows a request with a six-digit code: press **Accept** only if the edge shows the same code. Both need the same version for this step; edges that are connected already stay connected through an update.

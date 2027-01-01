@@ -302,6 +302,9 @@ func ingestKey(cfg Config, c Channel, avoidB bool) string {
 	if strings.HasPrefix(c.URL, ndiScheme) {
 		key += "|" + cfg.NDIDiscovery // the receiver finds its source through the Discovery Server
 	}
+	if c.Buffers.Input > 0 {
+		key += fmt.Sprint("|buffer ", c.Buffers.Input)
+	}
 	if c.URL == tr10Scheme {
 		in := c.TR10In
 		in.Data = TR10Receive{} // the sender receives it
@@ -477,6 +480,7 @@ const stallTime = 15 * time.Second
 
 func (m *Manager) ingestSpec(key string, cfg Config, c Channel, r *running) procSpec {
 	var began time.Time // set while a program converts on the graphics chip
+	endPace := func() {}
 	return procSpec{
 		key:   key,
 		label: c.ID + " input",
@@ -569,6 +573,14 @@ func (m *Manager) ingestSpec(key string, cfg Config, c Channel, r *running) proc
 				began = time.Now()
 			}
 			args := m.ingestArgs(cfg, c, src, p, convert)
+			endPace()
+			if c.hold() > 0 {
+				var pacing context.Context
+				pacing, endPace = context.WithCancel(ctx)
+				if err := paceOutput(pacing, c, args); err != nil {
+					return "", nil, err
+				}
+			}
 			if receive != nil {
 				m.watchInput(cfg, c, tr10Main)
 				receive = append(append([]string{"receive"}, receive...), "--", *ffmpegPath)
@@ -604,6 +616,7 @@ func (m *Manager) ingestSpec(key string, cfg Config, c Channel, r *running) proc
 			})
 		},
 		onExit: func(detail string) {
+			endPace()
 			r.mu.Lock()
 			r.live, r.sound = false, ""
 			r.mu.Unlock()
@@ -640,7 +653,7 @@ func (m *Manager) inputURL(c Channel) string {
 	if key, ok := pushedKey(m.store.get(), c.URL); ok {
 		return m.engine.internalURL(pushPath(key))
 	}
-	return c.URL
+	return withSRTWait(c.URL, c.Buffers.Input)
 }
 
 func (m *Manager) ingestArgs(cfg Config, c Channel, src string, p Program, convert bool) []string {

@@ -676,7 +676,7 @@ func (s *Server) changeChannel(w http.ResponseWriter, r *http.Request) {
 			if n.Convert != "auto" && n.Convert != "always" && n.Convert != "never" {
 				return errors.New("unknown conversion setting")
 			}
-			if err := n.SoundMap.check(); err != nil {
+			if err := errors.Join(n.SoundMap.check(), n.Buffers.check()); err != nil {
 				return err
 			}
 			if n.Height < 0 || n.Height > 4320 || n.Program < 0 {
@@ -924,7 +924,7 @@ func (s *Server) watchInfo(w http.ResponseWriter, r *http.Request) {
 			if cfg.Role == "master" {
 				bug = bugView(cfg.Site.withDefaults(nil))
 			}
-			reply(w, map[string]any{"name": c.Name, "hls": c.Outputs.HLS, "webrtc": c.Outputs.WebRTC, "servers": servers, "bug": bug, "key": key, "qualities": qualities})
+			reply(w, map[string]any{"name": c.Name, "hls": c.Outputs.HLS, "webrtc": c.Outputs.WebRTC, "servers": servers, "bug": bug, "key": key, "qualities": qualities, "buffers": c.Buffers.viewers()})
 			return
 		}
 	}

@@ -162,7 +162,7 @@ rtmpAddress: :%d
 hls: true
 hlsAddress: %s
 hlsVariant: fmp4
-hlsSegmentCount: 6
+hlsSegmentCount: 10
 hlsSegmentDuration: 1s
 hlsCDNSecret: %s
 webrtc: true

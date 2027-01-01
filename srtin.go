@@ -284,6 +284,8 @@ type srtFlow struct {
 	asked  srtHello
 	source string // of a stream the relay found
 	used   string // the channel a stream key belongs to
+	wait   int    // the buffer the channel had then, see buffer.go
+	engine uint32 // the engine's number of this connection
 	live   bool   // the engine has taken it
 	began  time.Time
 	last   time.Time
@@ -435,6 +437,11 @@ func (r *srtRelay) sweep(now time.Time) {
 			if f.over && quiet > time.Second || quiet > 10*time.Second || !f.live && now.Sub(f.began) > srtShaking ||
 				f.source != "" && !r.wanted(cfg, f.source) {
 				l.drop(from)
+			} else if f.live && f.source != "" && srtWait(cfg, f.source, "") != f.wait {
+				// Both sides agreed on the latency at the start, so the sender has to call again.
+				l.conn.WriteMsgUDPAddrPort(srtEnd(f.asked.caller[0]), f.reply, from)
+				f.up.Write(srtEnd(f.engine))
+				l.drop(from)
 			}
 		}
 	}
@@ -580,6 +587,8 @@ func (r *srtRelay) called(l *srtListener, from netip.AddrPort, note, p []byte, n
 	if id != "" {
 		f.hello = withSRTID(p, id)
 	}
+	f.wait = srtWait(cfg, f.source, hello.id)
+	raiseSRTWait(f.hello, f.wait)
 	up, err := net.Dial("udp", engineSRT)
 	if err != nil {
 		calmLog.print("SRT", err.Error())
@@ -609,7 +618,7 @@ func (r *srtRelay) said(f *srtFlow, p []byte) (back []byte, pass bool) {
 		}
 		return f.hello, false
 	case srtConclusion:
-		f.live = true
+		f.live, f.engine = true, binary.BigEndian.Uint32(field(p, atSocket))
 	default: // the engine refuses it
 		f.over = true
 	}

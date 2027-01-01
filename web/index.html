@@ -292,6 +292,14 @@
       <p class="hint" id="tr10-in-encrypted-hint">This channel then takes only encrypted streams, decrypted with the keys in the settings. Its other outputs, the website included, show the content without that protection.</p>
     </div>
     <p class="hint" id="in-hint"></p>
+    <h3>Buffer</h3>
+    <div class="addr even">
+      <label>Input <select name="bufInput"><option value="0">None</option><option value="200">0.2 s</option><option value="400">0.4 s</option><option value="700">0.7 s</option><option value="1000">1 s</option><option value="2000">2 s</option><option value="3000">3 s</option><option value="5000">5 s</option></select></label>
+      <label>WebRTC <select name="bufWebRTC"><option value="50">0.05 s</option><option value="100">0.1 s</option><option value="0">0.2 s (usual)</option><option value="400">0.4 s</option><option value="700">0.7 s</option><option value="1000">1 s</option></select></label>
+      <label>HLS <select name="bufHLS"><option value="0">4 s (usual)</option><option value="6000">6 s</option><option value="8000">8 s</option></select></label>
+      <label>SRT output <select name="bufSRT"><option value="0">Set by the player</option><option value="200">0.2 s</option><option value="400">0.4 s</option><option value="700">0.7 s</option><option value="1000">1 s</option><option value="2000">2 s</option><option value="3000">3 s</option><option value="5000">5 s</option></select></label>
+    </div>
+    <p class="hint">Evens out a connection that delivers unevenly; the picture then arrives that much later. The input's buffer helps all outputs, the others the viewers of that format from the next time they connect. With SRT the larger value counts, this one or the other side's. RTMP and RTSP viewers set a buffer in their own player.</p>
     <h3>Multicast output</h3>
     <div class="addr four">
       <label class="switch"><input type="checkbox" name="mcVideo"> Send</label>

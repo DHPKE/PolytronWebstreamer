@@ -752,6 +752,7 @@ type channelInfo struct {
 	Enabled bool    `json:"enabled"`
 	Login   bool    `json:"login"`
 	Outputs Outputs `json:"outputs"`
+	Buffers Buffers `json:"buffers,omitzero"`
 }
 
 // edgeSync is called by every edge every few seconds. The edge reports its
@@ -774,7 +775,7 @@ func (s *Server) edgeSync(w http.ResponseWriter, r *http.Request) {
 		channels := []channelInfo{}
 		for _, c := range cfg.Channels {
 			if q.Logins || !c.Login {
-				channels = append(channels, channelInfo{c.ID, c.Name, c.Enabled, c.Login, c.Outputs})
+				channels = append(channels, channelInfo{c.ID, c.Name, c.Enabled, c.Login, c.Outputs, c.Buffers.viewers()})
 			}
 		}
 		host := ""
@@ -1109,7 +1110,11 @@ func (c *Cluster) keep(q *fromMaster) {
 			if _, err := cleanName(ch.Name); err != nil || !channelIDPattern.MatchString(ch.ID) {
 				continue
 			}
-			channels = append(channels, Channel{ID: ch.ID, Name: ch.Name, Enabled: ch.Enabled, Login: ch.Login, Outputs: ch.Outputs,
+			buffers := ch.Buffers.viewers()
+			if buffers.check() != nil {
+				buffers = Buffers{}
+			}
+			channels = append(channels, Channel{ID: ch.ID, Name: ch.Name, Enabled: ch.Enabled, Login: ch.Login, Outputs: ch.Outputs, Buffers: buffers,
 				Convert: "auto", Pushes: []Push{}})
 		}
 		if name, err := cleanName(q.Name); err == nil {

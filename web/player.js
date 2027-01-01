@@ -162,6 +162,11 @@ export function play(box, id, formats, servers = [""], locked = () => {}) {
     retry = setTimeout(start, server === 0 ? 3000 : 200);
   }
 
+  // Milliseconds of picture and sound a browser keeps in reserve with WebRTC.
+  // By itself it takes about 50, and the server's pictures come up to 90 ms
+  // apart at times: the picture stood still for a moment again and again.
+  const reserve = () => Math.min(formats.buffers?.webrtc || 200, 1000);
+
   // connect opens a WebRTC connection; level counts the qualities from the best.
   async function connect(level) {
     const pc = new RTCPeerConnection(), media = new MediaStream();
@@ -184,6 +189,7 @@ export function play(box, id, formats, servers = [""], locked = () => {}) {
     try {
       pc.addTransceiver("video", {direction: "recvonly"});
       pc.addTransceiver("audio", {direction: "recvonly"});
+      for (const r of pc.getReceivers()) r.jitterBufferTarget = reserve(); // browsers that do not know it ignore it
       pc.ontrack = e => media.addTrack(e.track);
       await pc.setLocalDescription(await pc.createOffer());
       await new Promise(done => {
@@ -260,7 +266,7 @@ export function play(box, id, formats, servers = [""], locked = () => {}) {
         cover.play().catch(() => {});
         for (let i = 0; !gone && line === from && !(cover.readyState > 1 && await next.pictures()); i++) {
           // Two streams at a time may be too much: a try must not take long.
-          if (i > (level < from.level && !choice ? 30 : 80)) throw new Error("no picture");
+          if (i > (level < from.level && !choice ? 30 : 80) + reserve() / 100) throw new Error("no picture");
           await new Promise(done => setTimeout(done, 100));
         }
         if (gone || line !== from) throw new Error("too late");
@@ -326,15 +332,18 @@ export function play(box, id, formats, servers = [""], locked = () => {}) {
   function hls() {
     // "direct" keeps the master from sending this request on to an edge: the player chose already.
     const plain = `${base()}/live/${id}/index.m3u8?direct${key("&")}`, several = `${base()}/multi/${id}/index.m3u8?${key("")}`;
-    const joint = heights().length > 0;
+    const joint = heights().length > 0, hold = formats.buffers?.hls;
     video.srcObject = null;
     still = 0;
     if (window.Hls && Hls.isSupported()) {
-      const h = new Hls({liveSyncDurationCount: 2, backBufferLength: 20, capLevelToPlayerSize: true, abrEwmaDefaultEstimate: 8e6, abrBandWidthUpFactor: .85});
-      cleanup = () => { move = null; h.destroy(); };
+      const h = new Hls({...(hold ? {liveSyncDuration: hold / 1000} : {liveSyncDurationCount: 2}), backBufferLength: 20, capLevelToPlayerSize: true, abrEwmaDefaultEstimate: 8e6, abrBandWidthUpFactor: .85});
+      cleanup = () => { move = null; h.destroy(); video.playbackRate = 1; };
       const wish = () => h.levels.findIndex(l => l.height === choice); // -1: automatic
       h.on(Hls.Events.MANIFEST_PARSED, () => { if (wish() >= 0) h.currentLevel = wish(); });
       move = () => { if (joint) h.nextLevel = wish(); else start(); };
+      // The first viewer after a while finds only a few seconds on the server.
+      // A little slower, the larger buffer fills without a pause.
+      if (hold) h.on(Hls.Events.LEVEL_UPDATED, () => { video.playbackRate = h.latency && h.latency < hold / 1000 - .5 ? .95 : 1; });
       h.on(Hls.Events.ERROR, (_, e) => { if (e.fatal) again(); });
       h.loadSource(joint ? several : plain);
       h.attachMedia(video);
